@@ -16,8 +16,6 @@ pluginManagement {
 
 dependencyResolutionManagement {
     repositories {
-
-
         google {
             mavenContent {
                 includeGroupAndSubgroups("androidx")
@@ -34,5 +32,7 @@ plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
 }
 
+include(":companionCore")
 include(":desktopApp")
 include(":shared")
+include(":androidApp")

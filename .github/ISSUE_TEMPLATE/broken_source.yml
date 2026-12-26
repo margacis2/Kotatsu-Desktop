@@ -38,7 +38,7 @@ body:
     attributes:
       label: Quick Checks
       options:
-        - label: I am using the latest version of Kotatsu-Redo (Fork) (v0.4.8).
+        - label: I am using the latest version of Kotatsu-Redo (Fork) (v0.4.9).
           required: true
         - label: I tested whether this is a network/ISP block (e.g., tested with custom proxy or DoH).
           required: false

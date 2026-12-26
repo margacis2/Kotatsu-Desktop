@@ -6,8 +6,8 @@ Only the latest release of **Kotatsu-Redo (Fork)** receives security updates and
 
 | Version | Supported |
 | :--- | :--- |
-| **0.4.8+** | :white_check_mark: |
-| **< 0.4.8** | :x: |
+| **0.4.9+** | :white_check_mark: |
+| **< 0.4.9** | :x: |
 
 #### Reporting a Vulnerability
 

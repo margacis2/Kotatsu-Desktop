@@ -1,5 +1,6 @@
 package com.kishore.kotatsu.ai.colorization
 
+import com.kishore.kotatsu.companion.core.colorization.ColorizationPixelCore
 import java.awt.Color
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
@@ -42,6 +43,33 @@ object ColorizationImageProcessor {
     ): PreparedInputs {
         val origW = source.width
         val origH = source.height
+        if (spec.adapterType == ColorizationAdapterType.SANA_DIFFUSION_INT8) {
+            // Sana (run_onnx.py): shorter side 512 px, both sides multiple of 32, [-1, 1] 3-channel grayscale
+            val scale = min(512.0 / min(origW, origH).toDouble(), 1280.0 / max(origW, origH).toDouble())
+            val w = max(32, ((origW * scale / 32.0).roundToInt()) * 32)
+            val h = max(32, ((origH * scale / 32.0).roundToInt()) * 32)
+            val grayImg = resizeGrayscale(source, w, h)
+            val plane = w * h
+            val bw = FloatArray(3 * plane)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val v = ((grayImg.getRGB(x, y) and 0xFF) / 255.0f - 0.5f) / 0.5f
+                    val idx = y * w + x
+                    bw[idx] = v
+                    bw[plane + idx] = v
+                    bw[2 * plane + idx] = v
+                }
+            }
+            return PreparedInputs(
+                mainTensor = bw,
+                mainShape = longArrayOf(1L, 3L, h.toLong(), w.toLong()),
+                smallTensor = null,
+                contentH = h,
+                contentW = w,
+                paddedH = h,
+                paddedW = w
+            )
+        }
         val (contentW, contentH, paddedW, paddedH) = if (spec.fixedSquareSize) {
             val s = spec.defaultLongSide.coerceIn(256, 768)
             intArrayOf(s, s, s, s)
@@ -102,7 +130,9 @@ object ColorizationImageProcessor {
 
         val resized = resizeGrayscale(source, contentW, contentH)
 
-        if (spec.adapterType == ColorizationAdapterType.MANGA_LIGHT_V6_GAN) {
+        if (spec.adapterType == ColorizationAdapterType.MANGA_LIGHT_V6_GAN ||
+            spec.adapterType == ColorizationAdapterType.MANGA_LIGHT_V6_SAM
+        ) {
             val lBw = FloatArray(planeSize)
             for (y in 0 until contentH) {
                 for (x in 0 until contentW) {
@@ -121,7 +151,9 @@ object ColorizationImageProcessor {
             )
         }
 
-        if (spec.adapterType == ColorizationAdapterType.COLORUNET_GRAY_SMALL) {
+        if (spec.adapterType == ColorizationAdapterType.COLORUNET_GRAY_SMALL ||
+            spec.adapterType == ColorizationAdapterType.COLORUNET_REF_GUIDED
+        ) {
             val main = FloatArray(planeSize) { 1.0f }
             for (y in 0 until contentH) {
                 for (x in 0 until contentW) {
@@ -293,7 +325,8 @@ object ColorizationImageProcessor {
         }
 
         val isMinus1To1 = spec.adapterType == ColorizationAdapterType.SKETCH_AND_HINTS_MINUS1_1 ||
-            spec.adapterType == ColorizationAdapterType.MANGA_LIGHT_V6_GAN
+            spec.adapterType == ColorizationAdapterType.MANGA_LIGHT_V6_GAN ||
+            spec.adapterType == ColorizationAdapterType.MANGA_LIGHT_V6_SAM
         val isZeroToOne = !isMinus1To1
 
         val lowRes = BufferedImage(cw, ch, BufferedImage.TYPE_INT_RGB)
@@ -465,6 +498,112 @@ object ColorizationImageProcessor {
         }
     }
 
+    /**
+     * sharky172/manga-light-colorizer v6_sam_encoder.onnx expects rgb_input [1, 3, 1024, 1024] RGB in [0, 1].
+     */
+    fun prepareMangaLightSamInput(source: BufferedImage): FloatArray {
+        val scaled = resizeGrayscale(source, 1024, 1024)
+        val plane = 1024 * 1024
+        val tensor = FloatArray(3 * plane)
+        for (y in 0 until 1024) {
+            for (x in 0 until 1024) {
+                val v = (scaled.getRGB(x, y) and 0xFF) / 255f
+                val idx = y * 1024 + x
+                tensor[idx] = v
+                tensor[plane + idx] = v
+                tensor[2 * plane + idx] = v
+            }
+        }
+        return tensor
+    }
+
+    fun prepareColorUNetReferenceTensor(refFile: File): FloatArray? {
+        if (!refFile.exists()) return null
+        val img = runCatching { ImageIO.read(refFile) }.getOrNull() ?: return null
+        val scaled = BufferedImage(256, 256, BufferedImage.TYPE_INT_RGB)
+        val g = scaled.createGraphics()
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR)
+        g.drawImage(img, 0, 0, 256, 256, null)
+        g.dispose()
+        val plane = 256 * 256
+        val tensor = FloatArray(3 * plane)
+        for (y in 0 until 256) {
+            for (x in 0 until 256) {
+                val rgb = scaled.getRGB(x, y)
+                val idx = y * 256 + x
+                tensor[idx] = ((rgb ushr 16) and 0xFF) / 255f
+                tensor[plane + idx] = ((rgb ushr 8) and 0xFF) / 255f
+                tensor[2 * plane + idx] = (rgb and 0xFF) / 255f
+            }
+        }
+        return tensor
+    }
+
+    /**
+     * Exact closed tag vocabulary indices (1-based; 0 = <null>) from masterofaudio2077/sana-manga-coloring-onnx-int8/run_onnx.py.
+     * Order: [mood, time_of_day, lighting, saturation, palette]
+     */
+    fun sanaTagIdsFor(
+        style: ColorizationStyle,
+        preset: ColorizationContentPreset,
+        custom: CustomPaletteConfig
+    ): LongArray {
+        val moodCalm = 1L
+        val moodAction = 5L
+        val moodNostalgic = 8L
+        val moodMysterious = 9L
+        val moodDramatic = 12L
+
+        val todMorning = 1L
+        val todDay = 3L
+        val todEvening = 4L
+        val todNight = 5L
+
+        val lightSoftDiffuse = 1L
+        val lightNeutral = 3L
+        val lightStrongContrast = 4L
+        val lightFlatGrayBlue = 5L
+        val lightCoolBlue = 8L
+
+        val satMuted = 1L
+        val satModerate = 2L
+        val satVivid = 3L
+
+        val palSoftPastel = 3L
+        val palDeepTealOrange = 5L
+        val palPurpleMidnight = 8L
+        val palBrightPrimary = 10L
+        val palBrightRby = 11L
+        val palFreshGreensSky = 16L
+
+        return when (style) {
+            ColorizationStyle.NATURAL_ANIME -> when (preset) {
+                ColorizationContentPreset.MANHWA -> longArrayOf(0L, todDay, lightSoftDiffuse, satModerate, 0L)
+                ColorizationContentPreset.MANHUA -> longArrayOf(0L, todDay, lightSoftDiffuse, satVivid, 0L)
+                ColorizationContentPreset.COMICS -> longArrayOf(moodAction, todDay, lightStrongContrast, satVivid, 0L)
+                ColorizationContentPreset.INK_WASH -> longArrayOf(moodCalm, 0L, lightFlatGrayBlue, satMuted, 0L)
+                else -> longArrayOf(0L, 0L, 0L, satModerate, 0L)
+            }
+            ColorizationStyle.VIBRANT_ANIME -> longArrayOf(moodAction, todDay, lightStrongContrast, satVivid, palBrightPrimary)
+            ColorizationStyle.SOFT_PASTEL -> longArrayOf(moodCalm, todMorning, lightSoftDiffuse, satMuted, palSoftPastel)
+            ColorizationStyle.CINEMATIC -> longArrayOf(moodDramatic, todEvening, lightStrongContrast, satModerate, palDeepTealOrange)
+            ColorizationStyle.WATERCOLOR -> longArrayOf(moodNostalgic, todMorning, lightSoftDiffuse, satMuted, palFreshGreensSky)
+            ColorizationStyle.MANGA_PRINT -> longArrayOf(0L, todDay, lightNeutral, satVivid, palBrightRby)
+            ColorizationStyle.DARK_FANTASY -> longArrayOf(moodMysterious, todNight, lightCoolBlue, satModerate, palPurpleMidnight)
+            ColorizationStyle.CUSTOM_PALETTE -> longArrayOf(
+                0L,
+                0L,
+                0L,
+                when {
+                    custom.saturation > 1.15f -> satVivid
+                    custom.saturation < 0.85f -> satMuted
+                    else -> satModerate
+                },
+                0L
+            )
+        }
+    }
+
     fun extractReferenceColors(refFile: File): List<Int> {
         if (!refFile.exists()) return emptyList()
         val img = runCatching { ImageIO.read(refFile) }.getOrNull() ?: return emptyList()
@@ -484,6 +623,14 @@ object ColorizationImageProcessor {
             }
         }
         return if (colorful.isEmpty()) emptyList() else colorful.take(4)
+    }
+
+    fun analyzeSourcePage(original: BufferedImage): ColorizationPixelCore.SourcePageAnalysis {
+        val w = original.width
+        val h = original.height
+        val argb = IntArray(w * h)
+        original.getRGB(0, 0, w, h, argb, 0, w)
+        return ColorizationPixelCore.analyzeSourcePage(argb, w, h)
     }
 
     fun computeDiagnostics(

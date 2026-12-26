@@ -172,8 +172,8 @@ fun main(args: Array<String>) = application {
             }
             appSettings = normalizedSettings
             // Restore saved window geometry
-            val w = normalizedSettings.windowWidth.coerceIn(800, 3840)
-            val h = normalizedSettings.windowHeight.coerceIn(600, 2160)
+            val w = normalizedSettings.windowWidth.coerceIn(420, 3840)
+            val h = normalizedSettings.windowHeight.coerceIn(420, 2160)
             windowState.size = androidx.compose.ui.unit.DpSize(w.dp, h.dp)
             if (normalizedSettings.windowX >= 0 && normalizedSettings.windowY >= 0) {
                 windowState.position = androidx.compose.ui.window.WindowPosition(
@@ -270,8 +270,8 @@ fun main(args: Array<String>) = application {
         LaunchedEffect(windowState.size, windowState.position, isBorderlessFullscreen) {
             if (!isBorderlessFullscreen && userStore != null) {
                 delay(600L)
-                val w = windowState.size.width.value.toInt().coerceIn(800, 3840)
-                val h = windowState.size.height.value.toInt().coerceIn(600, 2160)
+                val w = windowState.size.width.value.toInt().coerceIn(420, 3840)
+                val h = windowState.size.height.value.toInt().coerceIn(420, 2160)
                 val x = windowState.position.x.value.toInt()
                 val y = windowState.position.y.value.toInt()
                 if (w != appSettings.windowWidth || h != appSettings.windowHeight || x != appSettings.windowX || y != appSettings.windowY) {
@@ -593,8 +593,8 @@ fun main(args: Array<String>) = application {
                     // Edge & Corner Resize Handles when floating (not maximized/fullscreen)
                     if (!isWindowMaximized && !isTrueFullscreen) {
                         val edgeSize = 7.dp
-                        val minW = 720.dp
-                        val minH = 520.dp
+                        val minW = 420.dp
+                        val minH = 420.dp
 
                         // Right edge
                         Box(

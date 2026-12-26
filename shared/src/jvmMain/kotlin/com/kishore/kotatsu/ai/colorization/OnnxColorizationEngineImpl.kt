@@ -9,7 +9,11 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.nio.LongBuffer
 import java.nio.ShortBuffer
+import java.util.concurrent.CancellationException
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * Loaded inside IsolatedOrtClassLoader so ai.onnxruntime.* resolves against the on-demand ONNX Runtime JAR.
@@ -23,24 +27,59 @@ class OnnxColorizationEngineImpl : ColorizationEngine {
     private var session: OrtSession? = null
     private var providerUsed: String = "CPUExecutionProvider"
 
-    @Synchronized
-    private fun getOrCreateSession(modelFile: File, cpuThreads: Int, preferDirectMl: Boolean): OrtSession {
-        val path = modelFile.absolutePath
-        val existing = session
-        if (existing != null && cachedModelPath == path && cachedThreads == cpuThreads && cachedDirectMl == preferDirectMl) {
-            return existing
-        }
-        existing?.close()
-        session = null
+    private var cachedRefDir: String? = null
+    private var cachedRefThreads: Int = -1
+    private var cachedRefDirectMl: Boolean = false
+    private var refEncoderSession: OrtSession? = null
+    private var refColorizerSession: OrtSession? = null
+    private var cachedRefKey: String? = null
+    private var cachedRefTokens: FloatArray? = null
+    private var cachedRefTokensShape: LongArray? = null
+    private var cachedRefBrake: FloatArray? = null
+    private var cachedRefBrakeShape: LongArray? = null
 
-        val env = OrtEnvironment.getEnvironment()
+    private var cachedSamEncoderPath: String? = null
+    private var cachedSamGeneratorPath: String? = null
+    private var cachedSamThreads: Int = -1
+    private var cachedSamDirectMl: Boolean = false
+    private var samEncoderSession: OrtSession? = null
+    private var samGeneratorSession: OrtSession? = null
+
+    private data class SanaSessionBundle(
+        val dirPath: String,
+        val threads: Int,
+        val encode: OrtSession,
+        val head: OrtSession,
+        val blocks: OrtSession,
+        val out: OrtSession,
+        val decode: OrtSession
+    ) {
+        fun close() {
+            runCatching { encode.close() }
+            runCatching { head.close() }
+            runCatching { blocks.close() }
+            runCatching { out.close() }
+            runCatching { decode.close() }
+        }
+    }
+
+    private var sanaBundle: SanaSessionBundle? = null
+
+    private fun buildSessionOptions(
+        cpuThreads: Int,
+        preferDirectMl: Boolean,
+        disableMemArena: Boolean = false
+    ): Pair<OrtSession.SessionOptions, String> {
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(cpuThreads.coerceIn(1, 16))
             setInterOpNumThreads(1)
             setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            if (disableMemArena) {
+                runCatching { setCPUArenaAllocator(false) }
+                runCatching { setMemoryPatternOptimization(false) }
+            }
         }
-
         var usedProvider = "CPUExecutionProvider"
         if (preferDirectMl) {
             val dmlResult = runCatching {
@@ -51,14 +90,129 @@ class OnnxColorizationEngineImpl : ColorizationEngine {
                 usedProvider = "DirectMLExecutionProvider"
             }
         }
-        providerUsed = usedProvider
+        return opts to usedProvider
+    }
 
-        val created = env.createSession(path, opts)
+    private fun createSessionWithCpuFallback(
+        path: String,
+        cpuThreads: Int,
+        preferDirectMl: Boolean,
+        disableMemArena: Boolean = false
+    ): Pair<OrtSession, String> {
+        val (opts, usedProvider) = buildSessionOptions(cpuThreads, preferDirectMl, disableMemArena)
+        return try {
+            envCreateSession(path, opts) to usedProvider
+        } catch (e: Throwable) {
+            runCatching { opts.close() }
+            if (preferDirectMl) {
+                val (cpuOpts, cpuProv) = buildSessionOptions(cpuThreads, false, disableMemArena)
+                try {
+                    envCreateSession(path, cpuOpts) to cpuProv
+                } finally {
+                    runCatching { cpuOpts.close() }
+                }
+            } else {
+                throw e
+            }
+        } finally {
+            runCatching { opts.close() }
+        }
+    }
+
+    private fun envCreateSession(path: String, opts: OrtSession.SessionOptions): OrtSession =
+        OrtEnvironment.getEnvironment().createSession(path, opts)
+
+    @Synchronized
+    private fun getOrCreateSession(modelFile: File, cpuThreads: Int, preferDirectMl: Boolean): OrtSession {
+        val path = modelFile.absolutePath
+        val existing = session
+        if (existing != null && cachedModelPath == path && cachedThreads == cpuThreads && cachedDirectMl == preferDirectMl) {
+            return existing
+        }
+        runCatching { existing?.close() }
+        session = null
+        runCatching { sanaBundle?.close() }
+        sanaBundle = null
+
+        val (created, usedProv) = createSessionWithCpuFallback(path, cpuThreads, preferDirectMl)
+        providerUsed = usedProv
         session = created
         cachedModelPath = path
         cachedThreads = cpuThreads
         cachedDirectMl = preferDirectMl
         return created
+    }
+
+    @Synchronized
+    private fun getOrCreateRefSessions(
+        modelDir: File,
+        cpuThreads: Int,
+        preferDirectMl: Boolean
+    ): Pair<OrtSession, OrtSession> {
+        val dirPath = modelDir.absolutePath
+        val enc = refEncoderSession
+        val col = refColorizerSession
+        if (enc != null && col != null && cachedRefDir == dirPath && cachedRefThreads == cpuThreads && cachedRefDirectMl == preferDirectMl) {
+            return enc to col
+        }
+        runCatching { enc?.close() }
+        runCatching { col?.close() }
+        refEncoderSession = null
+        refColorizerSession = null
+        cachedRefKey = null
+
+        val encFile = File(modelDir, "ref-encoder-fp16.onnx")
+        val colFile = File(modelDir, "colorizer-ref-fp16.onnx")
+        require(encFile.exists() && colFile.exists()) { "Missing ColorUNet reference ONNX files in $dirPath" }
+
+        val (createdEnc, _) = createSessionWithCpuFallback(encFile.absolutePath, cpuThreads, preferDirectMl)
+        val (createdCol, colProv) = createSessionWithCpuFallback(colFile.absolutePath, cpuThreads, preferDirectMl)
+        providerUsed = colProv
+        refEncoderSession = createdEnc
+        refColorizerSession = createdCol
+        cachedRefDir = dirPath
+        cachedRefThreads = cpuThreads
+        cachedRefDirectMl = preferDirectMl
+        return createdEnc to createdCol
+    }
+
+    @Synchronized
+    private fun getOrCreateSanaSessions(modelDir: File, cpuThreads: Int): SanaSessionBundle {
+        val dirPath = modelDir.absolutePath
+        val existing = sanaBundle
+        if (existing != null && existing.dirPath == dirPath && existing.threads == cpuThreads) {
+            return existing
+        }
+        runCatching { existing?.close() }
+        sanaBundle = null
+        runCatching { session?.close() }
+        session = null
+        cachedModelPath = null
+
+        fun loadPart(name: String): OrtSession {
+            val f = File(modelDir, name)
+            require(f.exists()) { "Missing Sana ONNX component: ${f.name}" }
+            val (s, _) = createSessionWithCpuFallback(
+                path = f.absolutePath,
+                cpuThreads = cpuThreads,
+                preferDirectMl = false,
+                disableMemArena = true
+            )
+            return s
+        }
+
+        val bundle = SanaSessionBundle(
+            dirPath = dirPath,
+            threads = cpuThreads,
+            encode = loadPart("encode.onnx"),
+            head = loadPart("head.onnx"),
+            blocks = loadPart("blocks.onnx"),
+            out = loadPart("out.onnx"),
+            decode = loadPart("decode.onnx")
+        )
+        providerUsed = "CPUExecutionProvider (TeaCache INT8)"
+        sanaBundle = bundle
+        return bundle
     }
 
     override fun inspectModelSummary(modelFile: File): String {
@@ -227,12 +381,409 @@ class OnnxColorizationEngineImpl : ColorizationEngine {
         return java.lang.Float.intBitsToFloat(fBits)
     }
 
+    override fun runColorUNetReferenceInference(
+        modelDir: File,
+        grayBuffer: FloatArray,
+        grayShape: LongArray,
+        smallBuffer: FloatArray,
+        refRgbTensor: FloatArray?,
+        refKey: String,
+        cpuThreads: Int,
+        preferDirectMl: Boolean
+    ): Pair<FloatArray, LongArray> {
+        val env = OrtEnvironment.getEnvironment()
+        val (encSession, colSession) = getOrCreateRefSessions(modelDir, cpuThreads, preferDirectMl)
+
+        val (tokensData, tokensShape, brakeData, brakeShape) = if (refRgbTensor != null) {
+            if (cachedRefKey == refKey && cachedRefTokens != null && cachedRefTokensShape != null && cachedRefBrake != null && cachedRefBrakeShape != null) {
+                QuadTensor(cachedRefTokens!!, cachedRefTokensShape!!, cachedRefBrake!!, cachedRefBrakeShape!!)
+            } else {
+                val encTensors = mutableListOf<OnnxTensor>()
+                try {
+                    val refInputName = if (encSession.inputNames.contains("ref")) "ref" else encSession.inputNames.first()
+                    val encInputs = mapOf(
+                        refInputName to createTypedFloatTensor(
+                            env, encSession, refInputName, refRgbTensor, longArrayOf(1L, 3L, 256L, 256L), encTensors
+                        )
+                    )
+                    encSession.run(encInputs).use { res ->
+                        val tokTensor = extractNamedOrIndexTensor(res, encSession, "tokens", 0)
+                        val brkTensor = extractNamedOrIndexTensor(res, encSession, "brake", 1)
+                        val tokArr = extractFloatArray(tokTensor)
+                        val tokShape = tokTensor.info.shape
+                        val brkArr = extractFloatArray(brkTensor)
+                        val brkShape = brkTensor.info.shape
+                        cachedRefKey = refKey
+                        cachedRefTokens = tokArr
+                        cachedRefTokensShape = tokShape
+                        cachedRefBrake = brkArr
+                        cachedRefBrakeShape = brkShape
+                        QuadTensor(tokArr, tokShape, brkArr, brkShape)
+                    }
+                } finally {
+                    encTensors.forEach { runCatching { it.close() } }
+                }
+            }
+        } else {
+            val nullFile = File(modelDir, "null-tokens.bin")
+            val tokArr = if (nullFile.exists() && nullFile.length() >= 16384L * 4L) {
+                val bytes = nullFile.readBytes()
+                val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                FloatArray(16384) { bb.float }
+            } else {
+                FloatArray(64 * 256)
+            }
+            QuadTensor(tokArr, longArrayOf(1L, 64L, 256L), floatArrayOf(1.0f), longArrayOf(1L))
+        }
+
+        val colTensors = mutableListOf<OnnxTensor>()
+        try {
+            val inputs = linkedMapOf<String, OnnxTensor>()
+            inputs["gray"] = createTypedFloatTensor(env, colSession, "gray", grayBuffer, grayShape, colTensors)
+            inputs["small"] = createTypedFloatTensor(
+                env, colSession, "small", smallBuffer, longArrayOf(1L, 1L, 256L, 256L), colTensors
+            )
+            inputs["tokens"] = createTypedFloatTensor(env, colSession, "tokens", tokensData, tokensShape, colTensors)
+            inputs["brake"] = createTypedFloatTensor(env, colSession, "brake", brakeData, brakeShape, colTensors)
+
+            colSession.run(inputs).use { res ->
+                val outTensor = extractNamedOrIndexTensor(res, colSession, "rgb", 0)
+                return extractFloatArray(outTensor) to outTensor.info.shape
+            }
+        } finally {
+            colTensors.forEach { runCatching { it.close() } }
+        }
+    }
+
+    override fun runSanaDiffusionInference(
+        modelDir: File,
+        bwTensor: FloatArray,
+        bwShape: LongArray,
+        condTagIds: LongArray,
+        seed: Long,
+        steps: Int,
+        cfgScale: Float,
+        stepCacheThreshold: Float,
+        cpuThreads: Int,
+        preferDirectMl: Boolean,
+        isCancelled: () -> Boolean
+    ): Pair<FloatArray, LongArray> {
+        val env = OrtEnvironment.getEnvironment()
+        val bundle = getOrCreateSanaSessions(modelDir, cpuThreads)
+
+        // 1. Encode BW page once
+        var zBw: FloatArray
+        var zBwShape: LongArray
+        var feat: FloatArray
+        var featShape: LongArray
+        val encTrack = mutableListOf<OnnxTensor>()
+        try {
+            val encIn = mapOf(
+                "bw" to createTypedFloatTensor(env, bundle.encode, "bw", bwTensor, bwShape, encTrack)
+            )
+            bundle.encode.run(encIn).use { res ->
+                val t0 = extractNamedOrIndexTensor(res, bundle.encode, "z_bw", 0)
+                val t1 = extractNamedOrIndexTensor(res, bundle.encode, "feat", 1)
+                zBw = extractFloatArray(t0)
+                zBwShape = t0.info.shape
+                feat = extractFloatArray(t1)
+                featShape = t1.info.shape
+            }
+        } finally {
+            encTrack.forEach { runCatching { it.close() } }
+        }
+
+        val zBw2 = concatBatch2(zBw)
+        val zBw2Shape = zBwShape.clone().also { it[0] = it[0] * 2L }
+        val feat2 = concatBatch2(feat)
+        val feat2Shape = featShape.clone().also { it[0] = it[0] * 2L }
+        val tagIds2 = LongArray(10) { idx -> if (idx < 5) condTagIds.getOrElse(idx) { 0L } else 0L }
+
+        val hLat = (bwShape[2] / 32L).toInt().coerceAtLeast(1)
+        val wLat = (bwShape[3] / 32L).toInt().coerceAtLeast(1)
+        val zShape = longArrayOf(1L, 32L, hLat.toLong(), wLat.toLong())
+        val rng = java.util.Random(seed)
+        val z = FloatArray(32 * hLat * wLat) { rng.nextGaussian().toFloat() }
+        val s = computeSanaSigmas(steps.coerceIn(4, 30), 3.0f)
+
+        var lastR0: FloatArray? = null
+        var tail: FloatArray? = null
+        var inARow = 0
+
+        for (i in 0 until steps.coerceIn(4, 30)) {
+            if (isCancelled()) throw CancellationException("Sana inference cancelled")
+            val stepT = floatArrayOf(s[i] * 1000f, s[i] * 1000f)
+            val z2 = concatBatch2(z)
+            val z2Shape = zShape.clone().also { it[0] = 2L }
+
+            var h0: FloatArray; var h0Shape: LongArray
+            var r0: FloatArray
+            var encOut: FloatArray; var encShape: LongArray
+            var temb: FloatArray; var tembShape: LongArray
+            var embT: FloatArray; var embTShape: LongArray
+
+            val headTrack = mutableListOf<OnnxTensor>()
+            try {
+                val tagTensor = OnnxTensor.createTensor(env, LongBuffer.wrap(tagIds2), longArrayOf(2L, 5L)).also { headTrack.add(it) }
+                val headIn = linkedMapOf(
+                    "z_t" to createTypedFloatTensor(env, bundle.head, "z_t", z2, z2Shape, headTrack),
+                    "z_bw" to createTypedFloatTensor(env, bundle.head, "z_bw", zBw2, zBw2Shape, headTrack),
+                    "feat" to createTypedFloatTensor(env, bundle.head, "feat", feat2, feat2Shape, headTrack),
+                    "t" to createTypedFloatTensor(env, bundle.head, "t", stepT, longArrayOf(2L), headTrack),
+                    "tag_ids" to tagTensor
+                )
+                bundle.head.run(headIn).use { res ->
+                    val th0 = extractNamedOrIndexTensor(res, bundle.head, "h0", 0)
+                    val tr0 = extractNamedOrIndexTensor(res, bundle.head, "r0", 1)
+                    val tenc = extractNamedOrIndexTensor(res, bundle.head, "enc", 2)
+                    val ttemb = extractNamedOrIndexTensor(res, bundle.head, "temb", 3)
+                    val tembT = extractNamedOrIndexTensor(res, bundle.head, "emb_t", 4)
+                    h0 = extractFloatArray(th0); h0Shape = th0.info.shape
+                    r0 = extractFloatArray(tr0)
+                    encOut = extractFloatArray(tenc); encShape = tenc.info.shape
+                    temb = extractFloatArray(ttemb); tembShape = ttemb.info.shape
+                    embT = extractFloatArray(tembT); embTShape = tembT.info.shape
+                }
+            } finally {
+                headTrack.forEach { runCatching { it.close() } }
+            }
+
+            val prevR0 = lastR0
+            val prevTail = tail
+            val canSkipBlocks = stepCacheThreshold > 0f && prevTail != null && prevR0 != null && inARow < 2 &&
+                (meanAbsDiff(r0, prevR0) / max(meanAbs(prevR0), 1e-8f)) < stepCacheThreshold
+
+            val hn: FloatArray
+            val hnShape: LongArray
+            if (canSkipBlocks && prevTail != null) {
+                hn = FloatArray(h0.size) { k -> h0[k] + prevTail[k] }
+                hnShape = h0Shape
+                inARow++
+            } else {
+                val blkTrack = mutableListOf<OnnxTensor>()
+                try {
+                    val blkIn = linkedMapOf(
+                        "h0" to createTypedFloatTensor(env, bundle.blocks, "h0", h0, h0Shape, blkTrack),
+                        "feat" to createTypedFloatTensor(env, bundle.blocks, "feat", feat2, feat2Shape, blkTrack),
+                        "enc" to createTypedFloatTensor(env, bundle.blocks, "enc", encOut, encShape, blkTrack),
+                        "temb" to createTypedFloatTensor(env, bundle.blocks, "temb", temb, tembShape, blkTrack)
+                    )
+                    bundle.blocks.run(blkIn).use { res ->
+                        val thn = extractNamedOrIndexTensor(res, bundle.blocks, "hn", 0)
+                        hn = extractFloatArray(thn)
+                        hnShape = thn.info.shape
+                    }
+                } finally {
+                    blkTrack.forEach { runCatching { it.close() } }
+                }
+                lastR0 = r0
+                tail = FloatArray(hn.size) { k -> hn[k] - h0[k] }
+                inARow = 0
+            }
+
+            val v: FloatArray
+            val outTrack = mutableListOf<OnnxTensor>()
+            try {
+                val outIn = linkedMapOf(
+                    "hn" to createTypedFloatTensor(env, bundle.out, "hn", hn, hnShape, outTrack),
+                    "emb_t" to createTypedFloatTensor(env, bundle.out, "emb_t", embT, embTShape, outTrack),
+                    "feat" to createTypedFloatTensor(env, bundle.out, "feat", feat2, feat2Shape, outTrack)
+                )
+                bundle.out.run(outIn).use { res ->
+                    v = extractFloatArray(extractNamedOrIndexTensor(res, bundle.out, "v", 0))
+                }
+            } finally {
+                outTrack.forEach { runCatching { it.close() } }
+            }
+
+            val dt = s[i + 1] - s[i]
+            val half = z.size
+            for (k in 0 until half) {
+                val vc = v[k]
+                val vu = v[half + k]
+                z[k] += dt * (vu + cfgScale * (vc - vu))
+            }
+        }
+
+        if (isCancelled()) throw CancellationException("Sana inference cancelled")
+
+        val decTrack = mutableListOf<OnnxTensor>()
+        try {
+            val decIn = linkedMapOf(
+                "z" to createTypedFloatTensor(env, bundle.decode, "z", z, zShape, decTrack),
+                "bw" to createTypedFloatTensor(env, bundle.decode, "bw", bwTensor, bwShape, decTrack),
+                "ink" to createTypedFloatTensor(env, bundle.decode, "ink", floatArrayOf(1.0f), longArrayOf(1L), decTrack)
+            )
+            bundle.decode.run(decIn).use { res ->
+                val rgbTensor = extractNamedOrIndexTensor(res, bundle.decode, "rgb", 0)
+                return extractFloatArray(rgbTensor) to rgbTensor.info.shape
+            }
+        } finally {
+            decTrack.forEach { runCatching { it.close() } }
+        }
+    }
+
+    private data class QuadTensor(
+        val tokens: FloatArray,
+        val tokensShape: LongArray,
+        val brake: FloatArray,
+        val brakeShape: LongArray
+    )
+
+    private fun extractNamedOrIndexTensor(
+        res: OrtSession.Result,
+        session: OrtSession,
+        preferredName: String,
+        fallbackIndex: Int
+    ): OnnxTensor {
+        val valObj = if (session.outputNames.contains(preferredName)) {
+            res.get(preferredName).get()
+        } else {
+            res.get(fallbackIndex)
+        }
+        return valObj as OnnxTensor
+    }
+
+    private fun concatBatch2(src: FloatArray): FloatArray {
+        val out = FloatArray(src.size * 2)
+        System.arraycopy(src, 0, out, 0, src.size)
+        System.arraycopy(src, 0, out, src.size, src.size)
+        return out
+    }
+
+    private fun computeSanaSigmas(steps: Int, shift: Float): FloatArray {
+        fun shifted(s: Float): Float = shift * s / (1f + (shift - 1f) * s)
+        val end = shifted(1f / 1000f)
+        val out = FloatArray(steps + 1)
+        for (i in 0 until steps) {
+            val lin = if (steps <= 1) 1f else 1f - (i.toFloat() / (steps - 1).toFloat()) * (1f - end)
+            out[i] = shifted(lin)
+        }
+        out[steps] = 0f
+        return out
+    }
+
+    private fun meanAbs(a: FloatArray): Float {
+        if (a.isEmpty()) return 0f
+        var sum = 0.0
+        for (v in a) sum += abs(v)
+        return (sum / a.size.toDouble()).toFloat()
+    }
+
+    private fun meanAbsDiff(a: FloatArray, b: FloatArray): Float {
+        val n = minOf(a.size, b.size)
+        if (n == 0) return 0f
+        var sum = 0.0
+        for (i in 0 until n) sum += abs(a[i] - b[i])
+        return (sum / n.toDouble()).toFloat()
+    }
+
+    @Synchronized
+    private fun getOrCreateMangaLightSamSessions(
+        samEncoderFile: File,
+        generatorFile: File,
+        cpuThreads: Int,
+        preferDirectMl: Boolean
+    ): Pair<OrtSession, OrtSession> {
+        val encPath = samEncoderFile.absolutePath
+        val genPath = generatorFile.absolutePath
+        val enc = samEncoderSession
+        val gen = samGeneratorSession
+        if (enc != null && gen != null && cachedSamEncoderPath == encPath && cachedSamGeneratorPath == genPath && cachedSamThreads == cpuThreads && cachedSamDirectMl == preferDirectMl) {
+            return enc to gen
+        }
+        runCatching { enc?.close() }
+        runCatching { gen?.close() }
+        samEncoderSession = null
+        samGeneratorSession = null
+
+        require(samEncoderFile.exists() && generatorFile.exists()) {
+            "Missing Manga Light v6 SAM files (${samEncoderFile.name}, ${generatorFile.name})"
+        }
+        val (createdSam, _) = createSessionWithCpuFallback(encPath, cpuThreads, preferDirectMl)
+        val (createdGen, genProv) = createSessionWithCpuFallback(genPath, cpuThreads, preferDirectMl)
+        providerUsed = "$genProv + SAM2.1"
+        samEncoderSession = createdSam
+        samGeneratorSession = createdGen
+        cachedSamEncoderPath = encPath
+        cachedSamGeneratorPath = genPath
+        cachedSamThreads = cpuThreads
+        cachedSamDirectMl = preferDirectMl
+        return createdSam to createdGen
+    }
+
+    override fun runMangaLightV6WithSamInference(
+        samEncoderFile: File,
+        generatorFile: File,
+        lBwBuffer: FloatArray,
+        lBwShape: LongArray,
+        samRgbTensor: FloatArray,
+        cpuThreads: Int,
+        preferDirectMl: Boolean
+    ): Pair<FloatArray, LongArray> {
+        val env = OrtEnvironment.getEnvironment()
+        val (samSess, genSess) = getOrCreateMangaLightSamSessions(samEncoderFile, generatorFile, cpuThreads, preferDirectMl)
+
+        var samLevel0: FloatArray
+        var samLevel0Shape: LongArray
+        var samLevel1: FloatArray
+        var samLevel1Shape: LongArray
+        val samTensors = mutableListOf<OnnxTensor>()
+        try {
+            val rgbInName = if (samSess.inputNames.contains("rgb_input")) "rgb_input" else samSess.inputNames.first()
+            val samInputs = mapOf(
+                rgbInName to createTypedFloatTensor(env, samSess, rgbInName, samRgbTensor, longArrayOf(1L, 3L, 1024L, 1024L), samTensors)
+            )
+            samSess.run(samInputs).use { res ->
+                val t0 = extractNamedOrIndexTensor(res, samSess, "sam_level0", 0)
+                val t1 = extractNamedOrIndexTensor(res, samSess, "sam_level1", 1)
+                samLevel0 = extractFloatArray(t0)
+                samLevel0Shape = t0.info.shape
+                samLevel1 = extractFloatArray(t1)
+                samLevel1Shape = t1.info.shape
+            }
+        } finally {
+            samTensors.forEach { runCatching { it.close() } }
+        }
+
+        val genTensors = mutableListOf<OnnxTensor>()
+        try {
+            val inputs = linkedMapOf<String, OnnxTensor>()
+            inputs["L_bw"] = createTypedFloatTensor(env, genSess, "L_bw", lBwBuffer, lBwShape, genTensors)
+            inputs["sam_level0"] = createTypedFloatTensor(env, genSess, "sam_level0", samLevel0, samLevel0Shape, genTensors)
+            inputs["sam_level1"] = createTypedFloatTensor(env, genSess, "sam_level1", samLevel1, samLevel1Shape, genTensors)
+            inputs["wd14_embedding"] = createTypedFloatTensor(
+                env, genSess, "wd14_embedding", FloatArray(1024), longArrayOf(1L, 1024L), genTensors
+            )
+            genSess.run(inputs).use { res ->
+                val rgbTensor = extractNamedOrIndexTensor(res, genSess, "rgb_pred", 0)
+                return extractFloatArray(rgbTensor) to rgbTensor.info.shape
+            }
+        } finally {
+            genTensors.forEach { runCatching { it.close() } }
+        }
+    }
+
     override fun activeExecutionProvider(): String = providerUsed
 
     @Synchronized
     override fun closeSession() {
         runCatching { session?.close() }
+        runCatching { refEncoderSession?.close() }
+        runCatching { refColorizerSession?.close() }
+        runCatching { samEncoderSession?.close() }
+        runCatching { samGeneratorSession?.close() }
+        runCatching { sanaBundle?.close() }
         session = null
+        refEncoderSession = null
+        refColorizerSession = null
+        samEncoderSession = null
+        samGeneratorSession = null
+        sanaBundle = null
         cachedModelPath = null
+        cachedRefDir = null
+        cachedRefKey = null
+        cachedSamEncoderPath = null
+        cachedSamGeneratorPath = null
     }
 }

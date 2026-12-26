@@ -9,6 +9,7 @@ plugins {
 
 dependencies {
     implementation(project(":shared"))
+    implementation(libs.zxing.core)
 
     implementation(compose.desktop.currentOs)
 
@@ -66,7 +67,7 @@ compose.desktop {
                 TargetFormat.Rpm
             )
             packageName = "KotatsuDesktop"
-            packageVersion = "0.4.8"
+            packageVersion = "0.4.9"
             vendor = "Kotatsu-Redo (Fork)"
             description = "Kotatsu-Redo (Fork) - Unofficial Desktop Manga & Manhwa Reader"
 
@@ -77,6 +78,7 @@ compose.desktop {
                 "java.net.http",
                 "java.xml",
                 "jdk.crypto.ec",
+                "jdk.httpserver",
                 "jdk.unsupported",
                 "jdk.zipfs"
             )

@@ -218,6 +218,7 @@ fun MangaPageImage(
     overrideImageFile: File? = null,
     rotationDegrees: Int = 0,
     onResolvedImageReady: ((Any) -> Unit)? = null,
+    onImageDimensionsMeasured: ((width: Int, height: Int) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var resolvedUrl by remember(page) { mutableStateOf<String?>(null) }
@@ -338,6 +339,11 @@ fun MangaPageImage(
                             // Slice tall webtoon strips (> 4096px) into crisp 2048px vertical chunks
                             val bmpImage = state.result.image as? coil3.BitmapImage
                             val skiaBitmap = bmpImage?.bitmap
+                            val measuredW = skiaBitmap?.width ?: state.result.image.width
+                            val measuredH = skiaBitmap?.height ?: state.result.image.height
+                            if (measuredW > 0 && measuredH > 0) {
+                                onImageDimensionsMeasured?.invoke(measuredW, measuredH)
+                            }
                             if (skiaBitmap != null && skiaBitmap.height > 4096 && contentScale == ContentScale.FillWidth) {
                                 val chunkHeight = 2048
                                 val chunks = mutableListOf<androidx.compose.ui.graphics.ImageBitmap>()

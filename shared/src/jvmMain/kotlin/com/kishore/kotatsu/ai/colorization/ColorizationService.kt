@@ -156,6 +156,7 @@ class ColorizationService(
             val cached = cacheFileFor(pageKey, cacheDirKey)
             val sourceImg = OnnxPanelDetector.decodeImage(imageBytes)
                 ?: error("Unable to decode manga page image")
+            val pageAnalysis = ColorizationImageProcessor.analyzeSourcePage(sourceImg)
 
             if (!forceReprocess && cached.exists() && cached.length() > 0L) {
                 val cachedImg = ImageIO.read(cached)
@@ -166,7 +167,7 @@ class ColorizationService(
                         modelName = spec.name,
                         styleName = settings.style.label,
                         presetName = settings.resolvedPreset().label,
-                        executionProvider = "Cached",
+                        executionProvider = if (pageAnalysis.isBlankOrUniform) "Blank Page (Preserved)" else "Cached",
                         processedW = cachedImg.width,
                         processedH = cachedImg.height,
                         inputShape = longArrayOf(),
@@ -176,6 +177,30 @@ class ColorizationService(
                     _lastDiagnostics.value = diag
                     return@runCatching ColorizationResult(cached, diag)
                 }
+            }
+
+            if (pageAnalysis.isBlankOrUniform) {
+                // Blank white/uniform divider pages contain no artwork to colorize; preserve cleanly so batch coloring continues seamlessly
+                val diag = ColorizationImageProcessor.computeDiagnostics(
+                    original = sourceImg,
+                    generated = sourceImg,
+                    modelName = spec.name,
+                    styleName = settings.style.label,
+                    presetName = settings.resolvedPreset().label,
+                    executionProvider = "Blank Page (Preserved)",
+                    processedW = sourceImg.width,
+                    processedH = sourceImg.height,
+                    inputShape = longArrayOf(),
+                    outputShape = longArrayOf(),
+                    inferenceMs = 0L
+                )
+                _lastDiagnostics.value = diag
+                cached.parentFile?.mkdirs()
+                val tmp = File(cached.parentFile, "${cached.name}.tmp")
+                ImageIO.write(sourceImg, "png", tmp)
+                if (cached.exists()) cached.delete()
+                tmp.renameTo(cached)
+                return@runCatching ColorizationResult(cached, diag)
             }
 
             require(modelManager.isModelReady(spec.id)) {
@@ -205,16 +230,72 @@ class ColorizationService(
                 )
 
                 val t0 = System.currentTimeMillis()
-                val (outputArr, outShape) = engine.runInference(
-                    modelFile = modelFile,
-                    inputName = spec.inputName,
-                    outputName = spec.outputName,
-                    inputBuffer = prepared.mainTensor,
-                    inputShape = prepared.mainShape,
-                    smallBuffer = prepared.smallTensor,
-                    cpuThreads = settings.cpuThreads,
-                    preferDirectMl = settings.preferGpuDirectMl
-                )
+                val (outputArr, outShape) = when (spec.adapterType) {
+                    ColorizationAdapterType.COLORUNET_REF_GUIDED -> {
+                        val refFile = settings.referenceImagePath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+                        val refTensor = refFile?.let { ColorizationImageProcessor.prepareColorUNetReferenceTensor(it) }
+                        val refKey = refFile?.let { "${it.absolutePath}:${it.lastModified()}" } ?: "null"
+                        val smallBuf = prepared.smallTensor ?: error("Missing small tensor for ColorUNet-Ref")
+                        engine.runColorUNetReferenceInference(
+                            modelDir = modelManager.modelDir(spec),
+                            grayBuffer = prepared.mainTensor,
+                            grayShape = prepared.mainShape,
+                            smallBuffer = smallBuf,
+                            refRgbTensor = refTensor,
+                            refKey = refKey,
+                            cpuThreads = settings.cpuThreads,
+                            preferDirectMl = settings.preferGpuDirectMl
+                        )
+                    }
+                    ColorizationAdapterType.MANGA_LIGHT_V6_SAM -> {
+                        val dir = modelManager.modelDir(spec)
+                        val samEncoder = File(dir, "manga-light-v6-sam-encoder.onnx")
+                        val samRgb = ColorizationImageProcessor.prepareMangaLightSamInput(sourceImg)
+                        engine.runMangaLightV6WithSamInference(
+                            samEncoderFile = samEncoder,
+                            generatorFile = modelFile,
+                            lBwBuffer = prepared.mainTensor,
+                            lBwShape = prepared.mainShape,
+                            samRgbTensor = samRgb,
+                            cpuThreads = settings.cpuThreads,
+                            preferDirectMl = settings.preferGpuDirectMl
+                        )
+                    }
+                    ColorizationAdapterType.SANA_DIFFUSION_INT8 -> {
+                        val tagIds = ColorizationImageProcessor.sanaTagIdsFor(
+                            style = settings.style,
+                            preset = resolvedPreset,
+                            custom = settings.customPalette
+                        )
+                        val seed = (pageKey.hashCode().toLong() and 0x7FFFFFFFL)
+                        val job = currentCoroutineContext()[Job]
+                        engine.runSanaDiffusionInference(
+                            modelDir = modelManager.modelDir(spec),
+                            bwTensor = prepared.mainTensor,
+                            bwShape = prepared.mainShape,
+                            condTagIds = tagIds,
+                            seed = seed,
+                            steps = 20,
+                            cfgScale = 2.0f,
+                            stepCacheThreshold = 0.15f,
+                            cpuThreads = settings.cpuThreads,
+                            preferDirectMl = false,
+                            isCancelled = { job?.isActive == false }
+                        )
+                    }
+                    else -> {
+                        engine.runInference(
+                            modelFile = modelFile,
+                            inputName = spec.inputName,
+                            outputName = spec.outputName,
+                            inputBuffer = prepared.mainTensor,
+                            inputShape = prepared.mainShape,
+                            smallBuffer = prepared.smallTensor,
+                            cpuThreads = settings.cpuThreads,
+                            preferDirectMl = settings.preferGpuDirectMl
+                        )
+                    }
+                }
                 val inferenceMs = System.currentTimeMillis() - t0
 
                 val colorizedImg = ColorizationImageProcessor.decodeAndRestoreInk(
@@ -243,17 +324,21 @@ class ColorizationService(
                 )
                 _lastDiagnostics.value = diag
 
-                // Never display false success if the output has no meaningful color change
-                if (diag.coloredPixelPercent < 0.5f && diag.changedPixelPercent < 1.0f) {
+                // Never display false success if a non-blank grayscale artwork produces no meaningful color change
+                val outputImg = if (!pageAnalysis.isAlreadyColored && diag.coloredPixelPercent < 0.5f && diag.changedPixelPercent < 1.0f) {
                     error(
                         "No meaningful color change detected (${String.format("%.2f", diag.coloredPixelPercent)}% colored). " +
                             "Try another model or style."
                     )
+                } else if (pageAnalysis.isAlreadyColored && diag.changedPixelPercent < 1.0f) {
+                    sourceImg
+                } else {
+                    colorizedImg
                 }
 
                 cached.parentFile?.mkdirs()
                 val tmp = File(cached.parentFile, "${cached.name}.tmp")
-                ImageIO.write(colorizedImg, "png", tmp)
+                ImageIO.write(outputImg, "png", tmp)
                 if (cached.exists()) cached.delete()
                 tmp.renameTo(cached)
                 ColorizationResult(cached, diag)
@@ -274,30 +359,53 @@ class ColorizationService(
         )
 
         activeChapterJobs[chapterId] = scope.launch {
+            var skippedPages = 0
+            var lastSkipReason: String? = null
+            var lastMs = 0L
             try {
                 pages.forEachIndexed { idx, (pageKey, loader) ->
                     ensureActive()
                     val existing = getCachedColorizedFile(pageKey, settings)
-                    var lastMs = 0L
                     if (existing != null) {
                         onPageReady(pageKey, existing)
                     } else {
-                        val bytes = loader()
-                        val res = colorizePage(pageKey, bytes, settings)
-                        res.onSuccess { cr ->
-                            lastMs = cr.diagnostics.inferenceMs
-                            onPageReady(pageKey, cr.outputFile)
-                        }.onFailure { err ->
-                            if (err is CancellationException) throw err
-                            error("Page ${idx + 1}: ${err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName}")
+                        try {
+                            val bytes = loader()
+                            val res = colorizePage(pageKey, bytes, settings)
+                            res.onSuccess { cr ->
+                                lastMs = cr.diagnostics.inferenceMs
+                                onPageReady(pageKey, cr.outputFile)
+                            }.onFailure { err ->
+                                if (err is CancellationException) throw err
+                                skippedPages++
+                                lastSkipReason = "Page ${idx + 1}: ${err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName}"
+                                System.err.println("[ColorizationService] Skipping $lastSkipReason")
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            skippedPages++
+                            lastSkipReason = "Page ${idx + 1}: ${e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName}"
+                            System.err.println("[ColorizationService] Skipping $lastSkipReason")
                         }
                     }
                     _chapterProgress.value = _chapterProgress.value + (
                         chapterId to ChapterColorizationProgress(idx + 1, pages.size, isRunning = true, lastInferenceMs = lastMs)
                     )
                 }
+                val summaryErr = when {
+                    skippedPages >= pages.size -> lastSkipReason ?: "No pages could be colorized"
+                    skippedPages > 0 -> "Skipped $skippedPages page(s): ${lastSkipReason.orEmpty()}"
+                    else -> null
+                }
                 _chapterProgress.value = _chapterProgress.value + (
-                    chapterId to ChapterColorizationProgress(pages.size, pages.size, isRunning = false)
+                    chapterId to ChapterColorizationProgress(
+                        completedPages = pages.size,
+                        totalPages = pages.size,
+                        isRunning = false,
+                        lastInferenceMs = lastMs,
+                        errorMessage = summaryErr
+                    )
                 )
             } catch (e: CancellationException) {
                 _chapterProgress.value = _chapterProgress.value - chapterId
@@ -374,17 +482,32 @@ class ColorizationService(
                         )
                         val bytes = loader()
                         val res = colorizePage(pageKey, bytes, settings)
-                        val outFile = res.getOrThrow().outputFile
-                        resolvedFiles.add(outFile)
-                        onPageColorized(pageKey, outFile)
-                        _cbzExportProgress.value = _cbzExportProgress.value + (
-                            chapterId to ChapterCbzExportProgress(
-                                completedPages = idx + 1,
-                                totalPages = pages.size,
-                                phase = "Colorized page ${idx + 1}/${pages.size}",
-                                isRunning = true
+                        val outFile = res.getOrNull()?.outputFile
+                        if (outFile != null) {
+                            resolvedFiles.add(outFile)
+                            onPageColorized(pageKey, outFile)
+                            _cbzExportProgress.value = _cbzExportProgress.value + (
+                                chapterId to ChapterCbzExportProgress(
+                                    completedPages = idx + 1,
+                                    totalPages = pages.size,
+                                    phase = "Colorized page ${idx + 1}/${pages.size}",
+                                    isRunning = true
+                                )
                             )
-                        )
+                        } else {
+                            val err = res.exceptionOrNull()
+                            if (err is CancellationException) throw err
+                            resolvedFiles.add(null)
+                            fallbackBytes[idx] = bytes
+                            _cbzExportProgress.value = _cbzExportProgress.value + (
+                                chapterId to ChapterCbzExportProgress(
+                                    completedPages = idx + 1,
+                                    totalPages = pages.size,
+                                    phase = "Preserved original page ${idx + 1}/${pages.size}",
+                                    isRunning = true
+                                )
+                            )
+                        }
                     } else {
                         val anyCached = listCachedVariantsForPage(pageKey).firstOrNull()?.file
                         resolvedFiles.add(anyCached)

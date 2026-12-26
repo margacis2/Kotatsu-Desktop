@@ -1,0 +1,11 @@
+-keep class com.kishore.kotatsu.companion.** { *; }
+-keep class com.kishore.kotatsu.companion.core.** { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations
+-keep class kotlinx.serialization.** { *; }
+-keep,includedescriptorclasses class com.kishore.kotatsu.**$$serializer { *; }
+-keepclassmembers class com.kishore.kotatsu.** { *** Companion; }
+-keepclasseswithmembers class com.kishore.kotatsu.** { *** serializer(...); }
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+-dontwarn okhttp3.**
+-dontwarn okio.**

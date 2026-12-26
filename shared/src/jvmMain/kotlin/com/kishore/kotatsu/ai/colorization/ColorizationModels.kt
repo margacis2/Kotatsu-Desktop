@@ -17,17 +17,30 @@ enum class ColorizationModelTier(val label: String) {
 enum class ColorizationAdapterType {
     /** lookx2/manga-colorization: input [1,5,H,W] -> rgb [1,3,H,W] in [-1, 1] */
     SKETCH_AND_HINTS_MINUS1_1,
-    /** Faridzar/manga-colorization-v2-onnx: input [1,5,H,W] -> rgb [1,3,H,W] in [0, 1] */
+    /** Faridzar/manga-colorization-v2-onnx & ifritraen/manga-colorization-v2-fp32: input [1,5,H,W] -> rgb [1,3,H,W] in [0, 1] */
     SKETCH_AND_HINTS_0_1,
     /** PianoNic/ColorUNet-Manga-61M: gray [1,1,H,W] + small [1,1,256,256] -> rgb [1,3,H,W] in [0, 1] */
     COLORUNET_GRAY_SMALL,
+    /** PianoNic/ColorUNet-Manga-61M Reference-Guided: ref-encoder-fp16 + colorizer-ref-fp16 + null-tokens.bin */
+    COLORUNET_REF_GUIDED,
     /** User-2468/mini-unet-colorizer: L [1,1,256,256] in [-1, 1] -> ab [1,2,256,256] CIELAB */
     LAB_L_MINUS1_1_TO_AB,
     /** irhamtri/ddcolor-onnx: input [1,3,512,512] grey RGB [0,1] -> output [1,2,512,512] CIELAB ab */
     DDCOLOR_LAB_RGB_TO_AB,
-    /** sharky172/manga-light-colorizer: L_bw [1,1,H,W] + SAM/WD14 inputs -> rgb [1,3,H,W] in [-1, 1] */
-    MANGA_LIGHT_V6_GAN
+    /** sharky172/manga-light-colorizer: L_bw [1,1,H,W] + zeroed SAM/WD14 inputs -> rgb_pred [1,3,H,W] in [-1, 1] */
+    MANGA_LIGHT_V6_GAN,
+    /** sharky172/manga-light-colorizer Full Dual-Stage: v6_sam_encoder.onnx -> v6_generator.onnx */
+    MANGA_LIGHT_V6_SAM,
+    /** masterofaudio2077/sana-manga-coloring-onnx-int8: 600M Sana DiT 20-step Euler flow INT8 ONNX */
+    SANA_DIFFUSION_INT8
 }
+
+data class ModelComponentFile(
+    val downloadUrl: String,
+    val fileName: String,
+    val expectedSizeBytes: Long,
+    val sha256: String
+)
 
 enum class ColorizationContentPreset(
     val label: String,
@@ -94,8 +107,21 @@ data class ColorizationModelSpec(
     val supportsReference: Boolean = true,
     val abScale: Float = 1.0f,
     val abMaxChroma: Float = 128f,
-    val abFaintThreshold: Float = 0f
-)
+    val abFaintThreshold: Float = 0f,
+    val modelSubdir: String = "",
+    val primaryFileSizeBytes: Long = 0L,
+    val auxiliaryFiles: List<ModelComponentFile> = emptyList()
+) {
+    fun allFiles(): List<ModelComponentFile> {
+        val primary = ModelComponentFile(
+            downloadUrl = downloadUrl,
+            fileName = fileName,
+            expectedSizeBytes = if (primaryFileSizeBytes > 0L) primaryFileSizeBytes else expectedSizeBytes,
+            sha256 = sha256
+        )
+        return listOf(primary) + auxiliaryFiles
+    }
+}
 
 data class ColorizationSettings(
     val activeModelId: String = "manga_colorizer_v2_int8",
@@ -158,6 +184,49 @@ interface ColorizationEngine {
         inputBuffer: FloatArray,
         inputShape: LongArray,
         smallBuffer: FloatArray? = null,
+        cpuThreads: Int,
+        preferDirectMl: Boolean
+    ): Pair<FloatArray, LongArray>
+
+    /**
+     * Two-session reference-guided ColorUNet-Manga inference:
+     * runs ref-encoder-fp16.onnx when refRgbTensor != null (or reads null-tokens.bin otherwise),
+     * then executes colorizer-ref-fp16.onnx with gray, small, tokens, brake.
+     */
+    fun runColorUNetReferenceInference(
+        modelDir: File,
+        grayBuffer: FloatArray,
+        grayShape: LongArray,
+        smallBuffer: FloatArray,
+        refRgbTensor: FloatArray?,
+        refKey: String,
+        cpuThreads: Int,
+        preferDirectMl: Boolean
+    ): Pair<FloatArray, LongArray>
+
+    /**
+     * Multi-session 600M Sana Diffusion Transformer INT8 ONNX pipeline (encode -> 20x Euler CFG [head -> blocks -> out] -> decode).
+     */
+    fun runSanaDiffusionInference(
+        modelDir: File,
+        bwTensor: FloatArray,
+        bwShape: LongArray,
+        condTagIds: LongArray,
+        seed: Long,
+        steps: Int = 20,
+        cfgScale: Float = 2.0f,
+        stepCacheThreshold: Float = 0.15f,
+        cpuThreads: Int,
+        preferDirectMl: Boolean,
+        isCancelled: () -> Boolean = { false }
+    ): Pair<FloatArray, LongArray>
+
+    fun runMangaLightV6WithSamInference(
+        samEncoderFile: File,
+        generatorFile: File,
+        lBwBuffer: FloatArray,
+        lBwShape: LongArray,
+        samRgbTensor: FloatArray,
         cpuThreads: Int,
         preferDirectMl: Boolean
     ): Pair<FloatArray, LongArray>

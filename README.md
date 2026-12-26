@@ -47,7 +47,7 @@ An unofficial community-developed desktop fork of [Kotatsu-Redo](https://github.
 - **Reading Modes:**
   - **Single Page** (with fit modes: `Fit Screen`, `Fit Width`, `Fit Height`, `Original Size`, plus `RTL`/`LTR` direction)
   - **Two-Page Spread** (with spread page offset control)
-  - **Webtoon Scroll** (continuous vertical scrolling with adjustable page width %, spacing, auto-scroll, and 90° clockwise/counterclockwise image rotation + portrait/landscape orientation handling)
+  - **Webtoon Scroll** (continuous vertical scrolling with auto-detection for Manhwa/Manhua/Webtoons via metadata & tall strip aspect ratio, `↑`/`↓`/`Page Up`/`Page Down` keyboard scrolling, 25%–500% zoom and 20%–100% width scaling, spacing, auto-scroll, and 90° clockwise/counterclockwise image rotation + portrait/landscape orientation handling)
   - **Horizontal Strip**
 - **AI-Assisted Panel Reading Mode:**
   - Detects individual comic/manga panels via local ONNX models (`RF-DETR` / `YOLOv26n`) or geometric contour fallback, crops and zooms each panel cleanly at high readability, and follows your selected `LTR` / `RTL` reading direction.
@@ -56,41 +56,44 @@ An unofficial community-developed desktop fork of [Kotatsu-Redo](https://github.
 
 ### 🎨 Local AI Black-and-White Manga Colorization (ONNX Runtime)
 Runs **100% locally on Windows** (CPU baseline with optional DirectML GPU acceleration and automatic CPU fallback — no cloud APIs or accounts required after model download):
-- **10 Verified Open-Source ONNX Models Across 3 Resource Tiers** *(downloaded on demand with SHA-256 verification)*:
+- **14 Verified Open-Source ONNX Models Across 3 Resource Tiers** *(downloaded on demand with SHA-256 verification)*:
   - **Lightweight:** `Mini-UNet MobileNetV3 (v3.0)` (~15.3 MB, Unlicense), `Manga Colorizer v2 (INT8)` (~31.0 MB, MIT)
-  - **Balanced:** `Manga Colorization v2 (FP16)` (~58.8 MB, MIT), `Manga Colorization v2 (FP16-Safe)` (~58.9 MB, MIT), `ColorUNet-Manga-61M (FP16)` (~63.1 MB, MIT), `DDColor-Tiny Dual-Decoder` (~117.3 MB, Apache-2.0)
-  - **High Quality:** `ColorUNet-Manga-61M (FP32)` (~125.9 MB, MIT), `Manga Light Colorizer v6 (GAN)` (~182.5 MB, CC-BY-NC-SA-4.0), `DDColor Artistic (Large)` (~447.9 MB, Apache-2.0), `DDColor Paper (Large)` (~447.9 MB, Apache-2.0)
+  - **Balanced:** `Manga Colorization v2 (FP16)` (~58.8 MB, MIT), `Manga Colorization v2 (FP16-Safe)` (~58.9 MB, MIT), `ColorUNet-Manga-61M (FP16)` (~63.1 MB, MIT), `DDColor-Tiny Dual-Decoder` (~117.3 MB, Apache-2.0), `Manga Colorization v2 (FP32)` (~117.3 MB, Apache-2.0)
+  - **High Quality:** `ColorUNet-Manga-61M (FP32)` (~125.9 MB, MIT), `ColorUNet-Manga-61M (Reference-Guided)` (~116.7 MB, MIT), `Manga Light Colorizer v6 (GAN)` (~182.5 MB, CC-BY-NC-SA-4.0), `Manga Light Colorizer v6 + SAM 2.1` (~286.4 MB, CC-BY-NC-SA-4.0), `DDColor Artistic (Large)` (~447.9 MB, Apache-2.0), `DDColor Paper (Large)` (~447.9 MB, Apache-2.0), `Sana Manga Coloring (600M DiT INT8)` (~2.52 GB, Apache-2.0)
 - **Presets & 8 Color Output Styles:** Content-aware presets (`Auto`, `Manga`, `Manhwa / Webtoon`, `Manhua`, `Comics`, `Illustration`, `Dark Ink Wash`) and visual styles (`Natural Anime`, `Vibrant Anime`, `Soft Pastel`, `Cinematic`, `Watercolor`, `Manga Print Color`, `Dark Fantasy`, `Custom Palette`), plus optional color-reference image guidance.
 - **Side-by-Side Comparison & Export:** Interactive **Side-by-Side**, **Before/After Slider**, **Original Only**, **Colorized Only**, and **Model A vs Model B** previews; **Original | AI Colorized** toggle inside the reader; save individual colorized PNG pages or **Export CBZ** of a colorized chapter without modifying original source files.
 
 ### 💾 Library, History, Downloads & Android Sync
 - **Library & History Management:** Custom categories, right-click context menus with high-res cover preview, reading progress tracking, incognito mode, single/multi-select/clear-all history deletion with undo, and restart persistence.
 - **Offline Downloads Manager:** Queue single chapters or batches with pause/resume/retry, speed & storage reporting, `.cbz`/`.zip` archive import, `.cbz` export, and corrupted download verification.
-- **Trackers & Android Compatibility:** Two-way tracker integration (**AniList**, **MangaBaka**), **Kotatsu Sync Server** (`kotatsuredo.app` / self-hosted `kotatsu-syncserver`), optional local Wi-Fi LAN sync bridge ([docs/ANDROID_SYNC_COMPATIBILITY.md](docs/ANDROID_SYNC_COMPATIBILITY.md)), JSON backup/export, and Android Kotatsu `.bk.zip` import.
+- **Trackers & Android Companion Sync:**
+  - Native **Android Companion App** (`:androidApp`, package `com.kishore.kotatsu.companion`) with QR & manual pairing over cert-pinned TLS (`kotatsu-pair://v1`), **bidirectional chunked CBZ sharing** (Windows ↔ Android with HTTP `Range`/chunk resume & SHA-256 verification), **exact chapter + page reading progress sync** with conflict recovery, an adaptive multi-mode mobile manga reader, and **on-device ONNX AI colorization** (`onnxruntime-android`).
+  - Two-way tracker integration (**AniList**, **MangaBaka**), **Kotatsu Sync Server** (`kotatsuredo.app` / self-hosted `kotatsu-syncserver`), legacy LAN HTTP bridge ([docs/ANDROID_SYNC_COMPATIBILITY.md](docs/ANDROID_SYNC_COMPATIBILITY.md)), JSON backup/export, and Android Kotatsu `.bk.zip` import.
 
 ---
 
 ## 💻 Supported Platforms
 
 - **Windows 10 & Windows 11 (x64):** Primary release target with native `.msi` installer (including bundled Java 21 runtime, Desktop/Start Menu shortcuts, and automated upgrade support) and standalone Portable `.zip`.
+- **Android 8.0+ (API 26–36, Companion App):** Native Kotlin + Jetpack Compose Android companion app (`:androidApp`) for ARM64 / ARMv7 phones & tablets, pairing locally with Windows over Wi-Fi / hotspot without cloud accounts.
 - **Linux (Source / Gradle):** Compose Multiplatform JVM desktop application (`:desktopApp:run`, `:desktopApp:packageDeb`, `:desktopApp:packageRpm`) with JDK 21+.
 
 ---
 
-## 🚀 Installation (v0.4.8)
+## 🚀 Installation (v0.4.9)
 
-Download **`v0.4.8-win`** from the [**Releases Page**](https://github.com/margacis2/Kotatsu-Desktop/releases/tag/v0.4.8-win):
+Download **`v0.4.9-win`** from the [**Releases Page**](https://github.com/margacis2/Kotatsu-Desktop/releases/tag/v0.4.9-win):
 
 ### Windows 10 / 11
 
 #### Option 1: Windows Installer (`.msi`) — *Recommended*
-1. Download **`Kotatsu-Redo-Fork-0.4.8-Windows-x64.msi`**.
+1. Download **`Kotatsu-Redo-Fork-0.4.9-Windows-x64.msi`**.
 2. Double-click the installer *(if SmartScreen prompts, click **More info → Run anyway**)*.
-   - **Upgrading from `0.4.6` or `0.4.7`:** Run the `0.4.8` `.msi` directly—Windows Installer upgrades the existing installation automatically without deleting your data.
+   - **Upgrading from `0.4.6`, `0.4.7`, or `0.4.8`:** Run the `0.4.9` `.msi` directly—Windows Installer upgrades the existing installation automatically without deleting your data.
 3. Launch **Kotatsu-Redo (Fork)** from your Desktop or Start Menu shortcut.
 
 #### Option 2: Portable Version (`.zip`) — *No Installation Required*
-1. Download **`Kotatsu-Redo-Fork-0.4.8-Windows-x64-Portable.zip`**.
+1. Download **`Kotatsu-Redo-Fork-0.4.9-Windows-x64-Portable.zip`**.
 2. Extract the entire archive to a folder (do not run from inside Windows Explorer's ZIP preview).
 3. Open the extracted `KotatsuDesktop` folder and double-click **`KotatsuDesktop.exe`**.
 
@@ -102,7 +105,8 @@ Download **`v0.4.8-win`** from the [**Releases Page**](https://github.com/margac
 
 | Shortcut | Action |
 | :--- | :--- |
-| `←` / `→` or `Page Up` / `Page Down` | Previous / Next page (respects RTL direction; advances/rewinds chapter at boundaries) |
+| `↑` / `↓` | Smoothly scroll up / down in Webtoon mode (or step page / chapter outside Webtoon mode) |
+| `←` / `→` or `Page Up` / `Page Down` | Previous / Next page (or scroll smoothly in Webtoon mode; respects RTL and advances/rewinds chapter at boundaries) |
 | `Space` / `Shift + Space` | Next / Previous page (or scroll smoothly in Webtoon mode, configurable in Settings) |
 | `Home` / `End` | Jump to first / last page of the chapter |
 | `Backspace` / `Alt + ←` | Navigate backward *(automatically disabled while typing or deleting in search/filter fields)* |
@@ -127,8 +131,8 @@ Download **`v0.4.8-win`** from the [**Releases Page**](https://github.com/margac
   $env:SKIKO_RENDER_API = "SOFTWARE"
   .\KotatsuDesktop.exe
   ```
-- **Portable launch error:** Ensure the entire `Kotatsu-Redo-Fork-0.4.8-Windows-x64-Portable.zip` archive is extracted before launching `KotatsuDesktop.exe`.
-- **Upgrading from very old builds (`<= v0.2.0`):** If upgrading from an ancient pre-fork build produces a JVM launcher conflict, uninstall the pre-fork binary in Windows **Apps & Features** first (`%USERPROFILE%\.kotatsu-desktop` remains untouched) and install `Kotatsu-Redo-Fork-0.4.8-Windows-x64.msi`.
+- **Portable launch error:** Ensure the entire `Kotatsu-Redo-Fork-0.4.9-Windows-x64-Portable.zip` archive is extracted before launching `KotatsuDesktop.exe`.
+- **Upgrading from very old builds (`<= v0.2.0`):** If upgrading from an ancient pre-fork build produces a JVM launcher conflict, uninstall the pre-fork binary in Windows **Apps & Features** first (`%USERPROFILE%\.kotatsu-desktop` remains untouched) and install `Kotatsu-Redo-Fork-0.4.9-Windows-x64.msi`.
 
 ---
 
@@ -137,20 +141,24 @@ Download **`v0.4.8-win`** from the [**Releases Page**](https://github.com/margac
 ### Prerequisites
 - **JDK 21** (JetBrains Runtime / Zulu / Temurin 21)
 - **WiX Toolset 3.x** (handled automatically via Gradle `:downloadWix`/`:unzipWix` on Windows)
+- **Android SDK (API 37.2 build platform)** for compiling `:androidApp` APKs
 
 ### Commands
 ```powershell
 # Run desktop app in development mode
 .\gradlew :desktopApp:run --no-daemon
 
-# Run shared unit & ONNX desktop verification tests
-.\gradlew :shared:jvmTest --no-daemon
+# Run companion core, Android unit tests, and desktop verification tests
+.\gradlew :companionCore:test :androidApp:testDebugUnitTest :shared:jvmTest --no-daemon
 
-# Build standalone portable folder (output: desktopApp/build/compose/releases/main/app/KotatsuDesktop)
+# Build standalone portable desktop folder (output: desktopApp/build/compose/releases/main/app/KotatsuDesktop)
 .\gradlew :desktopApp:createDistributable --no-daemon
 
 # Build Windows .msi installer (output: desktopApp/build/compose/releases/main/msi/)
 .\gradlew :desktopApp:packageMsi --no-daemon
+
+# Build R8-shrunk Android Companion release APKs (arm64-v8a ~15.6 MB, armeabi-v7a ~14.4 MB, universal ~58.8 MB)
+.\gradlew :androidApp:assembleRelease --no-daemon
 ```
 
 ---

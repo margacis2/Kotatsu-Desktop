@@ -1,5 +1,14 @@
 package com.kishore.kotatsu
 
+import com.kishore.kotatsu.companion.core.CompanionBookmarkDto
+import com.kishore.kotatsu.companion.core.CompanionCrypto
+import com.kishore.kotatsu.companion.core.CompanionProgressRecord
+import com.kishore.kotatsu.companion.core.CompanionSyncMerger
+import com.kishore.kotatsu.companion.core.CompanionSyncRequest
+import com.kishore.kotatsu.companion.core.CompanionSyncResponse
+import com.kishore.kotatsu.companion.core.DEFAULT_COMPANION_HTTPS_PORT
+import com.kishore.kotatsu.companion.core.PairedDeviceInfo
+import com.kishore.kotatsu.companion.core.SyncConflictRecord
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -182,7 +191,8 @@ data class AppSettings(
     val hudAutoHideMillis: Long = 2500L,            // 1500, 2500, 5000, 0 (Never)
     val showCornerPageCounter: Boolean = true,
     // v0.3.0 Reader Color Correction & Webtoon Scale
-    val webtoonWidthPercent: Float = 0.75f, // 0.35f (Minimized) to 1.0f (Full Width)
+    val webtoonWidthPercent: Float = 0.75f, // 0.20f (Minimized) to 1.0f (Full Width)
+    val autoWebtoonForManhwaManhua: Boolean = true,
     val readerInvertColors: Boolean = false,
     val readerGrayscale: Boolean = false,
     val readerBrightness: Float = 0f,       // -0.5f to +0.5f
@@ -306,6 +316,12 @@ data class AppSettings(
     val colorizationPreserveLineArt: Boolean = true,
     val colorizationAutoDownloaded: Boolean = false,
     val panelOnboardingSeen: Boolean = false,
+    // Android Companion Pairing & LAN Sync
+    val companionDeviceId: String = "",
+    val companionDeviceName: String = "",
+    val companionAutoStart: Boolean = true,
+    val companionPort: Int = DEFAULT_COMPANION_HTTPS_PORT,
+    val companionDuplicatePolicy: String = "ASK",
 )
 
 @Serializable
@@ -357,6 +373,7 @@ data class PerMangaReaderSettings(
     val isRightToLeft: Boolean = false,
     val webtoonWidthPercent: Float = 0.75f,
     val selectedBranch: String? = null,
+    val isReaderModeExplicitlySet: Boolean = false,
 )
 
 @Serializable
@@ -385,6 +402,11 @@ data class KotatsuBackupData(
     val bookmarks: List<PageBookmark> = emptyList(),
     val downloadHistory: List<DownloadHistoryEntry> = emptyList(),
     val persistedDownloads: List<PersistedDownloadTask> = emptyList(),
+    val companionPairedDevices: List<PairedDeviceInfo> = emptyList(),
+    val companionDeviceTokens: Map<String, String> = emptyMap(),
+    val companionProgressByKey: Map<String, CompanionProgressRecord> = emptyMap(),
+    val companionConflicts: List<SyncConflictRecord> = emptyList(),
+    val cbzArchiveShaByChapter: Map<String, String> = emptyMap(),
 )
 
 @Serializable
@@ -1036,7 +1058,7 @@ class UserDataStore(
         val clean = name.trim()
         if (clean.isBlank()) return null
         val newCat = FavoriteCategory(
-            id = "cat_${System.currentTimeMillis()}",
+            id = "cat_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}",
             name = clean,
             order = currentData.categories.size
         )
@@ -1603,10 +1625,459 @@ class UserDataStore(
 
     @Synchronized
     fun resetSettingsToDefaults(): AppSettings {
-        val defaults = AppSettings()
+        val preservedId = currentData.settings.companionDeviceId
+        val preservedName = currentData.settings.companionDeviceName
+        val defaults = AppSettings(
+            companionDeviceId = preservedId,
+            companionDeviceName = preservedName
+        )
         currentData = currentData.copy(settings = defaults)
         saveToDisk()
         return defaults
+    }
+
+    // --- Android Companion Device Registry, CBZ Identity & Sync ---
+
+    fun getAppDir(): File = appDir
+
+    @Synchronized
+    fun ensureCompanionDeviceIdentity(): Pair<String, String> {
+        var id = currentData.settings.companionDeviceId
+        var name = currentData.settings.companionDeviceName
+        var changed = false
+        if (id.isBlank()) {
+            id = "win-" + CompanionCrypto.generateSecureTokenHex(8)
+            changed = true
+        }
+        if (name.isBlank()) {
+            name = runCatching { java.net.InetAddress.getLocalHost().hostName }
+                .getOrNull()?.takeIf { it.isNotBlank() } ?: "Windows PC"
+            changed = true
+        }
+        if (changed) {
+            currentData = currentData.copy(
+                settings = currentData.settings.copy(
+                    companionDeviceId = id,
+                    companionDeviceName = name
+                )
+            )
+            saveToDisk()
+        }
+        return id to name
+    }
+
+    @Synchronized
+    fun getPairedDevices(): List<PairedDeviceInfo> =
+        currentData.companionPairedDevices.sortedByDescending { it.lastSeenAt }
+
+    @Synchronized
+    fun registerPairedDevice(info: PairedDeviceInfo, bearerToken: String) {
+        val others = currentData.companionPairedDevices.filterNot { it.deviceId == info.deviceId }
+        currentData = currentData.copy(
+            companionPairedDevices = listOf(info.copy(isRevoked = false)) + others,
+            companionDeviceTokens = currentData.companionDeviceTokens + (info.deviceId to bearerToken)
+        )
+        saveToDisk()
+    }
+
+    @Synchronized
+    fun revokePairedDevice(deviceId: String) {
+        currentData = currentData.copy(
+            companionPairedDevices = currentData.companionPairedDevices.map {
+                if (it.deviceId == deviceId) it.copy(isRevoked = true) else it
+            },
+            companionDeviceTokens = currentData.companionDeviceTokens - deviceId
+        )
+        saveToDisk()
+    }
+
+    @Synchronized
+    fun removePairedDevice(deviceId: String) {
+        currentData = currentData.copy(
+            companionPairedDevices = currentData.companionPairedDevices.filterNot { it.deviceId == deviceId },
+            companionDeviceTokens = currentData.companionDeviceTokens - deviceId
+        )
+        saveToDisk()
+    }
+
+    @Synchronized
+    fun authenticateCompanionToken(token: String): PairedDeviceInfo? {
+        if (token.isBlank()) return null
+        val matchedDevice = currentData.companionPairedDevices.firstOrNull { dev ->
+            if (dev.isRevoked) return@firstOrNull false
+            val expected = currentData.companionDeviceTokens[dev.deviceId] ?: return@firstOrNull false
+            CompanionCrypto.constantTimeEquals(expected, token)
+        }
+        return matchedDevice
+    }
+
+    @Synchronized
+    fun touchPairedDevice(deviceId: String, remoteAddress: String?) {
+        val now = System.currentTimeMillis()
+        val updated = currentData.companionPairedDevices.map {
+            if (it.deviceId == deviceId) {
+                it.copy(lastSeenAt = now, lastAddress = remoteAddress ?: it.lastAddress)
+            } else it
+        }
+        currentData = currentData.copy(companionPairedDevices = updated)
+        saveToDisk()
+    }
+
+    @Synchronized
+    fun recordCbzArchiveSha(mangaId: Long, chapterId: Long, sha256: String) {
+        if (sha256.isBlank()) return
+        val key = "${mangaId}_$chapterId"
+        currentData = currentData.copy(
+            cbzArchiveShaByChapter = currentData.cbzArchiveShaByChapter + (key to sha256.lowercase())
+        )
+        saveToDisk()
+    }
+
+    @Synchronized
+    fun getCbzArchiveSha(mangaId: Long, chapterId: Long): String =
+        currentData.cbzArchiveShaByChapter["${mangaId}_$chapterId"].orEmpty()
+
+    @Synchronized
+    fun findChapterByCbzSha(sha256: String): Pair<Long, Long>? {
+        val needle = sha256.trim().lowercase()
+        val match = currentData.cbzArchiveShaByChapter.entries.firstOrNull { it.value.equals(needle, ignoreCase = true) }
+            ?: return null
+        val parts = match.key.split('_')
+        val mId = parts.getOrNull(0)?.toLongOrNull() ?: return null
+        val cId = parts.getOrNull(1)?.toLongOrNull() ?: return null
+        return mId to cId
+    }
+
+    @Synchronized
+    fun importCompanionMangaAndChapters(
+        manga: SavedManga,
+        chapter: CachedChapter,
+        description: String? = null,
+        addToFavorites: Boolean = true
+    ) {
+        val existingFav = currentData.favorites.find { it.id == manga.id }
+        val updatedFavs = if (addToFavorites && existingFav == null) {
+            listOf(manga) + currentData.favorites
+        } else if (existingFav != null && existingFav.coverUrl.isNullOrBlank() && !manga.coverUrl.isNullOrBlank()) {
+            currentData.favorites.map { if (it.id == manga.id) it.copy(coverUrl = manga.coverUrl, largeCoverUrl = manga.largeCoverUrl) else it }
+        } else {
+            currentData.favorites
+        }
+
+        val existingDetails = currentData.cachedDetails[manga.id]
+        val mergedChapters = ((existingDetails?.chapters.orEmpty()).filterNot { it.id == chapter.id } + chapter)
+            .sortedWith(compareBy({ it.number }, { it.id }))
+        val newDetails = CachedMangaDetails(
+            mangaId = manga.id,
+            description = description ?: existingDetails?.description ?: "Offline / Companion CBZ manga",
+            chapters = mergedChapters,
+            newChaptersCount = 0,
+            lastCheckedAt = System.currentTimeMillis()
+        )
+        currentData = currentData.copy(
+            favorites = updatedFavs,
+            cachedDetails = currentData.cachedDetails + (manga.id to newDetails)
+        )
+        saveToDisk()
+    }
+
+    @Synchronized
+    fun buildCompanionProgressRecords(): List<CompanionProgressRecord> {
+        val (pcId, pcName) = ensureCompanionDeviceIdentity()
+        val fromHistory = currentData.history.map { entry ->
+            val sha = getCbzArchiveSha(entry.manga.id, entry.lastChapterId)
+            val syncKey = CompanionSyncMerger.buildChapterSyncKey(
+                mangaId = entry.manga.id,
+                sourceName = entry.manga.sourceName,
+                chapterId = entry.lastChapterId,
+                chapterNumber = entry.lastChapterNumber,
+                chapterTitle = entry.lastChapterTitle,
+                archiveSha256 = sha
+            )
+            val seriesKey = CompanionSyncMerger.buildSeriesKey(
+                mangaId = entry.manga.id,
+                mangaTitle = entry.manga.title,
+                sourceName = entry.manga.sourceName,
+                archiveSha256 = sha
+            )
+            val prefs = currentData.perMangaReaderSettings[entry.manga.id]
+            val dir = when {
+                prefs?.readerModeName == "WEBTOON" -> "WEBTOON"
+                prefs?.isRightToLeft == true -> "RTL"
+                else -> "LTR"
+            }
+            val cachedChapters = currentData.cachedDetails[entry.manga.id]?.chapters.orEmpty()
+            val storedExisting = currentData.companionProgressByKey[seriesKey]
+            val effectiveUpdated = if (storedExisting != null && storedExisting.updatedAt > entry.updatedAt && storedExisting.chapterId == entry.lastChapterId && storedExisting.pageIndex == entry.lastPageIndex) {
+                storedExisting.updatedAt
+            } else entry.updatedAt
+            val devId = if (storedExisting != null && storedExisting.updatedAt >= entry.updatedAt && storedExisting.deviceId.isNotBlank() && storedExisting.pageIndex == entry.lastPageIndex && storedExisting.chapterId == entry.lastChapterId) {
+                storedExisting.deviceId
+            } else pcId
+            val devName = if (devId == pcId) pcName else (storedExisting?.deviceName ?: pcName)
+
+            val readKeys = entry.readChapterIds.map { cid ->
+                val chMeta = cachedChapters.find { it.id == cid }
+                CompanionSyncMerger.buildChapterSyncKey(
+                    mangaId = entry.manga.id,
+                    sourceName = entry.manga.sourceName,
+                    chapterId = cid,
+                    chapterNumber = chMeta?.number ?: 0f,
+                    chapterTitle = chMeta?.title ?: "",
+                    archiveSha256 = getCbzArchiveSha(entry.manga.id, cid)
+                )
+            }.toSet()
+
+            CompanionProgressRecord(
+                syncKey = syncKey,
+                seriesKey = seriesKey,
+                archiveSha256 = sha,
+                mangaId = entry.manga.id,
+                mangaTitle = entry.manga.title,
+                sourceName = entry.manga.sourceName,
+                mangaUrl = entry.manga.url,
+                publicUrl = entry.manga.publicUrl,
+                coverUrl = entry.manga.largeCoverUrl ?: entry.manga.coverUrl,
+                authors = entry.manga.authors.toList(),
+                chapterId = entry.lastChapterId,
+                chapterNumber = entry.lastChapterNumber,
+                chapterTitle = entry.lastChapterTitle,
+                pageIndex = entry.lastPageIndex,
+                totalPages = storedExisting?.takeIf { it.chapterId == entry.lastChapterId }?.totalPages ?: 0,
+                readingDirection = dir,
+                isCompleted = storedExisting?.takeIf { it.chapterId == entry.lastChapterId }?.isCompleted ?: false,
+                updatedAt = effectiveUpdated,
+                deviceId = devId,
+                deviceName = devName,
+                readChapterKeys = readKeys
+            )
+        }
+
+        val bySeries = LinkedHashMap<String, CompanionProgressRecord>()
+        currentData.companionProgressByKey.values.forEach { bySeries[it.seriesKey] = it }
+        fromHistory.forEach { rec ->
+            val prev = bySeries[rec.seriesKey]
+            if (prev == null || CompanionSyncMerger.isNewerThan(rec, prev)) {
+                bySeries[rec.seriesKey] = rec
+            }
+        }
+        return bySeries.values.sortedByDescending { it.updatedAt }
+    }
+
+    @OptIn(DirectParsersAccess::class)
+    @Synchronized
+    fun applyCompanionSync(request: CompanionSyncRequest): CompanionSyncResponse {
+        val localRecords = buildCompanionProgressRecords()
+        val merge = CompanionSyncMerger.mergeProgress(
+            localRecords = localRecords,
+            remoteRecords = request.records,
+            existingConflicts = currentData.companionConflicts
+        )
+
+        val mergedMap = LinkedHashMap<String, CompanionProgressRecord>()
+        merge.merged.forEach { mergedMap[it.seriesKey] = it }
+
+        val historyByMangaId = currentData.history.associateBy { it.manga.id }.toMutableMap()
+        val cachedByMangaId = currentData.cachedDetails.toMutableMap()
+        val deletedMap = currentData.settings.deletedHistoryIds.toMutableMap()
+
+        merge.merged.forEach { rec ->
+            if (rec.isDeleted) return@forEach
+            val targetMangaId = resolveLocalMangaIdForSync(rec)
+            val existingHist = historyByMangaId[targetMangaId]
+            val shouldUpdateHist = existingHist == null || rec.updatedAt > existingHist.updatedAt
+
+            if (shouldUpdateHist) {
+                deletedMap.remove(targetMangaId)
+                val existingFav = currentData.favorites.find { it.id == targetMangaId }
+                val baseManga = existingHist?.manga ?: existingFav ?: SavedManga(
+                    id = targetMangaId,
+                    title = rec.mangaTitle,
+                    url = rec.mangaUrl.ifBlank { rec.publicUrl },
+                    publicUrl = rec.publicUrl.ifBlank { rec.mangaUrl },
+                    coverUrl = rec.coverUrl,
+                    largeCoverUrl = rec.coverUrl,
+                    authors = rec.authors.toSet(),
+                    sourceName = rec.sourceName.takeIf {
+                        runCatching { MangaParserSource.valueOf(it) }.isSuccess
+                    } ?: MangaParserSource.MANGADEX.name
+                )
+                val resolvedChapterId = resolveLocalChapterIdForSync(targetMangaId, rec)
+                val combinedReadIds = (existingHist?.readChapterIds ?: emptySet()) + resolvedChapterId
+                historyByMangaId[targetMangaId] = ReadingHistoryEntry(
+                    manga = baseManga,
+                    lastChapterId = resolvedChapterId,
+                    lastChapterTitle = rec.chapterTitle.ifBlank { "Chapter ${rec.chapterNumber}" },
+                    lastChapterNumber = rec.chapterNumber,
+                    lastPageIndex = rec.pageIndex.coerceAtLeast(0),
+                    readChapterIds = combinedReadIds,
+                    updatedAt = rec.updatedAt
+                )
+                if (cachedByMangaId[targetMangaId] == null && resolvedChapterId != 0L) {
+                    cachedByMangaId[targetMangaId] = CachedMangaDetails(
+                        mangaId = targetMangaId,
+                        chapters = listOf(
+                            CachedChapter(
+                                id = resolvedChapterId,
+                                title = rec.chapterTitle.ifBlank { "Chapter ${rec.chapterNumber}" },
+                                number = rec.chapterNumber,
+                                url = rec.mangaUrl,
+                                sourceName = baseManga.sourceName
+                            )
+                        )
+                    )
+                }
+            }
+        }
+
+        // Merge bookmarks cleanly without duplicates
+        val bmById = LinkedHashMap<String, PageBookmark>()
+        currentData.bookmarks.forEach { bmById[it.id] = it }
+        request.bookmarks.forEach { dto ->
+            val targetId = dto.id.ifBlank { "${dto.mangaId}_${dto.chapterId}_${dto.pageIndex}" }
+            if (targetId !in bmById) {
+                bmById[targetId] = PageBookmark(
+                    id = targetId,
+                    mangaId = dto.mangaId,
+                    mangaTitle = dto.mangaTitle,
+                    sourceName = dto.sourceName,
+                    chapterId = dto.chapterId,
+                    chapterTitle = dto.chapterTitle,
+                    chapterNumber = dto.chapterNumber,
+                    pageIndex = dto.pageIndex,
+                    note = dto.note,
+                    createdAt = dto.createdAt
+                )
+            }
+        }
+
+        currentData = currentData.copy(
+            history = historyByMangaId.values.sortedByDescending { it.updatedAt },
+            cachedDetails = cachedByMangaId,
+            bookmarks = bmById.values.sortedByDescending { it.createdAt },
+            companionProgressByKey = mergedMap,
+            companionConflicts = merge.conflicts,
+            settings = currentData.settings.copy(deletedHistoryIds = deletedMap)
+        )
+        saveToDisk()
+
+        val outBookmarks = currentData.bookmarks.map { bm ->
+            CompanionBookmarkDto(
+                id = bm.id,
+                syncKey = CompanionSyncMerger.buildChapterSyncKey(
+                    bm.mangaId, bm.sourceName, bm.chapterId, bm.chapterNumber, bm.chapterTitle,
+                    getCbzArchiveSha(bm.mangaId, bm.chapterId)
+                ),
+                mangaId = bm.mangaId,
+                mangaTitle = bm.mangaTitle,
+                sourceName = bm.sourceName,
+                chapterId = bm.chapterId,
+                chapterTitle = bm.chapterTitle,
+                chapterNumber = bm.chapterNumber,
+                pageIndex = bm.pageIndex,
+                note = bm.note,
+                createdAt = bm.createdAt
+            )
+        }
+
+        return CompanionSyncResponse(
+            serverTime = System.currentTimeMillis(),
+            mergedRecords = merge.merged,
+            bookmarks = outBookmarks,
+            conflicts = merge.conflicts
+        )
+    }
+
+    @Synchronized
+    fun getCompanionConflicts(): List<SyncConflictRecord> =
+        currentData.companionConflicts.filter { !it.resolved }
+
+    @Synchronized
+    fun getLatestCompanionRecordForManga(mangaId: Long, title: String = ""): CompanionProgressRecord? {
+        currentData.companionProgressByKey.values.firstOrNull { it.mangaId == mangaId }?.let { return it }
+        if (title.isNotBlank()) {
+            val norm = CompanionSyncMerger.normalizeTitleKey(title)
+            return currentData.companionProgressByKey.values.firstOrNull {
+                CompanionSyncMerger.normalizeTitleKey(it.mangaTitle) == norm
+            }
+        }
+        return null
+    }
+
+    @OptIn(DirectParsersAccess::class)
+    @Synchronized
+    fun resolveCompanionConflict(conflictId: String, useRemote: Boolean) {
+        val conflict = currentData.companionConflicts.find { it.conflictId == conflictId } ?: return
+        val chosen = (if (useRemote) conflict.remoteRecord else conflict.localRecord).copy(
+            updatedAt = System.currentTimeMillis()
+        )
+        val targetMangaId = resolveLocalMangaIdForSync(chosen)
+        val resolvedChId = resolveLocalChapterIdForSync(targetMangaId, chosen)
+        val existingHist = currentData.history.find { it.manga.id == targetMangaId }
+        val otherHist = currentData.history.filterNot { it.manga.id == targetMangaId }
+        val newHist = if (existingHist != null) {
+            existingHist.copy(
+                lastChapterId = resolvedChId,
+                lastChapterTitle = chosen.chapterTitle.ifBlank { "Chapter ${chosen.chapterNumber}" },
+                lastChapterNumber = chosen.chapterNumber,
+                lastPageIndex = chosen.pageIndex,
+                readChapterIds = existingHist.readChapterIds + resolvedChId,
+                updatedAt = chosen.updatedAt
+            )
+        } else {
+            ReadingHistoryEntry(
+                manga = SavedManga(
+                    id = targetMangaId,
+                    title = chosen.mangaTitle,
+                    url = chosen.mangaUrl,
+                    publicUrl = chosen.publicUrl,
+                    coverUrl = chosen.coverUrl,
+                    authors = chosen.authors.toSet(),
+                    sourceName = chosen.sourceName.takeIf {
+                        runCatching { MangaParserSource.valueOf(it) }.isSuccess
+                    } ?: MangaParserSource.MANGADEX.name
+                ),
+                lastChapterId = resolvedChId,
+                lastChapterTitle = chosen.chapterTitle.ifBlank { "Chapter ${chosen.chapterNumber}" },
+                lastChapterNumber = chosen.chapterNumber,
+                lastPageIndex = chosen.pageIndex,
+                readChapterIds = setOf(resolvedChId),
+                updatedAt = chosen.updatedAt
+            )
+        }
+        currentData = currentData.copy(
+            history = listOf(newHist) + otherHist,
+            companionProgressByKey = currentData.companionProgressByKey + (chosen.seriesKey to chosen),
+            companionConflicts = currentData.companionConflicts.filterNot { it.conflictId == conflictId }
+        )
+        saveToDisk()
+    }
+
+    private fun resolveLocalMangaIdForSync(rec: CompanionProgressRecord): Long {
+        if (rec.archiveSha256.isNotBlank()) {
+            findChapterByCbzSha(rec.archiveSha256)?.let { return it.first }
+        }
+        currentData.favorites.firstOrNull {
+            it.id == rec.mangaId ||
+                CompanionSyncMerger.normalizeTitleKey(it.title) == CompanionSyncMerger.normalizeTitleKey(rec.mangaTitle)
+        }?.let { return it.id }
+        currentData.history.firstOrNull {
+            it.manga.id == rec.mangaId ||
+                CompanionSyncMerger.normalizeTitleKey(it.manga.title) == CompanionSyncMerger.normalizeTitleKey(rec.mangaTitle)
+        }?.let { return it.manga.id }
+        return rec.mangaId
+    }
+
+    private fun resolveLocalChapterIdForSync(localMangaId: Long, rec: CompanionProgressRecord): Long {
+        if (rec.archiveSha256.isNotBlank()) {
+            findChapterByCbzSha(rec.archiveSha256)?.let { return it.second }
+        }
+        val chapters = currentData.cachedDetails[localMangaId]?.chapters.orEmpty()
+        chapters.firstOrNull { it.id == rec.chapterId }?.let { return it.id }
+        chapters.firstOrNull {
+            rec.chapterNumber > 0f && kotlin.math.abs(it.number - rec.chapterNumber) < 0.001f
+        }?.let { return it.id }
+        return rec.chapterId
     }
 }
 

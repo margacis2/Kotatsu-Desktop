@@ -22,6 +22,7 @@ kotlin {
             implementation(libs.kotlin.test)
         }
         jvmMain.dependencies {
+            api(project(":companionCore"))
             // Kotatsu-Redo Parsers Library (pulls the latest master snapshot from JitPack)
             api("com.github.Kotatsu-Redo:kotatsu-parsers-redo:e3c7c00ce8")
             api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")

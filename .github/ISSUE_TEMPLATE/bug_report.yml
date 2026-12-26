@@ -34,6 +34,7 @@ body:
     attributes:
       label: App Version
       options:
+        - "0.4.9"
         - "0.4.8"
         - "0.4.7"
         - "0.4.6"

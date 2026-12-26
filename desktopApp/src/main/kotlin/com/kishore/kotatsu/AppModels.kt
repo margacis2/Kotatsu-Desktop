@@ -123,6 +123,7 @@ internal enum class AppTab(val title: String) {
     HISTORY("History"),
     BOOKMARKS("Bookmarks"),
     TRACKERS("Trackers"),
+    COMPANION("Devices"),
     STATISTICS("Statistics"),
     SETTINGS("Settings")
 }

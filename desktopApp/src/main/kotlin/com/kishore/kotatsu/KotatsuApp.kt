@@ -203,6 +203,24 @@ fun KotatsuApp(
             bookmarksList = userStore.getBookmarks()
         }
     }
+    val companionServer = remember {
+        WindowsCompanionServer(userStore, downloadManager, preloadedService) {
+            favoritesList = userStore.getFavorites()
+            historyList = userStore.getHistory()
+            bookmarksList = userStore.getBookmarks()
+        }
+    }
+    LaunchedEffect(appSettings.companionAutoStart) {
+        if (appSettings.companionAutoStart) {
+            companionServer.start(appSettings.companionPort)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            companionServer.stop()
+        }
+    }
+    val companionState by companionServer.uiState.collectAsState()
     var showFeedbackDialog by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -528,6 +546,7 @@ fun KotatsuApp(
                 appSettings = appSettings,
                 onSettingsChanged = onSettingsChanged,
                 downloadManager = downloadManager,
+                companionServer = companionServer,
                 onFavoriteToggled = { refreshUserData() },
                 onReplaceManga = { replacementManga, replacementSource ->
                     userStore.migrateMangaSource(
@@ -753,6 +772,9 @@ fun KotatsuApp(
                             modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
+                            val activeCompanionCount = companionState.transfers.count {
+                                it.state in setOf("PREPARING", "QUEUED", "TRANSFERRING")
+                            }
                             SidebarItem(AppTab.HOME, "Home", Icons.Rounded.Home)
                             SidebarItem(AppTab.BROWSE, "Browse", Icons.Rounded.Explore)
                             SidebarItem(AppTab.SOURCES, "Sources", Icons.Rounded.Extension)
@@ -763,6 +785,7 @@ fun KotatsuApp(
                             SidebarItem(AppTab.HISTORY, "History", Icons.Rounded.History)
                             SidebarItem(AppTab.BOOKMARKS, "Bookmarks", Icons.Rounded.Bookmark)
                             SidebarItem(AppTab.TRACKERS, "Trackers", Icons.Rounded.Sync)
+                            SidebarItem(AppTab.COMPANION, "Devices", Icons.Rounded.PhoneAndroid, badgeCount = activeCompanionCount)
                             SidebarItem(AppTab.STATISTICS, "Statistics", Icons.Rounded.BarChart)
                         }
 
@@ -1067,6 +1090,14 @@ fun KotatsuApp(
                             lanSyncServer = lanSyncServer
                         )
 
+                        AppTab.COMPANION -> CompanionScreen(
+                            companionServer = companionServer,
+                            downloadManager = downloadManager,
+                            userStore = userStore,
+                            appSettings = appSettings,
+                            onSettingsChanged = onSettingsChanged
+                        )
+
                         AppTab.HISTORY -> ReadingHistoryScreen(
                             history = historyList,
                             isCompactGrid = appSettings.compactGrid,
@@ -1094,6 +1125,7 @@ fun KotatsuApp(
                             appSettings = appSettings,
                             userStore = userStore,
                             downloadManager = downloadManager,
+                            companionServer = companionServer,
                             isCheckingUpdates = isScanningUpdates,
                             updateStatusText = updateScanStatusText,
                             onCheckUpdates = { triggerManualUpdateScan(favoritesList) },
@@ -1143,7 +1175,11 @@ fun KotatsuApp(
 
 
                         AppTab.DOWNLOADS -> DownloadsScreen(
-                            downloadManager = downloadManager, userStore = userStore, onOpenMangaById = { mangaId ->
+                            downloadManager = downloadManager,
+                            userStore = userStore,
+                            appSettings = appSettings,
+                            companionServer = companionServer,
+                            onOpenMangaById = { mangaId ->
                                 val saved = userStore.getFavorites().find { it.id == mangaId } ?: userStore.getHistory()
                                     .find { it.manga.id == mangaId }?.manga
                                 val manga = saved?.toKotatsuManga()

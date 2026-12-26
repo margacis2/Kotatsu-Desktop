@@ -121,6 +121,7 @@ fun MangaDetailsScreen(
     userStore: UserDataStore,
     appSettings: AppSettings,
     downloadManager: ChapterDownloadManager,
+    companionServer: WindowsCompanionServer? = null,
     onFavoriteToggled: () -> Unit,
     onReplaceManga: (Manga, MangaParserSource) -> Unit = { _, _ -> },
     onChapterClick: (Manga, List<MangaChapter>, Int, Int) -> Unit,
@@ -169,6 +170,9 @@ fun MangaDetailsScreen(
     var detailsMenuExpanded by remember { mutableStateOf(false) }
     var showAlternativesDialog by remember { mutableStateOf(false) }
     var showCoverPreview by remember { mutableStateOf(false) }
+    var sendChaptersToAndroid by remember { mutableStateOf<List<Long>?>(null) }
+    var companionNotice by remember { mutableStateOf<String?>(null) }
+    var dismissedCompanionPrompt by remember(initialManga.id) { mutableStateOf(false) }
     val detailsFocusRequester = remember { FocusRequester() }
     val isTextInputFocused = LocalIsTextInputFocused.current
 
@@ -261,6 +265,12 @@ fun MangaDetailsScreen(
         }
     }
     LaunchedEffect(initialManga.id, source) {
+        if (initialManga.url.startsWith("file:", ignoreCase = true) ||
+            initialManga.publicUrl.startsWith("local:", ignoreCase = true)
+        ) {
+            isRefreshing = false
+            return@LaunchedEffect
+        }
         isRefreshing = true
         errorMessage = null
         userStore.clearNewChaptersBadge(initialManga.id)
@@ -413,6 +423,19 @@ fun MangaDetailsScreen(
                             showTrackDialog = true
                         }
                     )
+                    val downloadedChapterIdsForShare = chapters
+                        .filter { downloadManager.isChapterDownloaded(detailedManga.id, it.id) }
+                        .map { it.id }
+                    if (companionServer != null && downloadedChapterIdsForShare.isNotEmpty()) {
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.Rounded.PhoneAndroid, contentDescription = null) },
+                            text = { Text("Send Downloaded to Android") },
+                            onClick = {
+                                detailsMenuExpanded = false
+                                sendChaptersToAndroid = downloadedChapterIdsForShare
+                            }
+                        )
+                    }
                     HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                     DropdownMenuItem(
                         leadingIcon = { Icon(Icons.Rounded.FindReplace, contentDescription = null) },
@@ -544,6 +567,57 @@ fun MangaDetailsScreen(
                         }
                     }
                 }
+
+                val companionRec = remember(detailedManga.id, detailedManga.title, historyRefreshTick) {
+                    userStore.getLatestCompanionRecordForManga(detailedManga.id, detailedManga.title)
+                }
+                val (localPcId, _) = remember { userStore.ensureCompanionDeviceIdentity() }
+                if (!dismissedCompanionPrompt &&
+                    companionRec != null &&
+                    companionRec.deviceId.isNotBlank() &&
+                    companionRec.deviceId != localPcId &&
+                    readerChapters.isNotEmpty()
+                ) {
+                    val sameCh = historyEntry?.lastChapterId == companionRec.chapterId &&
+                        historyEntry?.lastPageIndex == companionRec.pageIndex
+                    val isRemoteNewer = historyEntry == null || companionRec.updatedAt > historyEntry.updatedAt
+                    if (!sameCh && isRemoteNewer) {
+                        val targetIdx = readerChapters.indexOfFirst { it.id == companionRec.chapterId }
+                            .takeIf { it >= 0 }
+                            ?: readerChapters.indexOfFirst { ch ->
+                                companionRec.chapterNumber > 0f &&
+                                    extractChapterNumber(ch.number, ch.title) == companionRec.chapterNumber
+                            }
+                        if (targetIdx >= 0) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Rounded.PhoneAndroid, null, tint = MaterialTheme.colorScheme.primary)
+                                    Text(
+                                        text = "Synced from ${companionRec.deviceName.ifBlank { "Android" }}: ${companionRec.chapterTitle.ifBlank { "Ch. ${companionRec.chapterNumber}" }}, Page ${companionRec.pageIndex + 1}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Button(onClick = {
+                                        onChapterClick(detailedManga, readerChapters, targetIdx, companionRec.pageIndex)
+                                    }) {
+                                        Text("Continue")
+                                    }
+                                    TextButton(onClick = { dismissedCompanionPrompt = true }) {
+                                        Text("Dismiss")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -619,9 +693,12 @@ fun MangaDetailsScreen(
                                 branchMenuExpanded = false
                                 val existingPrefs = userStore.getPerMangaReaderSettings(detailedManga.id)
                                     ?: PerMangaReaderSettings(
-                                        readerModeName = appSettings.defaultReaderModeName,
+                                        readerModeName = if (appSettings.autoWebtoonForManhwaManhua &&
+                                            ComicFormatDetector.detect(detailedManga, source).isWebtoonDefault
+                                        ) "WEBTOON" else appSettings.defaultReaderModeName,
                                         isRightToLeft = appSettings.defaultRtl,
-                                        webtoonWidthPercent = appSettings.webtoonWidthPercent
+                                        webtoonWidthPercent = appSettings.webtoonWidthPercent,
+                                        isReaderModeExplicitlySet = false
                                     )
                                 userStore.savePerMangaReaderSettings(
                                     detailedManga.id,
@@ -645,9 +722,12 @@ fun MangaDetailsScreen(
                                     branchMenuExpanded = false
                                     val existingPrefs = userStore.getPerMangaReaderSettings(detailedManga.id)
                                         ?: PerMangaReaderSettings(
-                                            readerModeName = appSettings.defaultReaderModeName,
+                                            readerModeName = if (appSettings.autoWebtoonForManhwaManhua &&
+                                                ComicFormatDetector.detect(detailedManga, source).isWebtoonDefault
+                                            ) "WEBTOON" else appSettings.defaultReaderModeName,
                                             isRightToLeft = appSettings.defaultRtl,
-                                            webtoonWidthPercent = appSettings.webtoonWidthPercent
+                                            webtoonWidthPercent = appSettings.webtoonWidthPercent,
+                                            isReaderModeExplicitlySet = false
                                         )
                                     userStore.savePerMangaReaderSettings(
                                         detailedManga.id,
@@ -778,6 +858,19 @@ fun MangaDetailsScreen(
                                             color = MaterialTheme.colorScheme.primary,
                                             fontWeight = FontWeight.Bold
                                         )
+                                        if (companionServer != null) {
+                                            IconButton(
+                                                onClick = { sendChaptersToAndroid = listOf(chapter.id) },
+                                                modifier = Modifier.size(28.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.PhoneAndroid,
+                                                    contentDescription = "Send chapter to Android",
+                                                    modifier = Modifier.size(18.dp),
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
                                         IconButton(
                                             onClick = {
                                                 downloadManager.deleteDownloadedChapter(detailedManga.id, chapter.id)
@@ -1177,6 +1270,30 @@ fun MangaDetailsScreen(
                 ) {
                     Text("Close")
                 }
+            }
+        )
+    }
+
+    val srv = companionServer
+    val toSend = sendChaptersToAndroid
+    if (srv != null && !toSend.isNullOrEmpty()) {
+        SendToAndroidDialog(
+            mangaId = detailedManga.id,
+            mangaTitle = detailedManga.title,
+            chapterIds = toSend,
+            companionServer = srv,
+            duplicatePolicy = appSettings.companionDuplicatePolicy,
+            onDismiss = { sendChaptersToAndroid = null },
+            onSent = { msg -> companionNotice = msg }
+        )
+    }
+    companionNotice?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { companionNotice = null },
+            title = { Text("Companion Transfer Queued") },
+            text = { Text(msg) },
+            confirmButton = {
+                TextButton(onClick = { companionNotice = null }) { Text("OK") }
             }
         )
     }

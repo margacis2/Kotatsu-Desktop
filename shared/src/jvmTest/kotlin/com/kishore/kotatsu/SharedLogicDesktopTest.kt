@@ -24,6 +24,7 @@ import java.util.zip.ZipOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class SharedLogicDesktopTest {
@@ -348,14 +349,17 @@ class SharedLogicDesktopTest {
         val tempDir = Files.createTempDirectory("kotatsu-models-test-").toFile()
         try {
             val mgr = ColorizationModelManager(appRootDir = tempDir)
-            assertEquals(10, mgr.availableModels.size)
+            assertEquals(14, mgr.availableModels.size)
             assertTrue(mgr.availableModels.any { it.tier == ColorizationModelTier.LIGHTWEIGHT })
             assertTrue(mgr.availableModels.any { it.tier == ColorizationModelTier.BALANCED })
             assertTrue(mgr.availableModels.any { it.tier == ColorizationModelTier.HIGH_QUALITY })
 
             val shaRegex = Regex("^[0-9a-f]{64}$")
             mgr.availableModels.forEach { spec ->
-                assertTrue(shaRegex.matches(spec.sha256), "Invalid SHA-256 for ${spec.id}")
+                spec.allFiles().forEach { comp ->
+                    assertTrue(shaRegex.matches(comp.sha256), "Invalid SHA-256 for ${spec.id}/${comp.fileName}")
+                    assertTrue(comp.expectedSizeBytes > 0L, "Expected positive component size for ${spec.id}/${comp.fileName}")
+                }
                 assertTrue(spec.expectedSizeBytes > 1_000_000L, "Expected real ONNX size for ${spec.id}")
                 assertTrue(
                     spec.license.contains("MIT") ||
@@ -395,18 +399,31 @@ class SharedLogicDesktopTest {
                 if (spec.fixedSquareSize) {
                     assertEquals(spec.defaultLongSide, prep.contentW)
                     assertEquals(spec.defaultLongSide, prep.contentH)
+                } else if (adapter == ColorizationAdapterType.SANA_DIFFUSION_INT8) {
+                    assertEquals(512, kotlin.math.min(prep.contentW, prep.contentH))
                 } else {
                     assertEquals(256, kotlin.math.max(prep.contentW, prep.contentH))
                 }
                 assertEquals(0, prep.paddedW % 32)
                 assertEquals(0, prep.paddedH % 32)
                 when (adapter) {
-                    ColorizationAdapterType.COLORUNET_GRAY_SMALL -> {
+                    ColorizationAdapterType.COLORUNET_GRAY_SMALL,
+                    ColorizationAdapterType.COLORUNET_REF_GUIDED -> {
                         assertEquals(prep.paddedW * prep.paddedH, prep.mainTensor.size)
                         assertEquals(256 * 256, prep.smallTensor?.size)
                     }
+                    ColorizationAdapterType.SANA_DIFFUSION_INT8 -> {
+                        assertEquals(3 * prep.paddedW * prep.paddedH, prep.mainTensor.size)
+                        val tags = ColorizationImageProcessor.sanaTagIdsFor(
+                            ColorizationStyle.CINEMATIC,
+                            ColorizationContentPreset.MANHWA,
+                            CustomPaletteConfig()
+                        )
+                        assertEquals(5, tags.size)
+                    }
                     ColorizationAdapterType.LAB_L_MINUS1_1_TO_AB,
-                    ColorizationAdapterType.MANGA_LIGHT_V6_GAN -> {
+                    ColorizationAdapterType.MANGA_LIGHT_V6_GAN,
+                    ColorizationAdapterType.MANGA_LIGHT_V6_SAM -> {
                         assertEquals(prep.paddedW * prep.paddedH, prep.mainTensor.size)
                     }
                     ColorizationAdapterType.DDCOLOR_LAB_RGB_TO_AB -> {
@@ -491,5 +508,448 @@ class SharedLogicDesktopTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun windowsCompanionServerTlsPairingChunkTransferAndExactProgressSyncWork() {
+        val tempDir = Files.createTempDirectory("kotatsu-companion-srv-").toFile()
+        val store = UserDataStore(appDir = tempDir)
+        val service = MangaService()
+        val downloadManager = ChapterDownloadManager(service, store).apply {
+            configure(File(tempDir, "downloads").absolutePath, 2)
+        }
+        val server = WindowsCompanionServer(store, downloadManager, service)
+        try {
+            server.start(preferredPort = 18443)
+            val ui = server.uiState.value
+            assertTrue(ui.isRunning, "Companion HTTPS server should be running: ${ui.lastError}")
+            assertTrue(ui.pairingCode.isNotBlank())
+            assertEquals(64, ui.certFingerprint.length)
+
+            val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+            val sslCtx = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedSslContext(ui.certFingerprint)
+            val trustMgr = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedTrustManager(ui.certFingerprint)
+            val client = okhttp3.OkHttpClient.Builder()
+                .sslSocketFactory(sslCtx.socketFactory, trustMgr)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+            val base = "https://127.0.0.1:${ui.port}"
+
+            // 1. Unauthenticated /status must return 401
+            client.newCall(okhttp3.Request.Builder().url("$base/api/v1/status").build()).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+
+            // 2. Wrong pairing code must return 403
+            val badPairReq = json.encodeToString(
+                com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(),
+                com.kishore.kotatsu.companion.core.PairExchangeRequest(code = "WRONG-9999", deviceId = "and-1", deviceName = "Pixel 8")
+            )
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair")
+                    .post(okhttp3.RequestBody.create(null, badPairReq))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(403, r.code)
+            }
+
+            // 3. Valid pairing code returns bearer token
+            val okPairReq = json.encodeToString(
+                com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(),
+                com.kishore.kotatsu.companion.core.PairExchangeRequest(code = ui.pairingCode, deviceId = "and-1", deviceName = "Pixel 8")
+            )
+            val token = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair")
+                    .post(okhttp3.RequestBody.create(null, okPairReq))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val parsed = json.decodeFromString<com.kishore.kotatsu.companion.core.PairExchangeResponse>(r.body.string())
+                assertTrue(parsed.accepted)
+                assertTrue(parsed.deviceToken.isNotBlank())
+                parsed.deviceToken
+            }
+
+            // 4. Create a multi-chunk incompressible test CBZ (> 250 KB) and upload with resume check
+            val samplePagesDir = File(tempDir, "sample_cbz_src").apply { mkdirs() }
+            val rng = java.util.Random(42L)
+            val bigBytes1 = ByteArray(150 * 1024).also { rng.nextBytes(it) }
+            val bigBytes2 = ByteArray(150 * 1024).also { rng.nextBytes(it) }
+            File(samplePagesDir, "0001.jpg").writeBytes(bigBytes1)
+            File(samplePagesDir, "0002.jpg").writeBytes(bigBytes2)
+            val cbzFile = File(tempDir, "upload_ch45.cbz")
+            val pkgMeta = com.kishore.kotatsu.companion.core.CbzPackageMeta(
+                manga = com.kishore.kotatsu.companion.core.CompanionMangaMetaDto(
+                    mangaId = 4500L, title = "Vagabond", sourceName = "MANGADEX"
+                ),
+                chapter = com.kishore.kotatsu.companion.core.CompanionChapterMetaDto(
+                    chapterId = 45045L, title = "Chapter 45", number = 45f
+                )
+            )
+            val totalLen = com.kishore.kotatsu.companion.core.CompanionCbzArchive.buildNormalizedCbz(samplePagesDir, cbzFile, pkgMeta)
+            val cbzSha = com.kishore.kotatsu.companion.core.CompanionCbzArchive.computeFileSha256(cbzFile)
+            val chunkSize = 100 * 1024
+            val totalChunks = ((totalLen + chunkSize - 1) / chunkSize).toInt()
+            assertTrue(totalChunks >= 2)
+
+            val initReqStr = json.encodeToString(
+                com.kishore.kotatsu.companion.core.UploadInitRequest.serializer(),
+                com.kishore.kotatsu.companion.core.UploadInitRequest(
+                    transferId = "up_test_45",
+                    fileName = cbzFile.name,
+                    fileSizeBytes = totalLen,
+                    sha256 = cbzSha,
+                    chunkSizeBytes = chunkSize,
+                    totalChunks = totalChunks,
+                    duplicatePolicy = "ASK",
+                    mangaMeta = pkgMeta.manga,
+                    chapterMeta = pkgMeta.chapter
+                )
+            )
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/init")
+                    .header("Authorization", "Bearer $token")
+                    .post(okhttp3.RequestBody.create(null, initReqStr))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val initResp = json.decodeFromString<com.kishore.kotatsu.companion.core.UploadInitResponse>(r.body.string())
+                assertEquals("READY", initResp.status)
+            }
+
+            val allBytes = cbzFile.readBytes()
+            fun uploadChunk(idx: Int) {
+                val start = idx * chunkSize
+                val end = minOf(allBytes.size, start + chunkSize)
+                val slice = allBytes.copyOfRange(start, end)
+                client.newCall(
+                    okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/chunk/up_test_45/$idx")
+                        .header("Authorization", "Bearer $token")
+                        .put(okhttp3.RequestBody.create(null, slice))
+                        .build()
+                ).execute().use { r -> assertEquals(200, r.code) }
+            }
+
+            // Send chunk 0, then re-init to verify resume returns [0]
+            uploadChunk(0)
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/init")
+                    .header("Authorization", "Bearer $token")
+                    .post(okhttp3.RequestBody.create(null, initReqStr))
+                    .build()
+            ).execute().use { r ->
+                val resumeResp = json.decodeFromString<com.kishore.kotatsu.companion.core.UploadInitResponse>(r.body.string())
+                assertEquals(listOf(0), resumeResp.receivedChunkIndices)
+            }
+
+            for (i in 1 until totalChunks) uploadChunk(i)
+
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/commit/up_test_45")
+                    .header("Authorization", "Bearer $token")
+                    .post(okhttp3.RequestBody.create(null, "{}"))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val commitResp = json.decodeFromString<com.kishore.kotatsu.companion.core.UploadCommitResponse>(r.body.string())
+                assertTrue(commitResp.success)
+                assertTrue(commitResp.sha256Verified)
+            }
+            assertTrue(downloadManager.isChapterDownloaded(4500L, 45045L))
+
+            // 5. Re-init same CBZ with ASK policy must detect DUPLICATE_EXISTS
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/init")
+                    .header("Authorization", "Bearer $token")
+                    .post(okhttp3.RequestBody.create(null, initReqStr))
+                    .build()
+            ).execute().use { r ->
+                val dupResp = json.decodeFromString<com.kishore.kotatsu.companion.core.UploadInitResponse>(r.body.string())
+                assertEquals("DUPLICATE_EXISTS", dupResp.status)
+            }
+
+            // 5b. Test Windows -> Android prepare + chunked Range download matches exact SHA-256
+            val prepBody = json.encodeToString(
+                com.kishore.kotatsu.companion.core.CompanionPrepareRequest.serializer(),
+                com.kishore.kotatsu.companion.core.CompanionPrepareRequest(4500L, 45045L)
+            )
+            val dlManifest = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/prepare")
+                    .header("Authorization", "Bearer $token")
+                    .post(okhttp3.RequestBody.create(null, prepBody))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                json.decodeFromString<com.kishore.kotatsu.companion.core.CbzTransferManifest>(r.body.string())
+            }
+            val downloadedOut = File(tempDir, "win2and_out.cbz")
+            val half = (dlManifest.fileSizeBytes / 2L).coerceAtLeast(1L)
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/download/${dlManifest.transferId}")
+                    .header("Authorization", "Bearer $token")
+                    .header("Range", "bytes=0-${half - 1L}")
+                    .build()
+            ).execute().use { r ->
+                assertEquals(206, r.code)
+                downloadedOut.writeBytes(r.body.bytes())
+            }
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/download/${dlManifest.transferId}")
+                    .header("Authorization", "Bearer $token")
+                    .header("Range", "bytes=$half-${dlManifest.fileSizeBytes - 1L}")
+                    .build()
+            ).execute().use { r ->
+                assertEquals(206, r.code)
+                downloadedOut.appendBytes(r.body.bytes())
+            }
+            assertEquals(dlManifest.sha256, com.kishore.kotatsu.companion.core.CompanionCbzArchive.computeFileSha256(downloadedOut))
+
+            // 6. Sync exact page from Android -> PC (Ch 45, Page 27)
+            val syncReqStr = json.encodeToString(
+                com.kishore.kotatsu.companion.core.CompanionSyncRequest.serializer(),
+                com.kishore.kotatsu.companion.core.CompanionSyncRequest(
+                    deviceId = "and-1",
+                    deviceName = "Pixel 8",
+                    records = listOf(
+                        com.kishore.kotatsu.companion.core.CompanionProgressRecord(
+                            syncKey = "cbz:$cbzSha:ch-45:chapter-45",
+                            seriesKey = "online-series:MANGADEX:4500",
+                            archiveSha256 = cbzSha,
+                            mangaId = 4500L,
+                            mangaTitle = "Vagabond",
+                            sourceName = "MANGADEX",
+                            chapterId = 45045L,
+                            chapterNumber = 45f,
+                            chapterTitle = "Chapter 45",
+                            pageIndex = 27,
+                            totalPages = 35,
+                            updatedAt = System.currentTimeMillis() + 5000L,
+                            deviceId = "and-1",
+                            deviceName = "Pixel 8"
+                        )
+                    )
+                )
+            )
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/sync/progress")
+                    .header("Authorization", "Bearer $token")
+                    .post(okhttp3.RequestBody.create(null, syncReqStr))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val sResp = json.decodeFromString<com.kishore.kotatsu.companion.core.CompanionSyncResponse>(r.body.string())
+                assertEquals(27, sResp.mergedRecords.first().pageIndex)
+            }
+            assertEquals(27, store.getHistoryForManga(4500L)?.lastPageIndex)
+
+            // 7. Revoke paired device and confirm token immediately returns 401
+            server.disconnectDevice("and-1")
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/status")
+                    .header("Authorization", "Bearer $token")
+                    .build()
+            ).execute().use { r -> assertEquals(401, r.code) }
+        } finally {
+            server.stop()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun colorizationContinuesPastWhiteBlankAndFailedPages(): Unit = kotlinx.coroutines.runBlocking {
+        val tempDir = Files.createTempDirectory("kotatsu_test_white_page").toFile()
+        try {
+            fun pngBytes(width: Int, height: Int, drawer: (java.awt.Graphics2D) -> Unit): ByteArray {
+                val img = java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                val g = img.createGraphics()
+                drawer(g)
+                g.dispose()
+                val baos = java.io.ByteArrayOutputStream()
+                javax.imageio.ImageIO.write(img, "png", baos)
+                return baos.toByteArray()
+            }
+
+            val whitePng = pngBytes(128, 128) { g ->
+                g.color = java.awt.Color.WHITE
+                g.fillRect(0, 0, 128, 128)
+            }
+            val bwArtPng = pngBytes(128, 128) { g ->
+                g.color = java.awt.Color.WHITE
+                g.fillRect(0, 0, 128, 128)
+                g.color = java.awt.Color(195, 195, 195)
+                g.fillRect(10, 10, 108, 48)
+                g.color = java.awt.Color(70, 70, 70)
+                g.fillRect(10, 68, 108, 50)
+                g.color = java.awt.Color.BLACK
+                g.drawRect(8, 8, 112, 112)
+            }
+
+            // 1. Source classification distinguishes blank white pages from real B&W manga art
+            val whiteImg = javax.imageio.ImageIO.read(whitePng.inputStream())
+            val bwImg = javax.imageio.ImageIO.read(bwArtPng.inputStream())
+            assertTrue(com.kishore.kotatsu.ai.colorization.ColorizationImageProcessor.analyzeSourcePage(whiteImg).isBlankOrUniform)
+            assertFalse(com.kishore.kotatsu.ai.colorization.ColorizationImageProcessor.analyzeSourcePage(bwImg).isBlankOrUniform)
+
+            val realModelsDir = File(System.getProperty("user.home"), ".kotatsu-desktop/colorization_models")
+            val miniModel = File(realModelsDir, "mini-unet-colorizer-v3.onnx")
+            val modelsDir = File(tempDir, "colorization_models").apply { mkdirs() }
+            if (miniModel.exists()) {
+                miniModel.copyTo(File(modelsDir, miniModel.name), overwrite = true)
+            }
+
+            val modelMgr = com.kishore.kotatsu.ai.colorization.ColorizationModelManager(tempDir)
+            val service = com.kishore.kotatsu.ai.colorization.ColorizationService(modelMgr, tempDir)
+            val settings = com.kishore.kotatsu.ai.colorization.ColorizationSettings(
+                activeModelId = "mini_unet_mobilenet_v3",
+                style = com.kishore.kotatsu.ai.colorization.ColorizationStyle.VIBRANT_ANIME,
+                longSideResolution = 256
+            )
+
+            // 2. White page succeeds cleanly as preserved pass-through without throwing "No meaningful color change"
+            val whiteRes = service.colorizePage("white_p0", whitePng, settings, forceReprocess = true).getOrThrow()
+            assertEquals("Blank Page (Preserved)", whiteRes.diagnostics.executionProvider)
+            assertTrue(whiteRes.outputFile.exists() && whiteRes.outputFile.length() > 0L)
+
+            // 3. Batch chapter colorization MUST continue past white & bad pages to subsequent pages
+            val readyKeys = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val batchPages = listOf<Pair<String, suspend () -> ByteArray>>(
+                "ch_p0_white" to { whitePng },
+                "ch_p1_corrupt" to { byteArrayOf(1, 2, 3, 4) },
+                "ch_p2_after" to { if (miniModel.exists()) bwArtPng else whitePng }
+            )
+            service.startChapterColorization(9991L, batchPages, settings) { key, _ ->
+                readyKeys.add(key)
+            }
+
+            val deadline = System.currentTimeMillis() + 30_000L
+            var prog: com.kishore.kotatsu.ai.colorization.ChapterColorizationProgress? = null
+            while (System.currentTimeMillis() < deadline) {
+                prog = service.chapterProgress.value[9991L]
+                if (prog != null && !prog.isRunning && prog.completedPages == 3) break
+                kotlinx.coroutines.delay(50L)
+            }
+            assertNotNull(prog)
+            assertFalse(prog.isRunning)
+            assertEquals(3, prog.completedPages)
+            assertTrue(readyKeys.contains("ch_p0_white"))
+            assertTrue(readyKeys.contains("ch_p2_after"), "Expected page after white/corrupt page to be colorized! ready=$readyKeys err=${prog.errorMessage}")
+
+            // 4. CBZ export preserves white/fallback pages and finishes instead of aborting chapter export
+            val outCbz = File(tempDir, "exported_colorized.cbz")
+            service.exportColorizedChapterAsCbz(
+                chapterId = 9992L,
+                mangaTitle = "Test Series",
+                chapterTitle = "Ch 1",
+                chapterNumber = 1f,
+                sourceName = "LOCAL",
+                pages = listOf(
+                    "exp_p0_white" to { whitePng },
+                    "exp_p1_art" to { bwArtPng }
+                ),
+                settings = settings,
+                targetCbzFile = outCbz,
+                colorizeMissingPages = true
+            )
+            val expDeadline = System.currentTimeMillis() + 30_000L
+            var expProg: com.kishore.kotatsu.ai.colorization.ChapterCbzExportProgress? = null
+            while (System.currentTimeMillis() < expDeadline) {
+                expProg = service.cbzExportProgress.value[9992L]
+                if (expProg != null && !expProg.isRunning) break
+                kotlinx.coroutines.delay(50L)
+            }
+            assertNotNull(expProg)
+            assertFalse(expProg.isRunning)
+            assertEquals(outCbz.absolutePath, expProg.outputFile?.absolutePath)
+            assertTrue(outCbz.exists() && outCbz.length() > 0L)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun comicFormatDetectorIdentifiesManhwaManhuaAndWebtoons() {
+        val manhwa = com.kishore.kotatsu.ComicFormatDetector.detectFromMetadata(
+            title = "Solo Leveling",
+            sourceName = "ASURA",
+            sourceLocale = "en",
+            sourceContentTypeName = "MANGA"
+        )
+        assertEquals(com.kishore.kotatsu.DetectedComicCategory.MANHWA, manhwa.category)
+        assertTrue(manhwa.isWebtoonDefault)
+
+        val manhua = com.kishore.kotatsu.ComicFormatDetector.detectFromMetadata(
+            title = "Martial Peak",
+            sourceName = "MANHUAPLUS",
+            sourceLocale = "zh",
+            sourceContentTypeName = "MANGA"
+        )
+        assertEquals(com.kishore.kotatsu.DetectedComicCategory.MANHUA, manhua.category)
+        assertTrue(manhua.isWebtoonDefault)
+
+        val taggedWebtoon = com.kishore.kotatsu.ComicFormatDetector.detectFromMetadata(
+            title = "Tower Strip",
+            tags = listOf("Action", "Long Strip", "Fantasy"),
+            sourceName = "MANGADEX",
+            sourceLocale = "en",
+            sourceContentTypeName = "MANGA"
+        )
+        assertEquals(com.kishore.kotatsu.DetectedComicCategory.WEBTOON, taggedWebtoon.category)
+        assertTrue(taggedWebtoon.isWebtoonDefault)
+
+        val regularManga = com.kishore.kotatsu.ComicFormatDetector.detectFromMetadata(
+            title = "One Piece",
+            tags = listOf("Shounen", "Adventure"),
+            sourceName = "MANGADEX",
+            sourceLocale = "ja",
+            sourceContentTypeName = "MANGA"
+        )
+        assertEquals(com.kishore.kotatsu.DetectedComicCategory.MANGA, regularManga.category)
+        assertFalse(regularManga.isWebtoonDefault)
+    }
+
+    @Test
+    fun mangaLightV6GeneratorAcceptsRealAndZeroSamFeatures() = kotlinx.coroutines.runBlocking {
+        val mgr = ColorizationModelManager()
+        val v6Spec = mgr.getSpec("manga_light_colorizer_v6")
+        val rec = mgr.recommendedModelId()
+        assertTrue(rec in setOf("manga_light_colorizer_v6", "manga_light_colorizer_v6_sam"), "Unexpected recommended=$rec")
+
+        val genFile = mgr.modelFile(v6Spec)
+        if (!genFile.exists()) return@runBlocking
+
+        val samArt = java.awt.image.BufferedImage(128, 128, java.awt.image.BufferedImage.TYPE_INT_RGB).apply {
+            val g = createGraphics()
+            g.color = java.awt.Color.WHITE; g.fillRect(0, 0, 128, 128)
+            g.color = java.awt.Color(180, 180, 180); g.fillOval(24, 16, 80, 96)
+            g.color = java.awt.Color.BLACK; g.drawOval(24, 16, 80, 96)
+            g.dispose()
+        }
+        val samRgb = ColorizationImageProcessor.prepareMangaLightSamInput(samArt)
+        assertEquals(3 * 1024 * 1024, samRgb.size)
+
+        val prep = ColorizationImageProcessor.prepareFullPageInputs(
+            source = samArt,
+            spec = v6Spec,
+            longSide = 512,
+            style = ColorizationStyle.NATURAL_ANIME,
+            customPalette = CustomPaletteConfig()
+        )
+        assertEquals(512, prep.paddedW)
+        assertEquals(512, prep.paddedH)
+
+        // Verify local v6_generator.onnx executes via OnnxRuntimeLoader cleanly
+        val engine = com.kishore.kotatsu.OnnxRuntimeLoader.getOrInstallColorizationEngine().getOrThrow()
+        val (outArr, outShape) = engine.runInference(
+            modelFile = genFile,
+            inputName = v6Spec.inputName,
+            outputName = v6Spec.outputName,
+            inputBuffer = prep.mainTensor,
+            inputShape = prep.mainShape,
+            smallBuffer = null,
+            cpuThreads = 2,
+            preferDirectMl = false
+        )
+        assertEquals(listOf(1L, 3L, 512L, 512L), outShape.toList())
+        assertEquals(3 * 512 * 512, outArr.size)
     }
 }

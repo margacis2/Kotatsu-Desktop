@@ -123,6 +123,7 @@ fun SavedLibraryScreen(
     userStore: UserDataStore,
     appSettings: AppSettings = AppSettings(),
     downloadManager: ChapterDownloadManager,
+    companionServer: WindowsCompanionServer? = null,
     isCheckingUpdates: Boolean = false,
     updateStatusText: String? = null,
     onCheckUpdates: () -> Unit = {},
@@ -230,6 +231,8 @@ fun SavedLibraryScreen(
 
         val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
         val listState = rememberLazyListState()
+        var sendToAndroidTarget by remember { mutableStateOf<Triple<Long, String, List<Long>>?>(null) }
+        var companionNotice by remember { mutableStateOf<String?>(null) }
 
         if (items.isEmpty()) {
             Text(emptyMessage, style = MaterialTheme.typography.bodyMedium)
@@ -359,7 +362,18 @@ fun SavedLibraryScreen(
                                 cacheRefreshTick++
                                 onDataChanged()
                             },
-                            onManageCategories = { assignCategoriesTarget = saved }
+                            onManageCategories = { assignCategoriesTarget = saved },
+                            hasDownloads = isDownloaded,
+                            onSendToAndroid = if (companionServer != null && isDownloaded) {
+                                {
+                                    val chIds = downloadManager.getCompanionCatalog(userStore)
+                                        .find { it.mangaId == saved.id }
+                                        ?.chapters?.map { it.chapterId }.orEmpty()
+                                    if (chIds.isNotEmpty()) {
+                                        sendToAndroidTarget = Triple(saved.id, saved.title, chIds)
+                                    }
+                                }
+                            } else null
                         )
 
                     }
@@ -495,7 +509,18 @@ fun SavedLibraryScreen(
                                 cacheRefreshTick++
                                 onDataChanged()
                             },
-                            onManageCategories = { assignCategoriesTarget = saved }
+                            onManageCategories = { assignCategoriesTarget = saved },
+                            hasDownloads = downloadManager.hasDownloadedChapters(saved.id),
+                            onSendToAndroid = if (companionServer != null && downloadManager.hasDownloadedChapters(saved.id)) {
+                                {
+                                    val chIds = downloadManager.getCompanionCatalog(userStore)
+                                        .find { it.mangaId == saved.id }
+                                        ?.chapters?.map { it.chapterId }.orEmpty()
+                                    if (chIds.isNotEmpty()) {
+                                        sendToAndroidTarget = Triple(saved.id, saved.title, chIds)
+                                    }
+                                }
+                            } else null
                         )
                     }
                 }
@@ -577,9 +602,26 @@ fun SavedLibraryScreen(
         previewImage?.let { item ->
             ImagePreviewDialog(images = listOf(item), onDismiss = { previewImage = null })
         }
+        val srv = companionServer
+        val sendTarget = sendToAndroidTarget
+        if (srv != null && sendTarget != null) {
+            SendToAndroidDialog(
+                mangaId = sendTarget.first,
+                mangaTitle = sendTarget.second,
+                chapterIds = sendTarget.third,
+                companionServer = srv,
+                duplicatePolicy = appSettings.companionDuplicatePolicy,
+                onDismiss = { sendToAndroidTarget = null },
+                onSent = { msg -> companionNotice = msg }
+            )
+        }
+        companionNotice?.let { msg ->
+            Snackbar(modifier = Modifier.padding(16.dp), action = {
+                TextButton(onClick = { companionNotice = null }) { Text("OK") }
+            }) { Text(msg) }
+        }
     }
 }
-
 
 @Composable
 internal fun FavoriteItemContextMenu(
@@ -590,7 +632,9 @@ internal fun FavoriteItemContextMenu(
     onOpen: () -> Unit,
     onViewCover: () -> Unit = {},
     onDataChanged: () -> Unit,
-    onManageCategories: () -> Unit
+    onManageCategories: () -> Unit,
+    hasDownloads: Boolean = false,
+    onSendToAndroid: (() -> Unit)? = null
 ) {
     DropdownMenu(
         expanded = expanded, onDismissRequest = onDismiss, modifier = Modifier.width(230.dp)
@@ -647,6 +691,16 @@ internal fun FavoriteItemContextMenu(
                 onManageCategories()
             }
         )
+        if (hasDownloads && onSendToAndroid != null) {
+            DropdownMenuItem(
+                leadingIcon = { Icon(Icons.Rounded.PhoneAndroid, contentDescription = null) },
+                text = { Text("Send to Android") },
+                onClick = {
+                    onDismiss()
+                    onSendToAndroid()
+                }
+            )
+        }
 
         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
         DropdownMenuItem(leadingIcon = {

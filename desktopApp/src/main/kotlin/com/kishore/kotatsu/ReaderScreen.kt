@@ -24,6 +24,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -186,10 +187,31 @@ fun MangaReaderScreen(
      var pages by remember(currentChapter.id) { mutableStateOf<List<MangaPage>>(emptyList()) }
     var isLoading by remember(currentChapter.id) { mutableStateOf(true) }
     var errorMessage by remember(currentChapter.id) { mutableStateOf<String?>(null) }
-    var readerMode by remember(manga.id) {
-        val modeName = savedMangaReaderPrefs?.readerModeName ?: appSettings.defaultReaderModeName
-        mutableStateOf(runCatching { ReaderMode.valueOf(modeName) }.getOrDefault(ReaderMode.SINGLE))
+    val detectedComicFormat = remember(manga.id, source.name) {
+        ComicFormatDetector.detect(manga, source)
     }
+    val hasExplicitMangaReaderMode = savedMangaReaderPrefs != null &&
+        (savedMangaReaderPrefs.isReaderModeExplicitlySet || savedMangaReaderPrefs.selectedBranch == null)
+    var readerMode by remember(manga.id) {
+        val resolvedMode = when {
+            hasExplicitMangaReaderMode -> runCatching {
+                ReaderMode.valueOf(savedMangaReaderPrefs!!.readerModeName)
+            }.getOrDefault(ReaderMode.SINGLE)
+            appSettings.autoWebtoonForManhwaManhua && detectedComicFormat.isWebtoonDefault -> ReaderMode.WEBTOON
+            else -> runCatching {
+                ReaderMode.valueOf(appSettings.defaultReaderModeName)
+            }.getOrDefault(ReaderMode.SINGLE)
+        }
+        mutableStateOf(resolvedMode)
+    }
+    var isAutoDetectedWebtoon by remember(manga.id) {
+        mutableStateOf(
+            !hasExplicitMangaReaderMode &&
+                appSettings.autoWebtoonForManhwaManhua &&
+                detectedComicFormat.isWebtoonDefault
+        )
+    }
+    var userManuallyChangedModeInSession by remember(manga.id) { mutableStateOf(hasExplicitMangaReaderMode) }
     var isRightToLeft by remember(manga.id) {
         mutableStateOf(savedMangaReaderPrefs?.isRightToLeft ?: appSettings.defaultRtl)
     }
@@ -203,9 +225,9 @@ fun MangaReaderScreen(
     var readerViewportSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
     var lastWheelPageNavMs by remember { mutableStateOf(0L) }
     fun updateZoom(newScale: Float, anchor: Offset? = null) {
-        val clamped = newScale.coerceIn(1f, 5f)
-        if (clamped == 1f) {
-            zoomScale = 1f
+        val clamped = newScale.coerceIn(0.25f, 5f)
+        if (clamped <= 1f) {
+            zoomScale = clamped
             panOffset = Offset.Zero
             return
         }
@@ -259,17 +281,7 @@ fun MangaReaderScreen(
      val chapterCbzProgressMap by (colorizationService?.cbzExportProgress?.collectAsState() ?: remember { mutableStateOf(emptyMap()) })
      val activeCbzExportProgress = chapterCbzProgressMap[currentChapter.id]
 
-     val detectedContentPreset = remember(manga.id, source.name) {
-         when {
-             source.locale.equals("ko", ignoreCase = true) ||
-                 source.name.contains("WEBTOON", ignoreCase = true) ||
-                 source.name.contains("MANHWA", ignoreCase = true) -> ColorizationContentPreset.MANHWA
-             source.locale.equals("zh", ignoreCase = true) ||
-                 source.name.contains("MANHUA", ignoreCase = true) -> ColorizationContentPreset.MANHUA
-             source.contentType.name == "COMICS" -> ColorizationContentPreset.COMICS
-             else -> ColorizationContentPreset.MANGA
-         }
-     }
+     val detectedContentPreset = detectedComicFormat.contentPreset
 
      val colorizationSettings = remember(
          appSettings.colorizationModelId,
@@ -471,7 +483,7 @@ fun MangaReaderScreen(
     var autoScrollSpeed by remember { mutableStateOf(3.5f) } // px per 16ms frame (~1.0x)
 
     var webtoonWidthPercent by remember(manga.id) {
-        mutableStateOf((savedMangaReaderPrefs?.webtoonWidthPercent ?: appSettings.webtoonWidthPercent).coerceIn(0.35f, 1.0f))
+        mutableStateOf((savedMangaReaderPrefs?.webtoonWidthPercent ?: appSettings.webtoonWidthPercent).coerceIn(0.20f, 1.0f))
     }
     var pendingReaderScopePrompt by remember { mutableStateOf<PerMangaReaderSettings?>(null) }
 
@@ -896,6 +908,42 @@ fun MangaReaderScreen(
                             }
                             true
                         }
+                        readerMode == ReaderMode.WEBTOON && pages.isNotEmpty() && event.key == Key.DirectionDown -> {
+                            val stepPx = appSettings.smoothScrollStepPx.coerceIn(100f, 360f)
+                            scope.launch { webtoonScrollState.scrollBy(stepPx) }
+                            true
+                        }
+                        readerMode == ReaderMode.WEBTOON && pages.isNotEmpty() && event.key == Key.DirectionUp -> {
+                            val stepPx = appSettings.smoothScrollStepPx.coerceIn(100f, 360f)
+                            scope.launch { webtoonScrollState.scrollBy(-stepPx) }
+                            true
+                        }
+                        readerMode == ReaderMode.WEBTOON && pages.isNotEmpty() && event.key == Key.PageDown -> {
+                            val stepPx = (readerViewportSize.height * 0.82f).coerceAtLeast(420f)
+                            scope.launch { webtoonScrollState.scrollBy(stepPx) }
+                            true
+                        }
+                        readerMode == ReaderMode.WEBTOON && pages.isNotEmpty() && event.key == Key.PageUp -> {
+                            val stepPx = (readerViewportSize.height * 0.82f).coerceAtLeast(420f)
+                            scope.launch { webtoonScrollState.scrollBy(-stepPx) }
+                            true
+                        }
+                        readerMode != ReaderMode.WEBTOON && pages.isNotEmpty() && event.key == Key.DirectionDown -> {
+                            if (zoomScale > 1.02f) {
+                                panOffset += Offset(0f, -140f)
+                            } else {
+                                goNextPage()
+                            }
+                            true
+                        }
+                        readerMode != ReaderMode.WEBTOON && pages.isNotEmpty() && event.key == Key.DirectionUp -> {
+                            if (zoomScale > 1.02f) {
+                                panOffset += Offset(0f, 140f)
+                            } else {
+                                goPrevPage()
+                            }
+                            true
+                        }
                         readerMode != ReaderMode.WEBTOON && pages.isNotEmpty() && (event.key == Key.DirectionRight || event.key == Key.PageDown) -> {
                             if (event.key == Key.PageDown) goNextPage()
                             else if (isRightToLeft) goPrevPage() else goNextPage()
@@ -999,24 +1047,29 @@ fun MangaReaderScreen(
             loadError != null -> Text(loadError, color = MaterialTheme.colorScheme.error)
             pages.isEmpty() -> Text("No pages found for this chapter.", color = Color.White)
             readerMode == ReaderMode.WEBTOON -> {
+                val baseWebtoonWidth = when (orientationMode) {
+                    "PORTRAIT" -> minOf(webtoonWidthPercent, 0.58f)
+                    else -> webtoonWidthPercent
+                }
+                val effectiveWebtoonWidth = if (zoomScale < 1f) {
+                    (baseWebtoonWidth * zoomScale).coerceIn(0.18f, 1.0f)
+                } else {
+                    baseWebtoonWidth
+                }
+                val webtoonGraphicsScale = if (zoomScale > 1f) zoomScale else 1f
                 Box(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
                         state = webtoonScrollState,
                         verticalArrangement = Arrangement.spacedBy(appSettings.webtoonPageGapDp.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.fillMaxSize().graphicsLayer {
-                            scaleX = zoomScale
-                            scaleY = zoomScale
-                            translationX = panOffset.x
-                            translationY = panOffset.y
+                            scaleX = webtoonGraphicsScale
+                            scaleY = webtoonGraphicsScale
+                            translationX = if (zoomScale > 1f) panOffset.x else 0f
+                            translationY = if (zoomScale > 1f) panOffset.y else 0f
                         }
                     ) {
                         items(pages) { page ->
-                            val effectiveWebtoonWidth = when (orientationMode) {
-                                "PORTRAIT" -> minOf(webtoonWidthPercent, 0.58f)
-                                "LANDSCAPE" -> 0.96f
-                                else -> webtoonWidthPercent
-                            }
                             MangaPageImage(
                                 page = page,
                                 source = source,
@@ -1037,7 +1090,7 @@ fun MangaReaderScreen(
                             val prevChapter = effectiveChapters.getOrNull(prevChapterIndex)
                             Column(
                                 modifier = Modifier
-                                    .fillMaxWidth(webtoonWidthPercent)
+                                    .fillMaxWidth(effectiveWebtoonWidth)
                                     .padding(vertical = 32.dp, horizontal = 16.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1212,6 +1265,19 @@ fun MangaReaderScreen(
                                 overrideImageFile = if (colorizedDisplayEnabled) colorizedFiles[activePage.id] else null,
                                 rotationDegrees = rotationDegrees,
                                 onResolvedImageReady = { resolvedOriginalImageByPage[activePage.id] = it },
+                                onImageDimensionsMeasured = { w, h ->
+                                    if (!userManuallyChangedModeInSession &&
+                                        appSettings.autoWebtoonForManhwaManhua &&
+                                        readerMode != ReaderMode.WEBTOON &&
+                                        !isPanelModeActive &&
+                                        w > 0 && h >= (w * 2.2f)
+                                    ) {
+                                        isAutoDetectedWebtoon = true
+                                        readerMode = ReaderMode.WEBTOON
+                                        val anchor = currentPageIndex.coerceIn(0, pages.lastIndex.coerceAtLeast(0))
+                                        scope.launch { webtoonScrollState.scrollToItem(anchor) }
+                                    }
+                                },
                                 modifier = Modifier.fillMaxSize().graphicsLayer {
                                     if (isPanelModeActive && !showBoundaryOverlay && !isEditingPanels && activePanel != null && size.width > 0f && size.height > 0f) {
                                         val boxAspect = size.width / size.height
@@ -1328,14 +1394,14 @@ fun MangaReaderScreen(
             modifier = Modifier.align(Alignment.TopCenter)) {
             Row(
                 modifier = Modifier.fillMaxWidth().background(Color(0xD9161616))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                     OutlinedButton(onClick = { backGuard.dispatchClick { performCloseReader() } }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                         Text("← Chapters", color = Color.White, maxLines = 1, softWrap = false)
                     }
-                    Column(modifier = Modifier.weight(1f).widthIn(min = 80.dp)) {
+                    Column(modifier = Modifier.widthIn(min = 80.dp, max = 260.dp)) {
                     Text(
                         text = manga.title,
                         style = MaterialTheme.typography.titleMedium,
@@ -1352,11 +1418,17 @@ fun MangaReaderScreen(
                         maxLines = 1
                     )
                 }
+                Box(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.align(Alignment.CenterEnd).horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                 OutlinedButton(
                     onClick = {
                         hudInteractionTick++
-                        updateZoom(zoomScale - 0.25f)
-                    }, enabled = zoomScale > 1f
+                        updateZoom(zoomScale - 0.15f)
+                    }, enabled = zoomScale > 0.25f
                 ) {
                     Text("-", color = Color.White)
                 }
@@ -1370,17 +1442,26 @@ fun MangaReaderScreen(
                 OutlinedButton(
                     onClick = {
                         hudInteractionTick++
-                        updateZoom(zoomScale + 0.25f)
-                    }, enabled = zoomScale < 4f
+                        updateZoom(zoomScale + 0.15f)
+                    }, enabled = zoomScale < 5f
                 ) {
                     Text("+", color = Color.White)
                 }
                 FilterChip(selected = true, onClick = {
                     hudInteractionTick++
+                    userManuallyChangedModeInSession = true
+                    isAutoDetectedWebtoon = false
                     val modes = ReaderMode.entries
                     readerMode = modes[(readerMode.ordinal + 1) % modes.size]
                     updateZoom(1f)
-                }, label = { Text(readerMode.label, maxLines = 1, softWrap = false) })
+                }, label = {
+                    val modeBadge = if (isAutoDetectedWebtoon && readerMode == ReaderMode.WEBTOON) {
+                        "Webtoon (${detectedComicFormat.category.label})"
+                    } else {
+                        readerMode.label
+                    }
+                    Text(modeBadge, maxLines = 1, softWrap = false)
+                })
                 if (readerMode == ReaderMode.DOUBLE) {
                     FilterChip(selected = isRightToLeft, onClick = {
                         hudInteractionTick++
@@ -1575,6 +1656,8 @@ fun MangaReaderScreen(
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
                     Text("Next Ch", color = Color.White, maxLines = 1, softWrap = false)
+                }
+                }
                 }
             }
         }
@@ -1922,6 +2005,30 @@ fun MangaReaderScreen(
                      }
                  },
                  onCancelCbzExport = { colorizationService.cancelChapterCbzExport(currentChapter.id) },
+                 onUseMangaCover = manga.coverUrl?.takeIf { it.isNotBlank() }?.let { coverUrl ->
+                     {
+                         scope.launch {
+                             runCatching {
+                                 val refDir = File(System.getProperty("user.home"), ".kotatsu-desktop/colorization_cache/ref_covers").apply { mkdirs() }
+                                 val refFile = File(refDir, "cover_${manga.id}.img")
+                                 withContext(Dispatchers.IO) {
+                                     if (!refFile.exists() || refFile.length() == 0L) {
+                                         val referer = runCatching { service.getSourceBaseUrl(source) }.getOrDefault(manga.publicUrl)
+                                         val req = okhttp3.Request.Builder().url(coverUrl).header("Referer", referer).build()
+                                         service.httpClient.newCall(req).execute().use { resp ->
+                                             if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                                             refFile.writeBytes(resp.body.bytes())
+                                         }
+                                     }
+                                 }
+                                 onSettingsChanged(appSettings.copy(colorizationReferencePath = refFile.absolutePath))
+                                 colorizeStatusMsg = "Loaded manga cover as color reference"
+                             }.onFailure { err ->
+                                 colorizeStatusMsg = "Cover download failed: ${err.message ?: err.javaClass.simpleName}"
+                             }
+                         }
+                     }
+                 },
                  onDismiss = { showColorizationDialog = false }
              )
          }
@@ -2028,13 +2135,16 @@ fun MangaReaderScreen(
                 autoScrollEnabled = autoScrollEnabled,
                 autoScrollSpeed = autoScrollSpeed,
                 onSelectMode = { newMode, rtl ->
+                    userManuallyChangedModeInSession = true
+                    isAutoDetectedWebtoon = false
                     readerMode = newMode
                     isRightToLeft = rtl
                     updateZoom(1f)
                     pendingReaderScopePrompt = PerMangaReaderSettings(
                         readerModeName = newMode.name,
                         isRightToLeft = rtl,
-                        webtoonWidthPercent = webtoonWidthPercent
+                        webtoonWidthPercent = webtoonWidthPercent,
+                        isReaderModeExplicitlySet = true
                     )
                 },
                 onWebtoonWidthChange = { newPercent ->
@@ -2042,7 +2152,8 @@ fun MangaReaderScreen(
                     pendingReaderScopePrompt = PerMangaReaderSettings(
                         readerModeName = readerMode.name,
                         isRightToLeft = isRightToLeft,
-                        webtoonWidthPercent = newPercent
+                        webtoonWidthPercent = newPercent,
+                        isReaderModeExplicitlySet = userManuallyChangedModeInSession || (savedMangaReaderPrefs?.isReaderModeExplicitlySet == true)
                     )
                 },
                 onToggleAutoScroll = {

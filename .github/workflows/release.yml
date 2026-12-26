@@ -25,7 +25,7 @@ jobs:
       - name: Package Windows Release Artifacts
         shell: pwsh
         run: |
-          $ver = "0.4.8"
+          $ver = "0.4.9"
           $msi = Get-ChildItem "desktopApp/build/compose/releases/main-release/msi/*.msi" | Select-Object -First 1
           Copy-Item $msi.FullName "Kotatsu-Redo-Fork-$ver-Windows-x64.msi" -Force
           Compress-Archive -Path "desktopApp/build/compose/releases/main-release/app/KotatsuDesktop" -DestinationPath "Kotatsu-Redo-Fork-$ver-Windows-x64-Portable.zip" -Force

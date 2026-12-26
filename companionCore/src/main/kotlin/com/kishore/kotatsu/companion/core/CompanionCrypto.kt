@@ -1,0 +1,259 @@
+package com.kishore.kotatsu.companion.core
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.math.BigInteger
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Pure Java standard-library TLS certificate generator and pinned fingerprint validator.
+ * Avoids JDK internal `sun.security.*` APIs and avoids heavy BouncyCastle dependencies so
+ * Android APKs stay small while Windows <-> Android LAN traffic uses mutual cert-pinned TLS.
+ */
+object CompanionCrypto {
+    private val secureRandom = SecureRandom()
+    private val pairingAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+    data class TlsIdentity(
+        val privateKey: PrivateKey,
+        val certificate: X509Certificate,
+        val sha256Fingerprint: String
+    ) {
+        fun buildServerSslContext(): SSLContext {
+            val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+                load(null, null)
+                setKeyEntry("companion", privateKey, CharArray(0), arrayOf(certificate))
+            }
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+                init(ks, CharArray(0))
+            }
+            return SSLContext.getInstance("TLS").apply {
+                init(kmf.keyManagers, null, secureRandom)
+            }
+        }
+    }
+
+    fun generateSecureTokenHex(numBytes: Int = 32): String {
+        val bytes = ByteArray(numBytes)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun generateShortPairingCode(): String {
+        val sb = StringBuilder(9)
+        for (i in 0 until 8) {
+            if (i == 4) sb.append('-')
+            sb.append(pairingAlphabet[secureRandom.nextInt(pairingAlphabet.length)])
+        }
+        return sb.toString()
+    }
+
+    fun normalizePairingCode(raw: String): String =
+        raw.trim().uppercase(Locale.US).replace("-", "").replace(" ", "")
+
+    fun constantTimeEquals(a: String, b: String): Boolean {
+        val ab = a.toByteArray(Charsets.UTF_8)
+        val bb = b.toByteArray(Charsets.UTF_8)
+        return MessageDigest.isEqual(ab, bb)
+    }
+
+    fun certificateFingerprintSha256(cert: X509Certificate): String =
+        MessageDigest.getInstance("SHA-256")
+            .digest(cert.encoded)
+            .joinToString("") { "%02x".format(it) }
+
+    fun buildPinnedTrustManager(expectedSha256Fingerprint: String): X509TrustManager {
+        val expectedNormalized = expectedSha256Fingerprint.trim().lowercase(Locale.US).replace(":", "")
+        return object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                val leaf = chain?.firstOrNull()
+                    ?: throw java.security.cert.CertificateException("Empty server certificate chain")
+                leaf.checkValidity()
+                val actual = certificateFingerprintSha256(leaf)
+                if (!constantTimeEquals(actual, expectedNormalized)) {
+                    throw java.security.cert.CertificateException(
+                        "Pinned PC certificate mismatch (expected ${expectedNormalized.take(12)}..., got ${actual.take(12)}...)"
+                    )
+                }
+            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+    }
+
+    fun buildPinnedSslContext(expectedSha256Fingerprint: String): SSLContext {
+        val tm = buildPinnedTrustManager(expectedSha256Fingerprint)
+        return SSLContext.getInstance("TLS").apply {
+            init(null, arrayOf<TrustManager>(tm), secureRandom)
+        }
+    }
+
+    fun loadOrCreateIdentity(storageDir: File, commonName: String = "Kotatsu-Companion"): TlsIdentity {
+        storageDir.mkdirs()
+        val keyFile = File(storageDir, "companion_tls_key.pkcs8")
+        val certFile = File(storageDir, "companion_tls_cert.der")
+
+        if (keyFile.exists() && certFile.exists()) {
+            val loaded = runCatching {
+                val keyBytes = keyFile.readBytes()
+                val certBytes = certFile.readBytes()
+                val kf = KeyFactory.getInstance("EC")
+                val priv = kf.generatePrivate(PKCS8EncodedKeySpec(keyBytes))
+                val cf = CertificateFactory.getInstance("X.509")
+                val cert = cf.generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
+                cert.checkValidity(Date(System.currentTimeMillis() + 7L * 86_400_000L))
+                TlsIdentity(priv, cert, certificateFingerprintSha256(cert))
+            }.getOrNull()
+            if (loaded != null) return loaded
+        }
+
+        val generated = generateSelfSignedEcIdentity(commonName)
+        keyFile.writeBytes(generated.privateKey.encoded)
+        certFile.writeBytes(generated.certificate.encoded)
+        return generated
+    }
+
+    fun generateSelfSignedEcIdentity(commonName: String = "Kotatsu-Companion"): TlsIdentity {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"), secureRandom)
+        val kp = kpg.generateKeyPair()
+
+        val now = System.currentTimeMillis()
+        val notBefore = Date(now - 3_600_000L)
+        val notAfter = Date(now + 10L * 365L * 86_400_000L)
+        val serial = BigInteger(127, secureRandom).abs().max(BigInteger.ONE)
+
+        val ecAlgOid = derOid(intArrayOf(1, 2, 840, 10045, 4, 3, 2)) // ecdsa-with-SHA256
+        val sigAlgId = derSequence(ecAlgOid)
+        val dn = buildCommonNameDn(commonName.ifBlank { "Kotatsu-Companion" })
+        val validity = derSequence(derUtcTime(notBefore), derUtcTime(notAfter))
+
+        // BasicConstraints cA=FALSE, KeyUsage digitalSignature+keyEncipherment
+        val bcExt = derSequence(
+            derOid(intArrayOf(2, 5, 29, 19)),
+            byteArrayOf(0x01, 0x01, 0xFF.toByte()), // critical=true
+            derOctetString(derSequence())
+        )
+        val extensions = derExplicitTag(3, derSequence(bcExt))
+
+        val tbsCert = derSequence(
+            derExplicitTag(0, derInteger(BigInteger.valueOf(2))), // v3
+            derInteger(serial),
+            sigAlgId,
+            dn,
+            validity,
+            dn,
+            kp.public.encoded,
+            extensions
+        )
+
+        val sig = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(kp.private, secureRandom)
+            update(tbsCert)
+        }.sign()
+
+        val fullCertDer = derSequence(tbsCert, sigAlgId, derBitString(sig))
+        val cert = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(fullCertDer)) as X509Certificate
+        return TlsIdentity(kp.private, cert, certificateFingerprintSha256(cert))
+    }
+
+    private fun buildCommonNameDn(cn: String): ByteArray {
+        val clean = cn.take(64)
+        val atv = derSequence(
+            derOid(intArrayOf(2, 5, 4, 3)),
+            derUtf8String(clean)
+        )
+        val rdn = derSet(atv)
+        return derSequence(rdn)
+    }
+
+    private fun derLength(len: Int): ByteArray {
+        if (len < 0x80) return byteArrayOf(len.toByte())
+        val bytes = mutableListOf<Byte>()
+        var v = len
+        while (v > 0) {
+            bytes.add(0, (v and 0xFF).toByte())
+            v = v ushr 8
+        }
+        return byteArrayOf((0x80 or bytes.size).toByte()) + bytes.toByteArray()
+    }
+
+    private fun derWrap(tag: Int, content: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(2 + content.size + 4)
+        out.write(tag)
+        out.write(derLength(content.size))
+        out.write(content)
+        return out.toByteArray()
+    }
+
+    private fun derSequence(vararg items: ByteArray): ByteArray {
+        val body = ByteArrayOutputStream()
+        items.forEach { body.write(it) }
+        return derWrap(0x30, body.toByteArray())
+    }
+
+    private fun derSet(vararg items: ByteArray): ByteArray {
+        val body = ByteArrayOutputStream()
+        items.forEach { body.write(it) }
+        return derWrap(0x31, body.toByteArray())
+    }
+
+    private fun derExplicitTag(tagNo: Int, content: ByteArray): ByteArray =
+        derWrap(0xA0 or (tagNo and 0x1F), content)
+
+    private fun derInteger(value: BigInteger): ByteArray =
+        derWrap(0x02, value.toByteArray())
+
+    private fun derOctetString(content: ByteArray): ByteArray =
+        derWrap(0x04, content)
+
+    private fun derUtf8String(text: String): ByteArray =
+        derWrap(0x0C, text.toByteArray(Charsets.UTF_8))
+
+    private fun derBitString(bytes: ByteArray): ByteArray =
+        derWrap(0x03, byteArrayOf(0x00) + bytes)
+
+    private fun derUtcTime(date: Date): ByteArray {
+        val fmt = SimpleDateFormat("yyMMddHHmmss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return derWrap(0x17, fmt.format(date).toByteArray(Charsets.US_ASCII))
+    }
+
+    private fun derOid(arcs: IntArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(arcs[0] * 40 + arcs[1])
+        for (i in 2 until arcs.size) {
+            var v = arcs[i]
+            val buf = mutableListOf<Byte>()
+            buf.add((v and 0x7F).toByte())
+            v = v ushr 7
+            while (v > 0) {
+                buf.add(0, ((v and 0x7F) or 0x80).toByte())
+                v = v ushr 7
+            }
+            buf.forEach { out.write(it.toInt()) }
+        }
+        return derWrap(0x06, out.toByteArray())
+    }
+}

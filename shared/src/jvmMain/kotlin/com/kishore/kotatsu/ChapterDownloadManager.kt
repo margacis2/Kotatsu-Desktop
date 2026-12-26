@@ -1,5 +1,14 @@
 package com.kishore.kotatsu
 
+import com.kishore.kotatsu.companion.core.CbzPackageMeta
+import com.kishore.kotatsu.companion.core.CbzTransferManifest
+import com.kishore.kotatsu.companion.core.CompanionCbzArchive
+import com.kishore.kotatsu.companion.core.CompanionCatalogChapterDto
+import com.kishore.kotatsu.companion.core.CompanionCatalogMangaDto
+import com.kishore.kotatsu.companion.core.CompanionChapterMetaDto
+import com.kishore.kotatsu.companion.core.CompanionMangaMetaDto
+import com.kishore.kotatsu.companion.core.DEFAULT_CHUNK_SIZE_BYTES
+import com.kishore.kotatsu.companion.core.UploadCommitResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -580,64 +589,318 @@ class ChapterDownloadManager(
     }
 
     /**
-     * Imports a local CBZ/ZIP archive into the offline library under a synthetic local manga ID.
+     * Imports a local CBZ/ZIP archive into the offline library under a stable synthetic local manga ID
+     * (or uses embedded `.kotatsu-meta.json` metadata when transferred from Companion).
      */
     @OptIn(DirectParsersAccess::class)
     fun importCbzArchive(archiveFile: File, store: UserDataStore): Result<SavedManga> = runCatching {
         require(archiveFile.exists() && archiveFile.isFile) { "Archive file does not exist." }
-        val baseTitle = archiveFile.nameWithoutExtension.ifBlank { "Imported Manga" }
-        val mangaId = -(kotlin.math.abs(archiveFile.absolutePath.hashCode().toLong()) + 1000L)
-        val chapterId = mangaId * 10L - 1L
-        val mangaDir = File(defaultDownloadsDir, mangaId.toString()).apply { mkdirs() }
-        val chapterDir = File(mangaDir, chapterId.toString()).apply { mkdirs() }
-
-        var count = 0
-        ZipFile(archiveFile).use { zip ->
-            val entries = zip.entries().asSequence()
-                .filter { !it.isDirectory && it.name.substringAfterLast('.').lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp") }
-                .sortedBy { it.name }
-                .toList()
-            require(entries.isNotEmpty()) { "No supported image files found in ${archiveFile.name}" }
-            entries.forEachIndexed { idx, entry ->
-                val ext = entry.name.substringAfterLast('.', "jpg")
-                val outFile = File(chapterDir, String.format("%04d.%s", idx + 1, ext))
-                zip.getInputStream(entry).use { input -> outFile.writeBytes(input.readBytes()) }
-                count++
-            }
-        }
-        File(chapterDir, ".complete").writeText("ok")
-        val firstCover = chapterDir.listFiles()?.sortedBy { it.name }?.firstOrNull()?.toURI()?.toString()
-        val localSource = MangaParserSource.MANGADEX
-        val saved = SavedManga(
-            id = mangaId,
-            title = baseTitle,
-            url = archiveFile.toURI().toString(),
-            publicUrl = archiveFile.toURI().toString(),
-            coverUrl = firstCover,
-            largeCoverUrl = firstCover,
-            sourceName = localSource.name
+        val sha = CompanionCbzArchive.computeFileSha256(archiveFile)
+        val (embeddedMeta, pageCount) = CompanionCbzArchive.inspectCbzMetadata(archiveFile)
+        val res = importCompanionCbz(
+            cbzFile = archiveFile,
+            store = store,
+            explicitMeta = embeddedMeta,
+            sha256 = sha,
+            duplicatePolicy = "REPLACE",
+            fallbackTitle = archiveFile.nameWithoutExtension.ifBlank { "Imported Manga" }
         )
-        if (!store.isFavorite(mangaId)) {
-            store.toggleFavorite(
-                Manga(
-                    id = mangaId,
-                    title = baseTitle,
-                    altTitles = emptySet(),
-                    url = saved.url,
-                    publicUrl = saved.publicUrl,
-                    rating = -1f,
-                    contentRating = null,
-                    coverUrl = firstCover,
-                    largeCoverUrl = firstCover,
-                    tags = emptySet(),
-                    state = null,
-                    authors = emptySet(),
-                    source = localSource
-                ),
-                localSource
+        require(res.success) { res.message ?: "Failed to import ${archiveFile.name}" }
+        store.getFavorites().find { it.id == res.mangaId }
+            ?: error("Imported manga record missing for ${archiveFile.name} (pages=$pageCount)")
+    }
+
+    @OptIn(DirectParsersAccess::class)
+    fun importCompanionCbz(
+        cbzFile: File,
+        store: UserDataStore,
+        explicitMeta: CbzPackageMeta? = null,
+        sha256: String = CompanionCbzArchive.computeFileSha256(cbzFile),
+        duplicatePolicy: String = "ASK",
+        fallbackTitle: String = cbzFile.nameWithoutExtension.ifBlank { "Imported Manga" }
+    ): UploadCommitResponse {
+        val (embeddedMeta, inspectedCount) = CompanionCbzArchive.inspectCbzMetadata(cbzFile)
+        val meta = explicitMeta ?: embeddedMeta
+        val existingBySha = store.findChapterByCbzSha(sha256)
+
+        val mangaTitle = meta?.manga?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle
+        val mangaId = meta?.manga?.mangaId?.takeIf { it != 0L }
+            ?: existingBySha?.first
+            ?: -(kotlin.math.abs((mangaTitle.lowercase() + "|" + sha256.take(12)).hashCode().toLong()) + 10_000L)
+        val chapterId = meta?.chapter?.chapterId?.takeIf { it != 0L }
+            ?: existingBySha?.second
+            ?: (mangaId * 10L - 1L)
+
+        val alreadyDownloaded = isChapterDownloaded(mangaId, chapterId)
+        val isDuplicate = existingBySha != null || alreadyDownloaded
+        if (isDuplicate && duplicatePolicy.equals("SKIP", ignoreCase = true)) {
+            return UploadCommitResponse(
+                success = true,
+                mangaId = mangaId,
+                chapterId = chapterId,
+                sha256Verified = true,
+                importedAsDuplicateReplaced = false,
+                message = "Skipped duplicate chapter (already in library)."
             )
         }
-        saved
+
+        val mangaDir = File(defaultDownloadsDir, mangaId.toString()).apply { mkdirs() }
+        val chapterDir = File(mangaDir, chapterId.toString())
+        if (chapterDir.exists()) {
+            chapterDir.deleteRecursively()
+        }
+        val extracted = CompanionCbzArchive.extractImagesSafely(cbzFile, chapterDir)
+        File(chapterDir, ".complete").writeText("ok")
+
+        val coverFile = File(mangaDir, ".cover.jpg")
+        val resolvedCover = CompanionCbzArchive.extractCoverIfPresent(cbzFile, coverFile)
+            ?: extracted.firstOrNull()
+        val coverUri = resolvedCover?.toURI()?.toString()
+
+        val rawSourceName = meta?.manga?.sourceName?.takeIf {
+            runCatching { MangaParserSource.valueOf(it) }.isSuccess
+        } ?: MangaParserSource.MANGADEX.name
+        val chNumber = meta?.chapter?.number ?: 1f
+        val chTitle = meta?.chapter?.title?.takeIf { it.isNotBlank() } ?: cbzFile.nameWithoutExtension
+
+        val savedManga = SavedManga(
+            id = mangaId,
+            title = mangaTitle,
+            altTitles = meta?.manga?.altTitles?.toSet() ?: emptySet(),
+            url = meta?.manga?.url?.takeIf { it.isNotBlank() } ?: cbzFile.toURI().toString(),
+            publicUrl = meta?.manga?.publicUrl?.takeIf { it.isNotBlank() } ?: "local://cbz/$mangaId",
+            coverUrl = coverUri,
+            largeCoverUrl = coverUri,
+            authors = meta?.manga?.authors?.toSet() ?: emptySet(),
+            stateName = meta?.manga?.stateName,
+            sourceName = rawSourceName
+        )
+        val cachedChapter = CachedChapter(
+            id = chapterId,
+            title = chTitle,
+            number = chNumber,
+            volume = meta?.chapter?.volume ?: 0,
+            url = "local://cbz/$mangaId/$chapterId",
+            uploadDate = System.currentTimeMillis(),
+            branch = meta?.chapter?.branch,
+            sourceName = rawSourceName
+        )
+
+        store.recordCbzArchiveSha(mangaId, chapterId, sha256)
+        store.importCompanionMangaAndChapters(
+            manga = savedManga,
+            chapter = cachedChapter,
+            addToFavorites = true
+        )
+
+        return UploadCommitResponse(
+            success = true,
+            mangaId = mangaId,
+            chapterId = chapterId,
+            sha256Verified = true,
+            importedAsDuplicateReplaced = isDuplicate,
+            message = "Imported $mangaTitle — $chTitle (${maxOf(inspectedCount, extracted.size)} pages)"
+        )
+    }
+
+    fun getCompanionCatalog(store: UserDataStore): List<CompanionCatalogMangaDto> {
+        if (!defaultDownloadsDir.exists()) return emptyList()
+        val favMap = store.getFavorites().associateBy { it.id }
+        val histMap = store.getHistory().associate { it.manga.id to it.manga }
+
+        return defaultDownloadsDir.listFiles()?.filter { it.isDirectory }?.mapNotNull { mangaDir ->
+            val mangaId = mangaDir.name.toLongOrNull() ?: return@mapNotNull null
+            val saved = favMap[mangaId] ?: histMap[mangaId]
+            val cachedDetails = store.getCachedDetails(mangaId)
+            val cachedChapterById = cachedDetails?.chapters?.associateBy { it.id }.orEmpty()
+
+            val chapterDtos = mutableListOf<CompanionCatalogChapterDto>()
+            val seenChIds = HashSet<Long>()
+
+            mangaDir.listFiles()?.sortedBy { it.name }?.forEach { entry ->
+                if (entry.isDirectory && File(entry, ".complete").exists()) {
+                    val chId = entry.name.toLongOrNull() ?: return@forEach
+                    if (!seenChIds.add(chId)) return@forEach
+                    val imgs = entry.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }.orEmpty()
+                    if (imgs.isEmpty()) return@forEach
+                    val chMeta = cachedChapterById[chId]
+                    val size = imgs.sumOf { it.length() }
+                    chapterDtos.add(
+                        CompanionCatalogChapterDto(
+                            chapterId = chId,
+                            title = chMeta?.title ?: "Chapter $chId",
+                            number = chMeta?.number ?: 0f,
+                            volume = chMeta?.volume ?: 0,
+                            branch = chMeta?.branch,
+                            archiveSha256 = store.getCbzArchiveSha(mangaId, chId),
+                            sizeBytes = size,
+                            pageCount = imgs.size,
+                            isCbzFile = false
+                        )
+                    )
+                } else if (entry.isFile && entry.name.endsWith(".cbz", ignoreCase = true)) {
+                    val chId = entry.nameWithoutExtension.substringAfterLast('_').toLongOrNull()
+                        ?: (-kotlin.math.abs(entry.name.hashCode().toLong()) - 1L)
+                    if (!seenChIds.add(chId)) return@forEach
+                    val chMeta = cachedChapterById[chId]
+                    val existingSha = store.getCbzArchiveSha(mangaId, chId).ifBlank {
+                        CompanionCbzArchive.computeFileSha256(entry).also {
+                            store.recordCbzArchiveSha(mangaId, chId, it)
+                        }
+                    }
+                    val (pkgMeta, imgCount) = runCatching { CompanionCbzArchive.inspectCbzMetadata(entry) }.getOrDefault(null to 0)
+                    chapterDtos.add(
+                        CompanionCatalogChapterDto(
+                            chapterId = chId,
+                            title = chMeta?.title ?: pkgMeta?.chapter?.title ?: entry.nameWithoutExtension,
+                            number = chMeta?.number ?: pkgMeta?.chapter?.number ?: 0f,
+                            volume = chMeta?.volume ?: pkgMeta?.chapter?.volume ?: 0,
+                            branch = chMeta?.branch ?: pkgMeta?.chapter?.branch,
+                            archiveSha256 = existingSha,
+                            sizeBytes = entry.length(),
+                            pageCount = imgCount,
+                            isCbzFile = true
+                        )
+                    )
+                }
+            }
+
+            if (chapterDtos.isEmpty()) return@mapNotNull null
+            val coverFile = resolveLocalCoverFile(mangaId, saved)
+            CompanionCatalogMangaDto(
+                mangaId = mangaId,
+                title = saved?.title ?: "Manga #$mangaId",
+                altTitles = saved?.altTitles?.toList().orEmpty(),
+                authors = saved?.authors?.toList().orEmpty(),
+                sourceName = saved?.sourceName ?: "LOCAL_CBZ",
+                url = saved?.url.orEmpty(),
+                publicUrl = saved?.publicUrl.orEmpty(),
+                stateName = saved?.stateName,
+                coverAvailable = coverFile != null || !saved?.coverUrl.isNullOrBlank(),
+                totalChaptersDownloaded = chapterDtos.size,
+                totalSizeBytes = chapterDtos.sumOf { it.sizeBytes },
+                chapters = chapterDtos.sortedWith(compareBy({ it.number }, { it.chapterId }))
+            )
+        }?.sortedBy { it.title }.orEmpty()
+    }
+
+    fun resolveLocalCoverFile(mangaId: Long, saved: SavedManga? = null): File? {
+        val mangaDir = File(defaultDownloadsDir, mangaId.toString())
+        val explicitCover = listOf(File(mangaDir, ".cover.jpg"), File(mangaDir, ".cover.png"))
+            .firstOrNull { it.exists() && it.length() > 0L }
+        if (explicitCover != null) return explicitCover
+        val uriCover = listOfNotNull(saved?.largeCoverUrl, saved?.coverUrl)
+            .firstOrNull { it.startsWith("file:", ignoreCase = true) }
+            ?.let { runCatching { File(java.net.URI(it)) }.getOrNull() }
+            ?.takeIf { it.exists() && it.length() > 0L }
+        if (uriCover != null) return uriCover
+        return mangaDir.listFiles()
+            ?.firstOrNull { it.isDirectory && File(it, ".complete").exists() }
+            ?.listFiles()
+            ?.filter { it.isFile && CompanionCbzArchive.isImageEntryName(it.name) }
+            ?.minByOrNull { it.name }
+    }
+
+    /**
+     * Prepares a shareable normalized CBZ on disk (in `shareCacheDir`) via streaming I/O
+     * for either an extracted chapter directory, an existing downloaded CBZ, or an external `.cbz` file.
+     */
+    fun prepareChapterCbzForShare(
+        mangaId: Long,
+        chapterId: Long,
+        store: UserDataStore,
+        shareCacheDir: File,
+        transferId: String = "tr_${mangaId}_${chapterId}_${System.currentTimeMillis()}",
+        explicitSourceCbz: File? = null
+    ): Pair<File, CbzTransferManifest> {
+        shareCacheDir.mkdirs()
+        val mangaDir = File(defaultDownloadsDir, mangaId.toString())
+        val saved = store.getFavorites().find { it.id == mangaId }
+            ?: store.getHistory().find { it.manga.id == mangaId }?.manga
+        val chCached = store.getCachedDetails(mangaId)?.chapters?.find { it.id == chapterId }
+        val prefs = store.getPerMangaReaderSettings(mangaId)
+        val hist = store.getHistoryForManga(mangaId)
+
+        val sourceItem: File = when {
+            explicitSourceCbz != null && explicitSourceCbz.exists() -> explicitSourceCbz
+            else -> {
+                val dir = File(mangaDir, chapterId.toString())
+                if (dir.exists() && File(dir, ".complete").exists()) {
+                    dir
+                } else {
+                    mangaDir.listFiles()?.firstOrNull {
+                        it.isFile && (it.name.equals("$chapterId.cbz", ignoreCase = true) ||
+                            it.name.endsWith("_$chapterId.cbz", ignoreCase = true))
+                    } ?: error("Downloaded chapter files not found for manga=$mangaId chapter=$chapterId")
+                }
+            }
+        }
+
+        val embeddedMeta = if (explicitSourceCbz != null && explicitSourceCbz.isFile) {
+            runCatching { CompanionCbzArchive.inspectCbzMetadata(explicitSourceCbz).first }.getOrNull()
+        } else null
+        val mangaTitle = saved?.title
+            ?: embeddedMeta?.manga?.title?.takeIf { it.isNotBlank() }
+            ?: explicitSourceCbz?.nameWithoutExtension
+            ?: "Manga $mangaId"
+        val chTitle = chCached?.title?.takeIf { it.isNotBlank() }
+            ?: embeddedMeta?.chapter?.title?.takeIf { it.isNotBlank() }
+            ?: if (explicitSourceCbz != null) "Chapter 1"
+            else if (chCached != null && chCached.number > 0f) "Chapter ${chCached.number}"
+            else "Chapter $chapterId"
+        val chNumber = chCached?.number ?: embeddedMeta?.chapter?.number ?: 1f
+        val safeManga = mangaTitle.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim().take(60).ifBlank { "manga" }
+        val safeCh = chTitle.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim().take(50).ifBlank { "ch_$chapterId" }
+        val targetCbz = File(shareCacheDir, "${safeManga}_${safeCh}_${chapterId}.cbz")
+
+        val packageMeta = CbzPackageMeta(
+            manga = CompanionMangaMetaDto(
+                mangaId = mangaId,
+                title = mangaTitle,
+                altTitles = saved?.altTitles?.toList().orEmpty(),
+                authors = saved?.authors?.toList().orEmpty(),
+                sourceName = saved?.sourceName ?: "LOCAL_CBZ",
+                url = saved?.url.orEmpty(),
+                publicUrl = saved?.publicUrl.orEmpty(),
+                stateName = saved?.stateName,
+                isNsfw = saved?.isNsfw ?: false
+            ),
+            chapter = CompanionChapterMetaDto(
+                chapterId = chapterId,
+                title = chTitle,
+                number = chNumber,
+                volume = chCached?.volume ?: 0,
+                branch = chCached?.branch,
+                sourceName = saved?.sourceName ?: "LOCAL_CBZ"
+            ),
+            readingDirection = when {
+                prefs?.readerModeName == "WEBTOON" -> "WEBTOON"
+                prefs?.isRightToLeft == true -> "RTL"
+                else -> "LTR"
+            },
+            lastPageIndex = if (hist?.lastChapterId == chapterId) hist.lastPageIndex else 0
+        )
+
+        val coverFile = resolveLocalCoverFile(mangaId, saved)
+        val sizeBytes = CompanionCbzArchive.buildNormalizedCbz(sourceItem, targetCbz, packageMeta, coverFile)
+        val sha256 = CompanionCbzArchive.computeFileSha256(targetCbz)
+        store.recordCbzArchiveSha(mangaId, chapterId, sha256)
+
+        val (_, finalPages) = CompanionCbzArchive.inspectCbzMetadata(targetCbz)
+        val chunkSize = DEFAULT_CHUNK_SIZE_BYTES
+        val totalChunks = ((sizeBytes + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
+
+        val manifest = CbzTransferManifest(
+            transferId = transferId,
+            fileName = targetCbz.name,
+            fileSizeBytes = sizeBytes,
+            sha256 = sha256,
+            chunkSizeBytes = chunkSize,
+            totalChunks = totalChunks,
+            mangaMeta = packageMeta.manga,
+            chapterMeta = packageMeta.chapter.copy(pageCount = finalPages)
+        )
+        return targetCbz to manifest
     }
 
     /**

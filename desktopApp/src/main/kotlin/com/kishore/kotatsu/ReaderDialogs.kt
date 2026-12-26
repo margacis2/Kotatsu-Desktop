@@ -292,7 +292,7 @@ internal fun ReaderOptionsSheetDialog(
                         Slider(
                             value = webtoonWidthPercent,
                             onValueChange = onWebtoonWidthChange,
-                            valueRange = 0.35f..1.0f
+                            valueRange = 0.20f..1.0f
                         )
                     }
                 }

@@ -117,6 +117,8 @@ import kotlin.time.Duration.Companion.milliseconds
 fun DownloadsScreen(
     downloadManager: ChapterDownloadManager,
     userStore: UserDataStore,
+    appSettings: AppSettings = AppSettings(),
+    companionServer: WindowsCompanionServer? = null,
     onOpenMangaById: (Long) -> Unit
 ) {
     val tasksMap by downloadManager.tasks.collectAsState()
@@ -139,6 +141,7 @@ fun DownloadsScreen(
     }
     var showHistory by remember { mutableStateOf(false) }
     var actionBanner by remember { mutableStateOf<String?>(null) }
+    var sendToAndroidTarget by remember { mutableStateOf<Triple<Long, String, List<Long>>?>(null) }
 
     Column(
         modifier = Modifier
@@ -515,6 +518,24 @@ fun DownloadsScreen(
                                     color = MaterialTheme.colorScheme.secondary
                                 )
                             }
+                            if (companionServer != null) {
+                                IconButton(
+                                    onClick = {
+                                        val chIds = downloadManager.getCompanionCatalog(userStore)
+                                            .find { it.mangaId == summary.mangaId }
+                                            ?.chapters?.map { it.chapterId }.orEmpty()
+                                        if (chIds.isNotEmpty()) {
+                                            sendToAndroidTarget = Triple(summary.mangaId, summary.mangaTitle, chIds)
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.PhoneAndroid,
+                                        contentDescription = "Send to Android",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                             IconButton(
                                 onClick = {
                                     downloadManager.deleteAllDownloadsForManga(summary.mangaId)
@@ -554,6 +575,21 @@ fun DownloadsScreen(
                                 showMenu = false
                             }
                         )
+                        if (companionServer != null) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.PhoneAndroid, contentDescription = null) },
+                                text = { Text("Send to Android") },
+                                onClick = {
+                                    showMenu = false
+                                    val chIds = downloadManager.getCompanionCatalog(userStore)
+                                        .find { it.mangaId == summary.mangaId }
+                                        ?.chapters?.map { it.chapterId }.orEmpty()
+                                    if (chIds.isNotEmpty()) {
+                                        sendToAndroidTarget = Triple(summary.mangaId, summary.mangaTitle, chIds)
+                                    }
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             leadingIcon = { Icon(Icons.Rounded.Archive, contentDescription = null) },
                             text = { Text("Export as CBZ") },
@@ -585,6 +621,19 @@ fun DownloadsScreen(
                     }
                 }
             }
+        }
+        val srv = companionServer
+        val sendTarget = sendToAndroidTarget
+        if (srv != null && sendTarget != null) {
+            SendToAndroidDialog(
+                mangaId = sendTarget.first,
+                mangaTitle = sendTarget.second,
+                chapterIds = sendTarget.third,
+                companionServer = srv,
+                duplicatePolicy = appSettings.companionDuplicatePolicy,
+                onDismiss = { sendToAndroidTarget = null },
+                onSent = { msg -> actionBanner = msg }
+            )
         }
     }
 }

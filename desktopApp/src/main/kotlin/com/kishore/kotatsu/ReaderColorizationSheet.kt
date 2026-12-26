@@ -86,6 +86,7 @@ internal fun ReaderColorizationDialog(
     onRemoveColorizedPage: () -> Unit,
     onExportColorizedCbz: (colorizeMissingPages: Boolean) -> Unit,
     onCancelCbzExport: () -> Unit,
+    onUseMangaCover: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -592,6 +593,15 @@ internal fun ReaderColorizationDialog(
                                     Text("Chapter: ${chapterProgress.completedPages}/${chapterProgress.totalPages} pages", style = MaterialTheme.typography.labelSmall)
                                     TextButton(onClick = onCancelChapter) { Text("Cancel") }
                                 }
+                            } else if (!chapterProgress?.errorMessage.isNullOrBlank()) {
+                                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(8.dp)) {
+                                    Text(
+                                        chapterProgress.errorMessage.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.fillMaxWidth().padding(8.dp)
+                                    )
+                                }
                             }
 
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -759,6 +769,9 @@ internal fun ReaderColorizationDialog(
                                         onSettingsChanged(appSettings.copy(colorizationReferencePath = File(d, f).absolutePath))
                                     }
                                 }) { Text("Import") }
+                                if (onUseMangaCover != null) {
+                                    OutlinedButton(onClick = onUseMangaCover) { Text("Use Cover") }
+                                }
                                 if (appSettings.colorizationReferencePath.isNotBlank()) {
                                     TextButton(onClick = { onSettingsChanged(appSettings.copy(colorizationReferencePath = "")) }) { Text("Clear") }
                                 }
@@ -791,6 +804,8 @@ internal fun ReaderColorizationDialog(
                                     val st = modelStates[spec.id] ?: ModelDownloadState.NotDownloaded
                                     val selected = spec.id == appSettings.colorizationModelId
                                     val sizeMb = spec.expectedSizeBytes / (1024.0 * 1024.0)
+                                    val sizeLabel = if (sizeMb >= 1024.0) "${"%.2f".format(sizeMb / 1024.0)} GB" else "${"%.1f".format(sizeMb)} MB"
+                                    val compactSizeLabel = if (sizeMb >= 1024.0) "${"%.2f".format(sizeMb / 1024.0)} GB" else "${"%.0f".format(sizeMb)} MB"
                                     Surface(
                                         shape = RoundedCornerShape(8.dp),
                                         color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else Color(0xFF1C2029),
@@ -810,7 +825,7 @@ internal fun ReaderColorizationDialog(
                                                         }
                                                     }
                                                     Text(
-                                                        "${"%.1f".format(sizeMb)} MB • ${spec.architecture} • Min ${spec.minRamGb}GB RAM",
+                                                        "$sizeLabel • ${spec.architecture} • Min ${spec.minRamGb}GB RAM",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = Color(0xFFA8B3C5)
                                                     )
@@ -826,7 +841,7 @@ internal fun ReaderColorizationDialog(
                                             }
                                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 when (st) {
-                                                    is ModelDownloadState.NotDownloaded -> Button(onClick = { colorizationService.modelManager.startOrResumeDownload(spec.id) }) { Text("Download (${"%.0f".format(sizeMb)} MB)") }
+                                                    is ModelDownloadState.NotDownloaded -> Button(onClick = { colorizationService.modelManager.startOrResumeDownload(spec.id) }) { Text("Download ($compactSizeLabel)") }
                                                     is ModelDownloadState.Downloading -> {
                                                         OutlinedButton(onClick = { colorizationService.modelManager.pauseDownload(spec.id) }) { Text("Pause") }
                                                         TextButton(onClick = { colorizationService.modelManager.cancelDownload(spec.id) }) { Text("Cancel") }
@@ -895,7 +910,9 @@ internal fun ReaderColorizationDialog(
                     Text("Repository: ${spec.repoUrl}", style = MaterialTheme.typography.labelSmall)
                     Text("License: ${spec.license}", style = MaterialTheme.typography.labelSmall)
                     Text("Format: ${spec.formatLabel} (${spec.version})", style = MaterialTheme.typography.labelSmall)
-                    Text("Size: ${"%.2f".format(spec.expectedSizeBytes / (1024.0 * 1024.0))} MB", style = MaterialTheme.typography.labelSmall)
+                    val detailMb = spec.expectedSizeBytes / (1024.0 * 1024.0)
+                    val detailSize = if (detailMb >= 1024.0) "${"%.2f".format(detailMb / 1024.0)} GB" else "${"%.2f".format(detailMb)} MB"
+                    Text("Size: $detailSize${if (spec.auxiliaryFiles.isNotEmpty()) " (${spec.allFiles().size} files)" else ""}", style = MaterialTheme.typography.labelSmall)
                     Text("SHA-256: ${spec.sha256}", style = MaterialTheme.typography.labelSmall)
                     Text("Hints: ${spec.supportsHints} • Reference: ${spec.supportsReference} • ${spec.gpuOptionalNote}", style = MaterialTheme.typography.labelSmall)
                 }

@@ -1009,6 +1009,30 @@ fun SettingsScreen(
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSettingsChanged(appSettings.copy(autoWebtoonForManhwaManhua = !appSettings.autoWebtoonForManhwaManhua)) }
+                                    .padding(horizontal = 8.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-enable Webtoon scroll for Manhwa & Manhua", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                                    Text("Identify Korean/Chinese titles, webtoon tags & vertical strips automatically", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
+                                }
+                                Switch(
+                                    checked = appSettings.autoWebtoonForManhwaManhua,
+                                    onCheckedChange = { onSettingsChanged(appSettings.copy(autoWebtoonForManhwaManhua = it)) }
+                                )
+                            }
                             PreferenceClickRow(
                                 icon = Icons.Rounded.ViewDay,
                                 title = "Webtoon panel spacing",
@@ -3404,7 +3428,7 @@ fun SettingsScreen(
                                         "ONNX Runtime (1.32.0)" to "MIT — Microsoft Corporation",
                                         "Jsoup (1.24.1)" to "MIT — Jonathan Hedley",
                                         "Kotlinx Coroutines / Serialization" to "Apache-2.0 — JetBrains",
-                                        "Optional ONNX Colorization Models" to "Unlicense (Mini-UNet), MIT (MangaColorV2, ColorUNet-Manga), Apache-2.0 (DDColor), CC-BY-NC-SA-4.0 (Manga Light v6)"
+                                        "Optional ONNX Colorization Models" to "Unlicense (Mini-UNet), MIT (MangaColorV2, ColorUNet-Manga), Apache-2.0 (DDColor, Sana Manga Coloring), CC-BY-NC-SA-4.0 (Manga Light v6)"
                                     )
                                     libs.forEach { (name, license) ->
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

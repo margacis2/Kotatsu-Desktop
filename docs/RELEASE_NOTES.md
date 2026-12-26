@@ -1,3 +1,13 @@
+# Kotatsu-Redo (Fork) v0.4.9 – Windows & Android Companion Release Notes
+
+## What's New in v0.4.9
+- **Expanded AI Manga Colorization Catalog (14 Models)**: Integrated **Manga Light Colorizer v6 + SAM 2.1**, **Sana Manga Coloring (600M DiT INT8)**, **ColorUNet-Manga-61M (Reference-Guided)**, and **Manga Colorization v2 (FP32)** with automatic **Manga Light v6** recommendation and real/zero SAM feature support.
+- **Batch White & Blank Page Resilience**: Fixed batch colorization halting on solid-white divider pages, blank spreads, or undecodable frames across both Desktop and Android so multi-page jobs proceed uninterrupted.
+- **Webtoon Reading, Auto-Detection & Compact Windowing**: Added Manhwa/Manhua/Webtoon format auto-detection (`ComicFormatDetector` + tall strip aspect-ratio detection) defaulting to Webtoon Scroll when unconfigured, `↑`/`↓`/`Page Up`/`Page Down` smooth Webtoon scrolling, 25%–500% zoom + 20%–100% strip width scaling, compact `420×420 dp` minimum window sizing, and a horizontally scrollable top HUD bar.
+- **Android Companion Application (`0.4.9-companion`)**: Added `:companionCore` and `:androidApp` featuring cert-pinned QR/manual LAN pairing, chunked resumable bidirectional CBZ transfers with SHA-256 verification, exact chapter+page progress sync, mobile multi-mode reader, and on-device ONNX Runtime colorization.
+
+---
+
 # Kotatsu-Redo (Fork) v0.4.8 – Windows Release Notes
 
 ## Overview
