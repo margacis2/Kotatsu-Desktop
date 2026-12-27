@@ -16,7 +16,8 @@ enum class SharedAdapterType {
     LAB_L_MINUS1_1_TO_AB,
     DDCOLOR_LAB_RGB_TO_AB,
     MANGA_LIGHT_V6_GAN,
-    MANGA_LIGHT_V6_SAM
+    MANGA_LIGHT_V6_SAM,
+    SANA_DIFFUSION_INT8
 }
 
 @Serializable
@@ -481,6 +482,70 @@ object SharedColorizationCatalog {
                     fileName = "null-tokens.bin",
                     expectedSizeBytes = 65_536L,
                     sha256 = "37523a2703eb1fdf9e2a78c0df34314a39cfb3d0cb737aea8c9075fb6317c402"
+                )
+            )
+        ),
+        SharedModelSpec(
+            id = "sana_manga_coloring_int8",
+            name = "Sana Manga Coloring (600M DiT INT8)",
+            repoUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8",
+            tier = SharedColorizationTier.HIGH_QUALITY,
+            formatLabel = "ONNX INT8 Diffusion Transformer (20-step)",
+            architecture = "Sana 600M DiT + VAE (5 ONNX stages)",
+            bestFor = "Studio-Grade Manga Shading, Mood & Lighting (Flagship 8GB+ / PC)",
+            description = "600M-parameter Diffusion Transformer trained on real manga pages (~2.51 GiB download across 7 files, requires high RAM).",
+            downloadUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/main/blocks.onnx",
+            fileName = "blocks.onnx",
+            expectedSizeBytes = 2_700_453_130L,
+            sha256 = "a8d97706ad9dfdb57e3f3b72f31cad64fa2fa303faaa5682a848105c6ae2477a",
+            license = "Apache-2.0 (masterofaudio2077 / Sana)",
+            version = "sana-600m-int8",
+            minRamGb = 8,
+            adapterType = SharedAdapterType.SANA_DIFFUSION_INT8,
+            inputName = "bw",
+            outputName = "rgb",
+            defaultLongSide = 512,
+            supportsHints = false,
+            supportsReference = false,
+            androidExecutionNote = "Very large (~2.51 GiB): best on 8GB+ devices or Desktop",
+            modelSubdir = "sana_manga_coloring_int8",
+            primaryFileSizeBytes = 1_377_207_205L,
+            auxiliaryFiles = listOf(
+                SharedModelComponentFile(
+                    downloadUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/main/encode.onnx",
+                    fileName = "encode.onnx",
+                    expectedSizeBytes = 1_684_246L,
+                    sha256 = "36406fa7e566523132c909d2c2227b9889d5773ae14db551f1276c490e33a8ad"
+                ),
+                SharedModelComponentFile(
+                    downloadUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/main/encode.onnx.data",
+                    fileName = "encode.onnx.data",
+                    expectedSizeBytes = 619_772_608L,
+                    sha256 = "c07cdc3be569c456351fbcc8daef4621bfd8a71fac8f4a27eca6693022841422"
+                ),
+                SharedModelComponentFile(
+                    downloadUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/main/head.onnx",
+                    fileName = "head.onnx",
+                    expectedSizeBytes = 63_090_112L,
+                    sha256 = "341859d3ae92965ea753410e789227b77c12b1a078b134e96a91179b0f04c5d5"
+                ),
+                SharedModelComponentFile(
+                    downloadUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/main/out.onnx",
+                    fileName = "out.onnx",
+                    expectedSizeBytes = 153_479L,
+                    sha256 = "cbed3ec81262bbff1aa8c7ea103087db4a4238194821c99a0f3501cf5ba93317"
+                ),
+                SharedModelComponentFile(
+                    downloadUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/main/decode.onnx",
+                    fileName = "decode.onnx",
+                    expectedSizeBytes = 1_652_808L,
+                    sha256 = "2e5efe4f86ffea2bce1cd36e7141644a713f735ac0f6ff0f37797801be992a53"
+                ),
+                SharedModelComponentFile(
+                    downloadUrl = "https://huggingface.co/masterofaudio2077/sana-manga-coloring-onnx-int8/resolve/main/decode.onnx.data",
+                    fileName = "decode.onnx.data",
+                    expectedSizeBytes = 636_892_672L,
+                    sha256 = "2774d47d643e4c0c4ca7088c723e264c1e5332cf87134e65ca3284a08847fc58"
                 )
             )
         )

@@ -90,6 +90,8 @@ import coil3.request.maxBitmapSize
 import coil3.size.Size
 import com.kishore.kotatsu.ai.colorization.ColorizationModelManager
 import com.kishore.kotatsu.ai.colorization.ColorizationService
+import com.kishore.kotatsu.ai.enhancement.EnhancementModelManager
+import com.kishore.kotatsu.ai.enhancement.EnhancementService
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -145,7 +147,9 @@ fun KotatsuApp(
         appSettings.proxyHost,
         appSettings.proxyPort,
         appSettings.mangadexClearanceCookie,
-        appSettings.dohProvider
+        appSettings.dohProvider,
+        appSettings.flareSolverrEnabled,
+        appSettings.flareSolverrUrl
     ) {
         preloadedService.applyNetworkSettings(appSettings)
     }
@@ -163,6 +167,9 @@ fun KotatsuApp(
     }
     val colorizationService = remember {
         ColorizationService(ColorizationModelManager())
+    }
+    val enhancementService = remember {
+        EnhancementService(EnhancementModelManager())
     }
 
     TrackTextInputFocusHost {
@@ -533,6 +540,7 @@ fun KotatsuApp(
                 },
                 panelModelManager = panelModelManager,
                 colorizationService = colorizationService,
+                enhancementService = enhancementService,
                 backGuard = backGuard)
         }
 
@@ -1052,8 +1060,10 @@ fun KotatsuApp(
 
                         AppTab.SOURCES -> SourcesScreen(
                             service = preloadedService,
+                            userStore = userStore,
                             appSettings = appSettings,
                             onSettingsChanged = onSettingsChanged,
+                            onDataChanged = { refreshUserData() },
                             onOpenSource = { src ->
                                 lockedSource = src
                                 navigateToTab(AppTab.BROWSE)

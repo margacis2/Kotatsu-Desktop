@@ -22,6 +22,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -201,17 +202,21 @@ fun MangaDetailsScreen(
 
         val hasAniList = appSettings.anilistAccessToken.isNotBlank()
         val hasMangaBaka = appSettings.mangabakaAccessToken.isNotBlank()
-        if (!hasAniList && !hasMangaBaka) return@LaunchedEffect
+        val hasMal = appSettings.malAccessToken.isNotBlank()
+        val hasKitsu = appSettings.kitsuAccessToken.isNotBlank()
+        val hasMangaUpdates = appSettings.mangaUpdatesSessionToken.isNotBlank()
+        if (!hasAniList && !hasMangaBaka && !hasMal && !hasKitsu && !hasMangaUpdates) return@LaunchedEffect
 
         val candidateTitles = listOf(detailedManga.title) + detailedManga.altTitles
         val currentBindings = userStore.getTrackedBindings(detailedManga.id)
         var updatedAny = false
 
-        if (hasAniList && currentBindings.none { it.trackerId == "ANILIST" }) {
+        suspend fun tryAutoBind(trackerId: String, token: String) {
+            if (token.isBlank() || currentBindings.any { it.trackerId == trackerId }) return
             val hit = TrackerSyncService.findBestAutoMatch(
-                trackerId = "ANILIST",
+                trackerId = trackerId,
                 titles = candidateTitles,
-                token = appSettings.anilistAccessToken
+                token = token
             )
             if (hit != null) {
                 userStore.saveTrackedBinding(
@@ -228,30 +233,26 @@ fun MangaDetailsScreen(
             }
         }
 
-        if (hasMangaBaka && currentBindings.none { it.trackerId == "MANGABAKA" }) {
+        if (hasAniList) {
+            tryAutoBind("ANILIST", appSettings.anilistAccessToken)
+        }
+        if (hasMangaBaka) {
             val validToken = runCatching {
                 TrackerSyncService.ensureValidMangaBakaToken(appSettings, onSettingsChanged)
             }.getOrNull().orEmpty()
-            if (validToken.isNotBlank()) {
-                val hit = TrackerSyncService.findBestAutoMatch(
-                    trackerId = "MANGABAKA",
-                    titles = candidateTitles,
-                    token = validToken
-                )
-                if (hit != null) {
-                    userStore.saveTrackedBinding(
-                        detailedManga.id,
-                        TrackedMangaBinding(
-                            trackerId = hit.trackerId,
-                            remoteSeriesId = hit.remoteSeriesId,
-                            remoteTitle = hit.title,
-                            remoteUrl = hit.siteUrl,
-                            totalRemoteChapters = hit.totalChapters
-                        )
-                    )
-                    updatedAny = true
-                }
-            }
+            tryAutoBind("MANGABAKA", validToken)
+        }
+        if (hasMal) {
+            val validToken = runCatching {
+                TrackerSyncService.ensureValidMalToken(appSettings, onSettingsChanged)
+            }.getOrNull().orEmpty()
+            tryAutoBind("MAL", validToken)
+        }
+        if (hasKitsu) {
+            tryAutoBind("KITSU", appSettings.kitsuAccessToken)
+        }
+        if (hasMangaUpdates) {
+            tryAutoBind("MANGAUPDATES", appSettings.mangaUpdatesSessionToken)
         }
 
         // Mark as attempted so manual "Unbind" isn't immediately re-bound
@@ -961,15 +962,24 @@ fun MangaDetailsScreen(
             title = { Text("Track Series", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("ANILIST" to "AniList", "MANGABAKA" to "MangaBaka").forEach { (id, label) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            "ANILIST" to "AniList",
+                            "MANGABAKA" to "MangaBaka",
+                            "MAL" to "MyAnimeList",
+                            "KITSU" to "Kitsu",
+                            "MANGAUPDATES" to "MangaUpdates"
+                        ).forEach { (id, label) ->
                             FilterChip(
                                 selected = selectedTracker == id,
                                 onClick = {
                                     selectedTracker = id
                                     searchHits = emptyList()
                                 },
-                                label = { Text(label) }
+                                label = { Text(label, maxLines = 1) }
                             )
                         }
                     }
@@ -1069,7 +1079,16 @@ fun MangaDetailsScreen(
                                 isSearching = true
                                 statusMsg = null
                                 scope.launch {
-                                    val token = if (selectedTracker == "ANILIST") appSettings.anilistAccessToken else appSettings.mangabakaAccessToken
+                                    val token = when (selectedTracker) {
+                                        "ANILIST" -> appSettings.anilistAccessToken
+                                        "MANGABAKA" -> appSettings.mangabakaAccessToken
+                                        "MAL" -> appSettings.malAccessToken.ifBlank {
+                                            if (appSettings.malClientId.isNotBlank()) "CLIENT_ID:${appSettings.malClientId}" else ""
+                                        }
+                                        "KITSU" -> appSettings.kitsuAccessToken
+                                        "MANGAUPDATES" -> appSettings.mangaUpdatesSessionToken
+                                        else -> ""
+                                    }
                                     TrackerSyncService.searchSeries(selectedTracker, searchQuery, token)
                                         .onSuccess { searchHits = it }
                                         .onFailure { statusMsg = it.message }

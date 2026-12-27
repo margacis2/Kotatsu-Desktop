@@ -41,6 +41,34 @@ object ColorizationPixelCore {
         referenceColors: List<Int> = emptyList(),
         preset: SharedContentPreset = SharedContentPreset.MANGA
     ): PreparedPixelInputs {
+        if (spec.adapterType == SharedAdapterType.SANA_DIFFUSION_INT8) {
+            val maxLong = min(longSide.toDouble(), 1280.0).coerceAtLeast(384.0)
+            val scale = min(512.0 / min(origW, origH).toDouble(), maxLong / max(origW, origH).toDouble())
+            val w = max(32, ((origW * scale / 32.0).roundToInt()) * 32)
+            val h = max(32, ((origH * scale / 32.0).roundToInt()) * 32)
+            val scaledSana = resizeBilinearArgb(argbPixels, origW, origH, w, h)
+            val plane = w * h
+            val bw = FloatArray(3 * plane)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val v = (luminance255(scaledSana[y * w + x]) / 255.0f - 0.5f) / 0.5f
+                    val idx = y * w + x
+                    bw[idx] = v
+                    bw[plane + idx] = v
+                    bw[2 * plane + idx] = v
+                }
+            }
+            return PreparedPixelInputs(
+                mainTensor = bw,
+                mainShape = longArrayOf(1L, 3L, h.toLong(), w.toLong()),
+                smallTensor = null,
+                contentH = h,
+                contentW = w,
+                paddedH = h,
+                paddedW = w
+            )
+        }
+
         val (contentW, contentH, paddedW, paddedH) = if (spec.fixedSquareSize) {
             val s = spec.defaultLongSide.coerceIn(256, 768)
             intArrayOf(s, s, s, s)
@@ -205,6 +233,135 @@ object ColorizationPixelCore {
             tensor[2 * plane + i] = v
         }
         return tensor
+    }
+
+    fun prepareColorUNetReferenceTensorFromArgb(argbPixels: IntArray, origW: Int, origH: Int): FloatArray? {
+        if (origW <= 0 || origH <= 0 || argbPixels.isEmpty()) return null
+        val scaled = resizeBilinearArgb(argbPixels, origW, origH, 256, 256)
+        val plane = 256 * 256
+        val tensor = FloatArray(3 * plane)
+        for (i in 0 until plane) {
+            val rgb = scaled[i]
+            tensor[i] = ((rgb ushr 16) and 0xFF) / 255f
+            tensor[plane + i] = ((rgb ushr 8) and 0xFF) / 255f
+            tensor[2 * plane + i] = (rgb and 0xFF) / 255f
+        }
+        return tensor
+    }
+
+    fun extractReferenceColorsFromArgb(argbPixels: IntArray, origW: Int, origH: Int): List<Int> {
+        if (origW <= 0 || origH <= 0 || argbPixels.isEmpty()) return emptyList()
+        val scaled = resizeBilinearArgb(argbPixels, origW, origH, 16, 16)
+        val hsv = FloatArray(3)
+        val colorful = mutableListOf<Int>()
+        for (rgb in scaled) {
+            rgbToHsv((rgb ushr 16) and 0xFF, (rgb ushr 8) and 0xFF, rgb and 0xFF, hsv)
+            if (hsv[1] > 0.18f && hsv[2] > 0.15f && hsv[2] < 0.95f) {
+                colorful.add(rgb)
+            }
+        }
+        return if (colorful.isEmpty()) emptyList() else colorful.take(4)
+    }
+
+    fun sanaTagIdsFor(
+        style: SharedColorStyle,
+        preset: SharedContentPreset,
+        custom: SharedCustomPalette
+    ): LongArray {
+        val moodCalm = 1L
+        val moodAction = 5L
+        val moodNostalgic = 8L
+        val moodMysterious = 9L
+        val moodDramatic = 12L
+
+        val todMorning = 1L
+        val todDay = 3L
+        val todEvening = 4L
+        val todNight = 5L
+
+        val lightSoftDiffuse = 1L
+        val lightNeutral = 3L
+        val lightStrongContrast = 4L
+        val lightFlatGrayBlue = 5L
+        val lightCoolBlue = 8L
+
+        val satMuted = 1L
+        val satModerate = 2L
+        val satVivid = 3L
+
+        val palSoftPastel = 3L
+        val palDeepTealOrange = 5L
+        val palPurpleMidnight = 8L
+        val palBrightPrimary = 10L
+        val palBrightRby = 11L
+        val palFreshGreensSky = 16L
+
+        return when (style) {
+            SharedColorStyle.NATURAL_ANIME -> when (preset) {
+                SharedContentPreset.MANHWA -> longArrayOf(0L, todDay, lightSoftDiffuse, satModerate, 0L)
+                SharedContentPreset.MANHUA -> longArrayOf(0L, todDay, lightSoftDiffuse, satVivid, 0L)
+                SharedContentPreset.COMICS -> longArrayOf(moodAction, todDay, lightStrongContrast, satVivid, 0L)
+                SharedContentPreset.INK_WASH -> longArrayOf(moodCalm, 0L, lightFlatGrayBlue, satMuted, 0L)
+                else -> longArrayOf(0L, 0L, 0L, satModerate, 0L)
+            }
+            SharedColorStyle.VIBRANT_ANIME -> longArrayOf(moodAction, todDay, lightStrongContrast, satVivid, palBrightPrimary)
+            SharedColorStyle.SOFT_PASTEL -> longArrayOf(moodCalm, todMorning, lightSoftDiffuse, satMuted, palSoftPastel)
+            SharedColorStyle.CINEMATIC -> longArrayOf(moodDramatic, todEvening, lightStrongContrast, satModerate, palDeepTealOrange)
+            SharedColorStyle.WATERCOLOR -> longArrayOf(moodNostalgic, todMorning, lightSoftDiffuse, satMuted, palFreshGreensSky)
+            SharedColorStyle.MANGA_PRINT -> longArrayOf(0L, todDay, lightNeutral, satVivid, palBrightRby)
+            SharedColorStyle.DARK_FANTASY -> longArrayOf(moodMysterious, todNight, lightCoolBlue, satModerate, palPurpleMidnight)
+            SharedColorStyle.CUSTOM_PALETTE -> longArrayOf(
+                0L,
+                0L,
+                0L,
+                when {
+                    custom.saturation > 1.15f -> satVivid
+                    custom.saturation < 0.85f -> satMuted
+                    else -> satModerate
+                },
+                0L
+            )
+        }
+    }
+
+    fun floatToFloat16(value: Float): Short {
+        val bits = java.lang.Float.floatToIntBits(value)
+        val sign = (bits ushr 16) and 0x8000
+        var valBits = (bits and 0x7FFFFFFF) + 0x1000
+        if (valBits >= 0x47800000) {
+            if ((bits and 0x7FFFFFFF) >= 0x47800000) {
+                return if (valBits < 0x7F800000) (sign or 0x7C00).toShort()
+                else (sign or 0x7C00 or ((bits and 0x007FFFFF) ushr 13)).toShort()
+            }
+            return (sign or 0x7BFF).toShort()
+        }
+        if (valBits >= 0x38800000) {
+            return (sign or ((valBits - 0x38800000) ushr 13)).toShort()
+        }
+        if (valBits < 0x33000000) return sign.toShort()
+        valBits = (bits and 0x7FFFFFFF) ushr 23
+        return (sign or (((bits and 0x7FFFFF) or 0x800000) + (0x800000 ushr (valBits - 102)) ushr (126 - valBits))).toShort()
+    }
+
+    fun float16ToFloat(h: Short): Float {
+        val hBits = h.toInt() and 0xFFFF
+        val sign = (hBits and 0x8000) shl 16
+        val exp = (hBits ushr 10) and 0x1F
+        val mant = hBits and 0x03FF
+        val fBits = when (exp) {
+            0 -> if (mant == 0) sign else {
+                var m = mant
+                var e = -1
+                do {
+                    e++
+                    m = m shl 1
+                } while ((m and 0x0400) == 0)
+                sign or ((127 - 15 - e) shl 23) or ((m and 0x03FF) shl 13)
+            }
+            31 -> sign or 0x7F800000 or (mant shl 13)
+            else -> sign or ((exp + 112) shl 23) or (mant shl 13)
+        }
+        return java.lang.Float.intBitsToFloat(fBits)
     }
 
     fun decodeAndRestoreInk(

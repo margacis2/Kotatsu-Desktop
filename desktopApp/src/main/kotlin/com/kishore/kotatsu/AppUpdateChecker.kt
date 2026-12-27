@@ -19,13 +19,14 @@ data class AppReleaseInfo(
     val releasePageUrl: String,
     val msiDownloadUrl: String?,
     val portableZipUrl: String?,
+    val apkDownloadUrl: String? = null,
     val debDownloadUrl: String? = null,
     val flatpakDownloadUrl: String? = null,
     val linuxJarUrl: String? = null
 )
 
 object AppUpdateChecker {
-    const val CURRENT_VERSION = "0.4.9"
+    const val CURRENT_VERSION = "0.5.0"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -88,7 +89,10 @@ object AppUpdateChecker {
                         }?.get("browser_download_url")?.jsonPrimitive?.content
 
                     val msiUrl = findAsset { it.endsWith(".msi", ignoreCase = true) }
-                    val zipUrl = findAsset { it.endsWith(".zip", ignoreCase = true) }
+                    val zipUrl = findAsset { it.endsWith(".zip", ignoreCase = true) && !it.endsWith(".bk.zip", ignoreCase = true) }
+                    val apkUrl = findAsset {
+                        it.endsWith(".apk", ignoreCase = true) && it.contains("arm64", ignoreCase = true)
+                    } ?: findAsset { it.endsWith(".apk", ignoreCase = true) }
                     val debUrl = findAsset { it.endsWith(".deb", ignoreCase = true) }
                     val flatpakUrl = findAsset { it.endsWith(".flatpak", ignoreCase = true) }
                     val linuxJarUrl = findAsset {
@@ -102,6 +106,7 @@ object AppUpdateChecker {
                         releasePageUrl = htmlUrl,
                         msiDownloadUrl = msiUrl,
                         portableZipUrl = zipUrl,
+                        apkDownloadUrl = apkUrl,
                         debDownloadUrl = debUrl,
                         flatpakDownloadUrl = flatpakUrl,
                         linuxJarUrl = linuxJarUrl

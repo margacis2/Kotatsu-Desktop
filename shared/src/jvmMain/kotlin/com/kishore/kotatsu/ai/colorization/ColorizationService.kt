@@ -65,7 +65,8 @@ class ColorizationService(
     private fun styleKey(settings: ColorizationSettings): String {
         val refHash = settings.referenceImagePath.takeIf { it.isNotBlank() }?.hashCode() ?: 0
         val preset = settings.resolvedPreset()
-        return "${settings.activeModelId}_${preset.name}_${settings.style.name}_$refHash"
+        val descrSuffix = if (settings.descreenBeforeColorize) "_descr" else ""
+        return "${settings.activeModelId}_${preset.name}_${settings.style.name}_$refHash$descrSuffix"
     }
 
     private fun pageHash(pageKey: String): String =
@@ -148,14 +149,21 @@ class ColorizationService(
         pageKey: String,
         imageBytes: ByteArray,
         settings: ColorizationSettings,
-        forceReprocess: Boolean = false
+        forceReprocess: Boolean = false,
+        chapterId: Long = 0L,
+        pageIndex: Int = -1
     ): Result<ColorizationResult> = withContext(Dispatchers.IO) {
         runCatching {
             val spec = modelManager.getSpec(settings.activeModelId)
             val cacheDirKey = styleKey(settings)
             val cached = cacheFileFor(pageKey, cacheDirKey)
-            val sourceImg = OnnxPanelDetector.decodeImage(imageBytes)
+            val rawImg = OnnxPanelDetector.decodeImage(imageBytes)
                 ?: error("Unable to decode manga page image")
+            val sourceImg = if (settings.descreenBeforeColorize) {
+                com.kishore.kotatsu.ai.enhancement.HalftoneDescreener.descreenBufferedImage(rawImg)
+            } else {
+                rawImg
+            }
             val pageAnalysis = ColorizationImageProcessor.analyzeSourcePage(sourceImg)
 
             if (!forceReprocess && cached.exists() && cached.length() > 0L) {
@@ -175,6 +183,9 @@ class ColorizationService(
                         inferenceMs = 0L
                     )
                     _lastDiagnostics.value = diag
+                    if (chapterId != 0L && pageIndex >= 0) {
+                        recordChapterPageMapping(cacheRoot, chapterId, pageIndex, cached, spec.name, settings.resolvedPreset().label, settings.style.label)
+                    }
                     return@runCatching ColorizationResult(cached, diag)
                 }
             }
@@ -341,6 +352,9 @@ class ColorizationService(
                 ImageIO.write(outputImg, "png", tmp)
                 if (cached.exists()) cached.delete()
                 tmp.renameTo(cached)
+                if (chapterId != 0L && pageIndex >= 0) {
+                    recordChapterPageMapping(cacheRoot, chapterId, pageIndex, cached, spec.name, resolvedPreset.label, settings.style.label)
+                }
                 ColorizationResult(cached, diag)
             }
         }
@@ -367,11 +381,20 @@ class ColorizationService(
                     ensureActive()
                     val existing = getCachedColorizedFile(pageKey, settings)
                     if (existing != null) {
+                        recordChapterPageMapping(
+                            cacheRoot,
+                            chapterId,
+                            idx,
+                            existing,
+                            modelManager.getSpec(settings.activeModelId).name,
+                            settings.resolvedPreset().label,
+                            settings.style.label
+                        )
                         onPageReady(pageKey, existing)
                     } else {
                         try {
                             val bytes = loader()
-                            val res = colorizePage(pageKey, bytes, settings)
+                            val res = colorizePage(pageKey, bytes, settings, chapterId = chapterId, pageIndex = idx)
                             res.onSuccess { cr ->
                                 lastMs = cr.diagnostics.inferenceMs
                                 onPageReady(pageKey, cr.outputFile)
@@ -610,5 +633,112 @@ class ColorizationService(
     private fun cacheFileFor(pageKey: String, cacheDirKey: String): File {
         val hash = pageHash(pageKey)
         return File(File(cacheRoot, cacheDirKey), "$hash.png")
+    }
+
+    data class ChapterColorizedBundle(
+        val filesByPageIndex: Map<Int, File>,
+        val modelName: String = "",
+        val presetName: String = "",
+        val styleName: String = ""
+    )
+
+    companion object {
+        private val indexMutex = Any()
+
+        private fun hashKey(pageKey: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(pageKey.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+                .take(32)
+
+        fun recordChapterPageMapping(
+            cacheRoot: File,
+            chapterId: Long,
+            pageIndex: Int,
+            outputFile: File,
+            modelName: String,
+            presetName: String,
+            styleName: String
+        ) {
+            if (chapterId == 0L || pageIndex < 0 || !outputFile.exists()) return
+            synchronized(indexMutex) {
+                val idxDir = File(cacheRoot, "_chapters").apply { mkdirs() }
+                val idxFile = File(idxDir, "$chapterId.tsv")
+                val entries = LinkedHashMap<Int, String>()
+                if (idxFile.exists()) {
+                    runCatching {
+                        idxFile.readLines().forEach { line ->
+                            val p = line.split('\t')
+                            val idx = p.getOrNull(0)?.toIntOrNull()
+                            if (idx != null) entries[idx] = line
+                        }
+                    }
+                }
+                val cleanModel = modelName.replace('\t', ' ').replace('\n', ' ')
+                val cleanPreset = presetName.replace('\t', ' ').replace('\n', ' ')
+                val cleanStyle = styleName.replace('\t', ' ').replace('\n', ' ')
+                entries[pageIndex] = "$pageIndex\t${outputFile.absolutePath}\t$cleanModel\t$cleanPreset\t$cleanStyle"
+                val content = entries.entries.sortedBy { it.key }.joinToString("\n") { it.value }
+                idxFile.writeText(content)
+            }
+        }
+
+        fun resolveCachedPagesForChapter(
+            appRootDir: File,
+            chapterId: Long,
+            sourceName: String = "",
+            localPageFiles: List<File> = emptyList()
+        ): ChapterColorizedBundle {
+            val cacheRoot = File(appRootDir, "colorization_cache")
+            if (!cacheRoot.exists()) return ChapterColorizedBundle(emptyMap())
+            val map = LinkedHashMap<Int, File>()
+            var modelName = ""
+            var presetName = ""
+            var styleName = ""
+
+            // 1. Check explicit chapter-page TSV index (works for both online & offline PC colorized chapters)
+            val idxFile = File(cacheRoot, "_chapters/$chapterId.tsv")
+            if (idxFile.exists()) {
+                synchronized(indexMutex) {
+                    runCatching {
+                        idxFile.readLines().forEach { line ->
+                            val parts = line.split('\t')
+                            val pIdx = parts.getOrNull(0)?.toIntOrNull() ?: return@forEach
+                            val f = parts.getOrNull(1)?.let(::File) ?: return@forEach
+                            if (f.exists() && f.isFile && f.length() > 128L) {
+                                map[pIdx] = f
+                                if (modelName.isBlank()) modelName = parts.getOrNull(2).orEmpty()
+                                if (presetName.isBlank()) presetName = parts.getOrNull(3).orEmpty()
+                                if (styleName.isBlank()) styleName = parts.getOrNull(4).orEmpty()
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback scan of cacheRoot using local Desktop Reader pageCacheKey formula
+            if (localPageFiles.isNotEmpty() && sourceName.isNotBlank()) {
+                val styleDirs = cacheRoot.listFiles { f -> f.isDirectory && !f.name.startsWith("_") }
+                    ?.sortedByDescending { it.lastModified() }
+                    .orEmpty()
+                localPageFiles.forEachIndexed { idx, pageFile ->
+                    if (map.containsKey(idx)) return@forEachIndexed
+                    val pageKey = "${sourceName}:${chapterId}:${chapterId * 10_000L + idx}:${pageFile.toURI()}"
+                    val fileName = "${hashKey(pageKey)}.png"
+                    val hit = styleDirs.firstNotNullOfOrNull { dir ->
+                        File(dir, fileName).takeIf { it.exists() && it.length() > 128L }
+                    }
+                    if (hit != null) {
+                        map[idx] = hit
+                    }
+                }
+            }
+            return ChapterColorizedBundle(
+                filesByPageIndex = map,
+                modelName = modelName,
+                presetName = presetName,
+                styleName = styleName
+            )
+        }
     }
 }

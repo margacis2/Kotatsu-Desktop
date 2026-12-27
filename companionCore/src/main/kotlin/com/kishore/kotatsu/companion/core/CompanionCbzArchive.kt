@@ -20,10 +20,11 @@ import java.util.zip.ZipOutputStream
  */
 object CompanionCbzArchive {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
+    private val imageExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "jxl")
 
     const val KOTATSU_META_ENTRY = ".kotatsu-meta.json"
     const val COMIC_INFO_ENTRY = "ComicInfo.xml"
+    const val KOTATSU_COLOR_PREFIX = ".kotatsu_color/"
 
     fun computeFileSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -49,9 +50,17 @@ object CompanionCbzArchive {
 
     fun isImageEntryName(entryName: String): Boolean {
         if (!isSafeArchiveEntryName(entryName)) return false
-        val clean = entryName.substringAfterLast('/')
-        if (clean.startsWith(".") || clean.startsWith("__MACOSX")) return false
-        val ext = clean.substringAfterLast('.', "").lowercase(Locale.US)
+        val segments = entryName.replace('\\', '/').split('/')
+        if (segments.any { it.startsWith(".") || it.startsWith("__MACOSX") }) return false
+        val ext = segments.last().substringAfterLast('.', "").lowercase(Locale.US)
+        return ext in imageExtensions
+    }
+
+    fun isColorizedLayerEntryName(entryName: String): Boolean {
+        if (!isSafeArchiveEntryName(entryName)) return false
+        val norm = entryName.replace('\\', '/')
+        if (!norm.startsWith(KOTATSU_COLOR_PREFIX, ignoreCase = true)) return false
+        val ext = norm.substringAfterLast('.', "").lowercase(Locale.US)
         return ext in imageExtensions
     }
 
@@ -84,7 +93,8 @@ object CompanionCbzArchive {
         sourceDirOrCbz: File,
         targetCbz: File,
         packageMeta: CbzPackageMeta,
-        extraCoverFile: File? = null
+        extraCoverFile: File? = null,
+        colorizedPagesByIndex: Map<Int, File> = emptyMap()
     ): Long {
         targetCbz.parentFile?.mkdirs()
         val tmpFile = File(targetCbz.parentFile, "${targetCbz.name}.tmp")
@@ -153,8 +163,30 @@ object CompanionCbzArchive {
                     }
                 }
 
+                val validColorEntries = colorizedPagesByIndex.entries
+                    .filter { (idx, f) -> idx >= 0 && f.exists() && f.isFile && f.length() > 128L }
+                    .sortedBy { it.key }
+                validColorEntries.forEach { (idx, colorFile) ->
+                    val ext = colorFile.extension.lowercase(Locale.US).ifBlank { "png" }
+                    if (ext in imageExtensions) {
+                        val colorEntry = String.format(Locale.US, "%s%04d.%s", KOTATSU_COLOR_PREFIX, idx + 1, ext)
+                        zos.putNextEntry(ZipEntry(colorEntry))
+                        BufferedInputStream(FileInputStream(colorFile), 64 * 1024).use { input ->
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r <= 0) break
+                                zos.write(buf, 0, r)
+                            }
+                        }
+                        zos.closeEntry()
+                    }
+                }
+
+                val hasColor = validColorEntries.isNotEmpty() || packageMeta.hasColorizedPages
                 val updatedMeta = packageMeta.copy(
-                    chapter = packageMeta.chapter.copy(pageCount = pageCount)
+                    chapter = packageMeta.chapter.copy(pageCount = pageCount),
+                    hasColorizedPages = hasColor,
+                    defaultShowColorized = hasColor || packageMeta.defaultShowColorized
                 )
                 zos.putNextEntry(ZipEntry(KOTATSU_META_ENTRY))
                 zos.write(json.encodeToString(updatedMeta).toByteArray(Charsets.UTF_8))
@@ -175,6 +207,47 @@ object CompanionCbzArchive {
             tmpFile.delete()
             throw t
         }
+    }
+
+    /**
+     * Extracts optional PC-colorized page overlays embedded under [.kotatsu_color/] into [destDir],
+     * returning a 0-based pageIndex -> File map. Original lossless pages inside the CBZ stay untouched.
+     */
+    fun extractColorizedPagesIfPresent(
+        cbzFile: File,
+        destDir: File
+    ): Map<Int, File> {
+        if (!cbzFile.exists() || !cbzFile.isFile) return emptyMap()
+        val extracted = LinkedHashMap<Int, File>()
+        val buf = ByteArray(64 * 1024)
+        ZipFile(cbzFile).use { zip ->
+            val entries = zip.entries().asSequence()
+                .filter { !it.isDirectory && isColorizedLayerEntryName(it.name) }
+                .sortedBy { naturalSortKey(it.name) }
+                .toList()
+            if (entries.isEmpty()) return emptyMap()
+            destDir.mkdirs()
+            entries.forEach { entry ->
+                val fileName = entry.name.replace('\\', '/').substringAfterLast('/')
+                val rawNum = fileName.substringBeforeLast('.').takeWhile { it.isDigit() }.toIntOrNull()
+                val pageIdx = if (rawNum != null && rawNum >= 1) rawNum - 1 else extracted.size
+                val ext = fileName.substringAfterLast('.', "png").lowercase(Locale.US)
+                val outFile = File(destDir, String.format(Locale.US, "p_%04d.%s", pageIdx, ext))
+                zip.getInputStream(entry).use { input ->
+                    BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (outFile.length() > 128L) {
+                    extracted[pageIdx] = outFile
+                }
+            }
+        }
+        return extracted
     }
 
     /**

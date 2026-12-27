@@ -68,6 +68,7 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -204,7 +205,7 @@ private fun Modifier.rotatePageLayout(rotationDegrees: Int): Modifier {
     }
 }
 
-@OptIn(DirectParsersAccess::class)
+@OptIn(DirectParsersAccess::class, ExperimentalComposeUiApi::class)
 @Composable
 fun MangaPageImage(
     page: MangaPage,
@@ -217,8 +218,15 @@ fun MangaPageImage(
     colorFilter: ColorFilter? = null,
     overrideImageFile: File? = null,
     rotationDegrees: Int = 0,
+    autoCropBorders: Boolean = false,
+    splitHalfRight: Boolean? = null,
+    enableTiledSubsampling: Boolean = true,
+    magnifyingGlassEnabled: Boolean = false,
+    magnifyingGlassZoom: Float = 2.6f,
+    aspectCacheKey: String = "${source.name}:${page.id}:${page.url}",
     onResolvedImageReady: ((Any) -> Unit)? = null,
     onImageDimensionsMeasured: ((width: Int, height: Int) -> Unit)? = null,
+    onSmartBackgroundSampled: ((Color) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var resolvedUrl by remember(page) { mutableStateOf<String?>(null) }
@@ -243,15 +251,24 @@ fun MangaPageImage(
 
     val platformContext = LocalPlatformContext.current
     val finalUrl = resolvedUrl
+    val cachedRatio = remember(aspectCacheKey) { ReaderGeometry.getCachedAspectRatio(aspectCacheKey) }
+    val placeholderModifier = if (contentScale == ContentScale.FillWidth && cachedRatio != null) {
+        modifier.fillMaxWidth().aspectRatio(cachedRatio)
+    } else if (contentScale == ContentScale.FillWidth) {
+        modifier.fillMaxWidth().height(360.dp)
+    } else {
+        modifier.height(300.dp)
+    }
+
     when {
         resolveError != null -> {
-            Box(modifier = modifier.height(200.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = placeholderModifier, contentAlignment = Alignment.Center) {
                 Text("Page error: $resolveError", color = MaterialTheme.colorScheme.error)
             }
         }
 
         finalUrl == null -> {
-            Box(modifier = modifier.height(300.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = placeholderModifier, contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
         }
@@ -260,7 +277,21 @@ fun MangaPageImage(
             var imageLoadError by remember(finalUrl) { mutableStateOf<String?>(null) }
             var isImageLoading by remember(finalUrl) { mutableStateOf(true) }
             var retryAttempt by remember(finalUrl) { mutableStateOf(0) }
-            var slicedTiles by remember(finalUrl) { mutableStateOf<List<androidx.compose.ui.graphics.ImageBitmap>?>(null) }
+            var rawSkiaBitmap by remember(finalUrl, overrideImageFile?.absolutePath) {
+                mutableStateOf<org.jetbrains.skia.Bitmap?>(null)
+            }
+            var slicedTiles by remember(finalUrl, overrideImageFile?.absolutePath) {
+                mutableStateOf<List<androidx.compose.ui.graphics.ImageBitmap>?>(null)
+            }
+            var processedSingleBitmap by remember(finalUrl, overrideImageFile?.absolutePath, autoCropBorders, splitHalfRight) {
+                mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
+            }
+            var tiled2DGrid by remember(finalUrl, overrideImageFile?.absolutePath, autoCropBorders, splitHalfRight) {
+                mutableStateOf<Pair<Float, List<Pair<androidx.compose.ui.graphics.ImageBitmap, org.jetbrains.skia.IRect>>>?>(null)
+            }
+            var effectiveSourceForLoupe by remember(finalUrl, overrideImageFile?.absolutePath, autoCropBorders, splitHalfRight) {
+                mutableStateOf<org.jetbrains.skia.Bitmap?>(null)
+            }
 
             val baseReferer = remember(source, refererUrl) {
                 runCatching { service.getSourceBaseUrl(source) }.getOrDefault(refererUrl)
@@ -305,30 +336,173 @@ fun MangaPageImage(
                 }
             }
 
-            val tiles = slicedTiles
-            if (tiles != null) {
-                // Render each <=2048px vertical slice at full horizontal resolution (bypasses 4096px GPU texture cap)
-                Column(modifier = modifier.rotatePageLayout(rotationDegrees)) {
-                    tiles.forEach { tileBitmap ->
-                        Image(
-                            bitmap = tileBitmap,
-                            contentDescription = "Manga Page Slice",
-                            contentScale = ContentScale.FillWidth,
-                            colorFilter = colorFilter,
-                            filterQuality = FilterQuality.High,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+            // Off-UI Skia post-processing: smart edge sampling, border crop, split-wide half, 4096px strip slicing & 2D tile grid
+            LaunchedEffect(rawSkiaBitmap, autoCropBorders, splitHalfRight, contentScale, enableTiledSubsampling) {
+                val base = rawSkiaBitmap ?: return@LaunchedEffect
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    if (onSmartBackgroundSampled != null) {
+                        val pixels = ReaderGeometry.readSkiaArgbPixels(base)
+                        if (pixels != null) {
+                            val argb = ReaderGeometry.sampleSmartBackgroundArgb(pixels, base.width, base.height)
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                onSmartBackgroundSampled(Color(argb))
+                            }
+                        }
                     }
+
+                    var working = if (autoCropBorders && contentScale != ContentScale.FillWidth) {
+                        ReaderGeometry.cropSkiaBitmapBorders(base) ?: base
+                    } else {
+                        base
+                    }
+
+                    if (splitHalfRight != null && working.width >= working.height * ReaderGeometry.WIDE_PAGE_ASPECT_THRESHOLD) {
+                        working = ReaderGeometry.extractSplitHalf(working, splitHalfRight) ?: working
+                    }
+
+                    if (working.height > 4096 && contentScale == ContentScale.FillWidth) {
+                        val chunkHeight = 2048
+                        val chunks = mutableListOf<androidx.compose.ui.graphics.ImageBitmap>()
+                        var y = 0
+                        while (y < working.height) {
+                            val h = minOf(chunkHeight, working.height - y)
+                            val sub = org.jetbrains.skia.Bitmap()
+                            if (working.extractSubset(sub, org.jetbrains.skia.IRect.makeXYWH(0, y, working.width, h))) {
+                                sub.setImmutable()
+                                chunks.add(sub.asComposeImageBitmap())
+                            }
+                            y += h
+                        }
+                        if (chunks.isNotEmpty()) {
+                            slicedTiles = chunks
+                            processedSingleBitmap = null
+                            tiled2DGrid = null
+                            effectiveSourceForLoupe = working
+                            return@withContext
+                        }
+                    }
+
+                    slicedTiles = null
+                    if (enableTiledSubsampling && contentScale != ContentScale.FillWidth &&
+                        (working.width > 2048 || working.height > 2048)
+                    ) {
+                        val grid = ReaderGeometry.build2DTileGrid(working, maxTileSize = 1024)
+                        if (grid != null) {
+                            tiled2DGrid = (grid.totalWidth.toFloat() / grid.totalHeight.toFloat()) to
+                                grid.tiles.map { it.bitmap.asComposeImageBitmap() to it.rect }
+                            processedSingleBitmap = null
+                            effectiveSourceForLoupe = working
+                            return@withContext
+                        }
+                    }
+
+                    tiled2DGrid = null
+                    processedSingleBitmap = if (working !== base) working.asComposeImageBitmap() else null
+                    effectiveSourceForLoupe = working
                 }
+            }
+
+            var loupeHoverOffset by remember(finalUrl, magnifyingGlassEnabled) { mutableStateOf<Offset?>(null) }
+            var containerSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+            val density = androidx.compose.ui.platform.LocalDensity.current
+
+            val loupeModifier = if (magnifyingGlassEnabled && contentScale != ContentScale.FillWidth) {
+                Modifier
+                    .onPointerEvent(PointerEventType.Move) { ev ->
+                        loupeHoverOffset = ev.changes.firstOrNull()?.position
+                    }
+                    .onPointerEvent(PointerEventType.Exit) {
+                        loupeHoverOffset = null
+                    }
             } else {
-                Box(modifier = modifier.rotatePageLayout(rotationDegrees), contentAlignment = Alignment.Center) {
+                Modifier
+            }
+
+            val tiles = slicedTiles
+            val grid2D = tiled2DGrid
+            val customSingle = processedSingleBitmap
+
+            Box(
+                modifier = modifier
+                    .onSizeChanged { containerSize = it }
+                    .then(
+                        if (isImageLoading && contentScale == ContentScale.FillWidth) {
+                            if (cachedRatio != null) Modifier.aspectRatio(cachedRatio) else Modifier.defaultMinSize(minHeight = 360.dp)
+                        } else Modifier
+                    )
+                    .then(loupeModifier)
+                    .rotatePageLayout(rotationDegrees),
+                contentAlignment = alignment
+            ) {
+                if (tiles != null) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        tiles.forEach { tileBitmap ->
+                            Image(
+                                bitmap = tileBitmap,
+                                contentDescription = "Manga Page Slice",
+                                contentScale = ContentScale.FillWidth,
+                                colorFilter = colorFilter,
+                                filterQuality = FilterQuality.High,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                } else if (grid2D != null) {
+                    val (gridAspect, tileList) = grid2D
+                    val totalW = effectiveSourceForLoupe?.width?.coerceAtLeast(1) ?: 1
+                    val totalH = effectiveSourceForLoupe?.height?.coerceAtLeast(1) ?: 1
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = alignment) {
+                        Box(modifier = Modifier.aspectRatio(gridAspect, matchHeightConstraintsFirst = true)) {
+                            androidx.compose.ui.layout.Layout(
+                                content = {
+                                    tileList.forEach { (bmp, _) ->
+                                        Image(
+                                            bitmap = bmp,
+                                            contentDescription = "Tiled Manga Page Region",
+                                            contentScale = ContentScale.FillBounds,
+                                            colorFilter = colorFilter,
+                                            filterQuality = FilterQuality.High
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            ) { measurables, constraints ->
+                                val w = constraints.maxWidth.coerceAtLeast(1)
+                                val h = constraints.maxHeight.coerceAtLeast(1)
+                                val placeables = measurables.mapIndexed { idx, measurable ->
+                                    val rect = tileList[idx].second
+                                    val leftPx = (rect.left.toFloat() / totalW * w).toInt()
+                                    val topPx = (rect.top.toFloat() / totalH * h).toInt()
+                                    val rightPx = (rect.right.toFloat() / totalW * w).toInt()
+                                    val bottomPx = (rect.bottom.toFloat() / totalH * h).toInt()
+                                    val pw = (rightPx - leftPx).coerceAtLeast(1)
+                                    val ph = (bottomPx - topPx).coerceAtLeast(1)
+                                    Triple(measurable.measure(androidx.compose.ui.unit.Constraints.fixed(pw, ph)), leftPx, topPx)
+                                }
+                                layout(w, h) {
+                                    placeables.forEach { (p, x, y) -> p.place(x, y) }
+                                }
+                            }
+                        }
+                    }
+                } else if (customSingle != null) {
+                    Image(
+                        bitmap = customSingle,
+                        contentDescription = "Manga Page",
+                        contentScale = contentScale,
+                        alignment = alignment,
+                        colorFilter = colorFilter,
+                        filterQuality = FilterQuality.High,
+                        modifier = if (contentScale == ContentScale.FillWidth) Modifier.fillMaxWidth() else Modifier.fillMaxSize()
+                    )
+                } else {
                     AsyncImage(
                         model = request,
                         contentDescription = "Manga Page",
                         contentScale = contentScale,
                         alignment = alignment,
                         colorFilter = colorFilter,
-                        filterQuality = if (use32BitColor || contentScale == ContentScale.Fit) FilterQuality.High else FilterQuality.Low,
+                        filterQuality = if (use32BitColor || contentScale == ContentScale.Fit) FilterQuality.High else FilterQuality.Medium,
                         onLoading = {
                             isImageLoading = true
                             imageLoadError = null
@@ -336,30 +510,16 @@ fun MangaPageImage(
                         onSuccess = { state ->
                             isImageLoading = false
                             imageLoadError = null
-                            // Slice tall webtoon strips (> 4096px) into crisp 2048px vertical chunks
                             val bmpImage = state.result.image as? coil3.BitmapImage
                             val skiaBitmap = bmpImage?.bitmap
                             val measuredW = skiaBitmap?.width ?: state.result.image.width
                             val measuredH = skiaBitmap?.height ?: state.result.image.height
                             if (measuredW > 0 && measuredH > 0) {
+                                ReaderGeometry.recordAspectRatio(aspectCacheKey, measuredW, measuredH)
                                 onImageDimensionsMeasured?.invoke(measuredW, measuredH)
                             }
-                            if (skiaBitmap != null && skiaBitmap.height > 4096 && contentScale == ContentScale.FillWidth) {
-                                val chunkHeight = 2048
-                                val chunks = mutableListOf<androidx.compose.ui.graphics.ImageBitmap>()
-                                var y = 0
-                                while (y < skiaBitmap.height) {
-                                    val h = minOf(chunkHeight, skiaBitmap.height - y)
-                                    val sub = org.jetbrains.skia.Bitmap()
-                                    if (skiaBitmap.extractSubset(sub, org.jetbrains.skia.IRect.makeXYWH(0, y, skiaBitmap.width, h))) {
-                                        sub.setImmutable()
-                                        chunks.add(sub.asComposeImageBitmap())
-                                    }
-                                    y += h
-                                }
-                                if (chunks.isNotEmpty()) {
-                                    slicedTiles = chunks
-                                }
+                            if (skiaBitmap != null) {
+                                rawSkiaBitmap = skiaBitmap
                             }
                         },
                         onError = { state ->
@@ -367,7 +527,11 @@ fun MangaPageImage(
                             val err = state.result.throwable
                             imageLoadError = err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName
                         },
-                        modifier = if (contentScale == ContentScale.FillWidth) Modifier.fillMaxWidth() else Modifier.fillMaxSize(),
+                        modifier = if (contentScale == ContentScale.FillWidth) {
+                            Modifier.fillMaxWidth()
+                        } else {
+                            Modifier.fillMaxSize()
+                        }
                     )
 
                     if (isImageLoading) {
@@ -385,6 +549,90 @@ fun MangaPageImage(
                                 retryAttempt++
                             }) {
                                 Text("Retry Page", color = Color.White)
+                            }
+                        }
+                    }
+                }
+
+                // YACReader-style Magnifying Glass Hover Loupe
+                val loupePos = loupeHoverOffset
+                val loupeBmp = effectiveSourceForLoupe
+                if (magnifyingGlassEnabled && loupePos != null && loupeBmp != null &&
+                    containerSize.width > 40 && containerSize.height > 40
+                ) {
+                    val imgAspect = loupeBmp.width.toFloat() / loupeBmp.height.coerceAtLeast(1).toFloat()
+                    val boxW = containerSize.width.toFloat()
+                    val boxH = containerSize.height.toFloat()
+                    val boxAspect = boxW / boxH
+                    val renderedW: Float
+                    val renderedH: Float
+                    if (imgAspect < boxAspect) {
+                        renderedH = boxH
+                        renderedW = boxH * imgAspect
+                    } else {
+                        renderedW = boxW
+                        renderedH = boxW / imgAspect
+                    }
+                    val imgLeft = when (alignment) {
+                        Alignment.CenterEnd -> boxW - renderedW
+                        Alignment.CenterStart -> 0f
+                        else -> (boxW - renderedW) / 2f
+                    }
+                    val imgTop = (boxH - renderedH) / 2f
+                    if (loupePos.x in imgLeft..(imgLeft + renderedW) && loupePos.y in imgTop..(imgTop + renderedH)) {
+                        val normX = ((loupePos.x - imgLeft) / renderedW).coerceIn(0f, 1f)
+                        val normY = ((loupePos.y - imgTop) / renderedH).coerceIn(0f, 1f)
+                        val loupeDp = 196.dp
+                        val loupePx = with(density) { loupeDp.toPx() }
+                        val patch = remember(loupeBmp, normX, normY, renderedW, renderedH, magnifyingGlassZoom) {
+                            ReaderGeometry.extractMagnifierPatch(
+                                src = loupeBmp,
+                                normX = normX,
+                                normY = normY,
+                                displayWidthPx = renderedW,
+                                displayHeightPx = renderedH,
+                                loupeDiameterPx = loupePx,
+                                zoomFactor = magnifyingGlassZoom
+                            )?.asComposeImageBitmap()
+                        }
+                        if (patch != null) {
+                            val halfPx = loupePx / 2f
+                            val drawX = (loupePos.x - halfPx).coerceIn(0f, (boxW - loupePx).coerceAtLeast(0f))
+                            val drawY = (loupePos.y - halfPx).coerceIn(0f, (boxH - loupePx).coerceAtLeast(0f))
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .offset { androidx.compose.ui.unit.IntOffset(drawX.toInt(), drawY.toInt()) }
+                                    .size(loupeDp)
+                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                    .background(Color.Black)
+                            ) {
+                                Image(
+                                    bitmap = patch,
+                                    contentDescription = "Magnifying Glass Lens",
+                                    contentScale = ContentScale.Crop,
+                                    colorFilter = colorFilter,
+                                    filterQuality = FilterQuality.High,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                Surface(
+                                    shape = androidx.compose.foundation.shape.CircleShape,
+                                    color = Color.Transparent,
+                                    border = androidx.compose.foundation.BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {}
+                                Surface(
+                                    color = Color(0xBB10131A),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
+                                ) {
+                                    Text(
+                                        text = "${String.format("%.1f", magnifyingGlassZoom)}× Loupe",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                         }
                     }

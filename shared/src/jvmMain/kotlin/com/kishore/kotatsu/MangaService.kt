@@ -105,32 +105,54 @@ class MangaService {
         .writeTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
         val original = chain.request()
-        val isMangaDex = original.url.host.contains("mangadex", ignoreCase = true)
-        val builder = original.newBuilder()
-        if (isMangaDex) {
-            builder
-                .header("User-Agent", "Kotatsu/8.0 (Windows NT 10.0; Win64; x64)")
-                .header("Accept", "application/json, text/plain, */*")
-                .header("Referer", "https://mangadex" + ".org")
-                .header("Origin", "https://mangadex" + ".org")
+        fun buildWithClearance(req: Request): Request {
+            val isMangaDex = req.url.host.contains("mangadex", ignoreCase = true)
+            val builder = req.newBuilder()
+            val clearedUa = NetworkConfig.getClearedUserAgent(req.url.host)
+            val clearedCookies = NetworkConfig.getClearedCookiesForHost(req.url.host)
             val cf = NetworkConfig.activeClearanceCookie
-            if (cf.isNotBlank()) {
-                val cookieVal = if (cf.contains("=")) cf else "cf_clearance=$cf"
-                builder.header("Cookie", cookieVal)
+
+            if (isMangaDex) {
+                builder
+                    .header("User-Agent", clearedUa ?: "Kotatsu/8.0 (Windows NT 10.0; Win64; x64)")
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Referer", "https://mangadex" + ".org")
+                    .header("Origin", "https://mangadex" + ".org")
+            } else {
+                if (req.header("User-Agent") == null) {
+                    builder.header(
+                        "User-Agent",
+                        clearedUa ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    )
+                }
+                if (req.header("Referer") == null) {
+                    builder.header("Referer", "${req.url.scheme}://${req.url.host}/")
+                }
             }
-        } else {
-            if (original.header("User-Agent") == null) {
-                builder.header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
+            val cookiePairs = mutableListOf<String>()
+            if (clearedCookies.isNotEmpty()) {
+                clearedCookies.forEach { cookiePairs.add("${it.name}=${it.value}") }
+            } else if (cf.isNotBlank()) {
+                cookiePairs.add(if (cf.contains("=")) cf else "cf_clearance=$cf")
             }
-            if (original.header("Referer") == null) {
-                builder.header("Referer", "${original.url.scheme}://${original.url.host}/")
+            if (cookiePairs.isNotEmpty()) {
+                val existing = req.header("Cookie").orEmpty()
+                val joined = (listOf(existing).filter { it.isNotBlank() } + cookiePairs).joinToString("; ")
+                builder.header("Cookie", joined)
+            }
+            return builder.build()
+        }
+
+        var response = chain.proceed(buildWithClearance(original))
+        if (NetworkConfig.flareSolverrEnabled && FlareSolverrClient.isCloudflareChallenge(response)) {
+            val solved = FlareSolverrClient.solveForUrl(original.url, NetworkConfig.flareSolverrUrl)
+            if (solved.isSuccess) {
+                response.close()
+                response = chain.proceed(buildWithClearance(original))
             }
         }
-            chain.proceed(builder.build())
-        }
+        response
+    }
         .build()
 
 

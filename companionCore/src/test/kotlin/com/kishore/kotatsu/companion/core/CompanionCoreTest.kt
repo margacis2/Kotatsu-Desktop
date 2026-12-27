@@ -230,4 +230,64 @@ class CompanionCoreTest {
         assertTrue(diag.coloredPixelPercent > 50f)
         assertTrue(diag.changedPixelPercent > 50f)
     }
+
+    @Test
+    fun pcColorizedCbzLayerExcludesDotColorFromPageCountAndParsesReleaseLinks() {
+        val dir = Files.createTempDirectory("kotatsu_color_layer_test").toFile()
+        try {
+            val srcDir = File(dir, "orig").apply { mkdirs() }
+            File(srcDir, "0001.jpg").writeBytes(byteArrayOf(1, 2, 3, 4))
+            File(srcDir, "0002.jpg").writeBytes(byteArrayOf(5, 6, 7, 8))
+
+            val colorFile0 = File(dir, "c0.png").apply { writeBytes(ByteArray(200) { 42 }) }
+            val colorFile1 = File(dir, "c1.png").apply { writeBytes(ByteArray(220) { 84 }) }
+
+            val targetCbz = File(dir, "colored_chapter.cbz")
+            val meta = CbzPackageMeta(
+                manga = CompanionMangaMetaDto(mangaId = 10L, title = "Color Sync Test", sourceName = "MANGADEX"),
+                chapter = CompanionChapterMetaDto(chapterId = 20L, title = "Ch 1", number = 1f),
+                colorizedModelName = "Manga Light v6"
+            )
+            CompanionCbzArchive.buildNormalizedCbz(
+                sourceDirOrCbz = srcDir,
+                targetCbz = targetCbz,
+                packageMeta = meta,
+                colorizedPagesByIndex = mapOf(0 to colorFile0, 1 to colorFile1)
+            )
+
+            // Base page count stays 2 (lossless B&W originals) while .kotatsu_color metadata is enabled
+            val (parsedMeta, pageCount) = CompanionCbzArchive.inspectCbzMetadata(targetCbz)
+            assertEquals(2, pageCount)
+            assertNotNull(parsedMeta)
+            assertTrue(parsedMeta.hasColorizedPages)
+            assertTrue(parsedMeta.defaultShowColorized)
+            assertEquals("Manga Light v6", parsedMeta.colorizedModelName)
+
+            val extractedColors = CompanionCbzArchive.extractColorizedPagesIfPresent(targetCbz, File(dir, "out_color"))
+            assertEquals(2, extractedColors.size)
+            assertTrue(extractedColors[0]?.length() == 200L)
+            assertTrue(extractedColors[1]?.length() == 220L)
+
+            // Release asset parser + 14-model catalog check
+            assertTrue(SharedColorizationCatalog.models.any { it.id == "sana_manga_coloring_int8" })
+            val sampleJson = """
+                {
+                  "tag_name": "v0.4.9-win",
+                  "html_url": "https://github.com/margacis2/Kotatsu-Desktop/releases/tag/v0.4.9-win",
+                  "assets": [
+                    { "name": "KotatsuDesktop-0.4.9.msi", "browser_download_url": "https://example.com/app.msi" },
+                    { "name": "app-arm64-v8a-release.apk", "browser_download_url": "https://example.com/app-arm64.apk" },
+                    { "name": "KotatsuDesktop-0.4.9-portable.zip", "browser_download_url": "https://example.com/portable.zip" }
+                  ]
+                }
+            """.trimIndent()
+            val links = CompanionReleaseLinks.parseGithubLatestReleaseJson(sampleJson)
+            assertEquals("v0.4.9-win", links.versionTag)
+            assertEquals("https://example.com/app.msi", links.msiUrl)
+            assertEquals("https://example.com/app-arm64.apk", links.apkUrl)
+            assertEquals("https://example.com/portable.zip", links.portableZipUrl)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

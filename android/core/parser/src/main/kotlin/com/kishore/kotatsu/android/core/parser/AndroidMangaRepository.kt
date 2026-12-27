@@ -1,0 +1,565 @@
+package com.kishore.kotatsu.android.core.parser
+
+import android.content.Context
+import com.kishore.kotatsu.android.core.common.AndroidChapterEntity
+import com.kishore.kotatsu.android.core.common.AndroidMangaEntity
+import com.kishore.kotatsu.android.core.common.UpdateFeedItemEntity
+import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
+import com.kishore.kotatsu.android.core.network.AndroidNetworkStack
+import com.kishore.kotatsu.companion.core.CompanionSyncMerger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.koitharu.kotatsu.parsers.DirectParsersAccess
+import org.koitharu.kotatsu.parsers.MangaParser
+import org.koitharu.kotatsu.parsers.model.ContentRating
+import org.koitharu.kotatsu.parsers.model.ContentType
+import org.koitharu.kotatsu.parsers.model.Manga
+import org.koitharu.kotatsu.parsers.model.MangaChapter
+import org.koitharu.kotatsu.parsers.model.MangaListFilter
+import org.koitharu.kotatsu.parsers.model.MangaListFilterOptions
+import org.koitharu.kotatsu.parsers.model.MangaPage
+import org.koitharu.kotatsu.parsers.model.MangaParserSource
+import org.koitharu.kotatsu.parsers.model.MangaSource
+import org.koitharu.kotatsu.parsers.model.SortOrder
+import java.util.concurrent.ConcurrentHashMap
+
+data class SourceSearchResult @OptIn(DirectParsersAccess::class) constructor(
+    val source: MangaParserSource,
+    val results: List<Manga>,
+    val errorMessage: String? = null
+)
+
+data class SourceHealthRecord(
+    val sourceName: String,
+    val lastSuccessAt: Long = 0L,
+    val lastErrorAt: Long = 0L,
+    val lastLatencyMs: Long = -1L,
+    val consecutiveFailures: Int = 0,
+    val lastErrorMessage: String? = null
+) {
+    val isHealthy: Boolean
+        get() = consecutiveFailures == 0 && lastSuccessAt > 0L
+}
+
+data class RegisteredLanguageSummary(
+    val code: String,
+    val displayName: String,
+    val sourceCount: Int
+)
+
+data class MangaBrowsePage(
+    val items: List<Manga>,
+    val sourceError: String? = null,
+    val latencyMs: Long = 0L
+)
+
+data class LoadedMangaDetails(
+    val parserManga: Manga,
+    val entity: AndroidMangaEntity,
+    val chapters: List<AndroidChapterEntity>,
+    val parserChapters: List<MangaChapter>,
+    val branches: List<String>,
+    val relatedManga: List<Manga>
+)
+
+@OptIn(DirectParsersAccess::class)
+class AndroidMangaRepository(
+    context: Context,
+    private val db: KotatsuAndroidDatabase,
+    private val networkStack: AndroidNetworkStack
+) {
+    private val loaderContext = AndroidMangaContext(context.applicationContext, networkStack)
+    private val parserCache = ConcurrentHashMap<MangaParserSource, MangaParser>()
+
+    private val _healthRecords = MutableStateFlow<Map<String, SourceHealthRecord>>(emptyMap())
+    val healthRecords: StateFlow<Map<String, SourceHealthRecord>> = _healthRecords.asStateFlow()
+
+    private val nsfwKeywords = listOf(
+        "hentai", "18+", "nsfw", "adult", "smut", "erotica", "porn", "xxx", "doujin", "ecchi"
+    )
+
+    fun refreshUserAgentFromSettings() {
+        loaderContext.updateDefaultUserAgent(db.settings.value.customUserAgent)
+    }
+
+    fun resolveParserSource(source: MangaSource): MangaParserSource? {
+        if (source is MangaParserSource) return source
+        return runCatching { MangaParserSource.valueOf(source.name) }.getOrNull()
+    }
+
+    fun findSourceByName(name: String): MangaParserSource? =
+        runCatching { MangaParserSource.valueOf(name) }.getOrNull()
+
+    fun getParser(source: MangaParserSource): MangaParser {
+        refreshUserAgentFromSettings()
+        return parserCache.getOrPut(source) {
+            loaderContext.newParserInstance(source)
+        }
+    }
+
+    fun isNsfwSource(source: MangaParserSource): Boolean {
+        if (source.contentType == ContentType.HENTAI) return true
+        val combined = "${source.name} ${source.title}".lowercase()
+        return nsfwKeywords.any { combined.contains(it) }
+    }
+
+    fun isNsfwManga(manga: Manga): Boolean {
+        if (manga.isNsfw || manga.contentRating == ContentRating.ADULT) return true
+        val titleLower = manga.title.lowercase()
+        if (nsfwKeywords.any { titleLower.contains(it) }) return true
+        return manga.tags.any { tag ->
+            val lower = tag.title.lowercase()
+            nsfwKeywords.any { lower.contains(it) }
+        }
+    }
+
+    fun getAvailableLanguages(
+        hideNsfw: Boolean = db.settings.value.hideNsfw
+    ): List<RegisteredLanguageSummary> {
+        val counts = LinkedHashMap<String, Int>()
+        MangaParserSource.entries.forEach { src ->
+            if (src.isBroken) return@forEach
+            if (hideNsfw && isNsfwSource(src)) return@forEach
+            val code = src.locale.trim().lowercase().substringBefore('-').ifBlank { "multi" }
+            counts[code] = (counts[code] ?: 0) + 1
+        }
+        val priority = listOf("en", "ta", "ja", "ko", "zh", "id", "es", "pt", "fr", "de", "it", "ru", "vi", "th", "ar", "multi")
+        return counts.entries
+            .map { (code, count) ->
+                val label = when (code) {
+                    "multi" -> "Multi / Global"
+                    else -> java.util.Locale.forLanguageTag(code).getDisplayLanguage(java.util.Locale.ENGLISH)
+                        .takeIf { it.isNotBlank() && !it.equals(code, ignoreCase = true) }
+                        ?.replaceFirstChar { it.uppercase() }
+                        ?: code.uppercase()
+                }
+                RegisteredLanguageSummary(code = code, displayName = label, sourceCount = count)
+            }
+            .sortedWith(
+                compareBy<RegisteredLanguageSummary> { item ->
+                    val idx = priority.indexOf(item.code)
+                    if (idx >= 0) idx else Int.MAX_VALUE
+                }.thenByDescending { it.sourceCount }.thenBy { it.displayName }
+            )
+    }
+
+    fun getCatalogSources(
+        selectedLanguages: Set<String> = db.settings.value.selectedBrowseLanguages,
+        hideNsfw: Boolean = db.settings.value.hideNsfw,
+        contentType: ContentType? = null,
+        disabledSourceNames: Set<String> = db.settings.value.disabledSourceNames,
+        includeDisabled: Boolean = true
+    ): List<MangaParserSource> {
+        val recommended = listOf(
+            MangaParserSource.MANGATOWN,
+            MangaParserSource.MANGAFOXFULL,
+            MangaParserSource.MANGADEX,
+            MangaParserSource.WEEBCENTRAL
+        )
+        val normLangs = selectedLanguages.map { it.trim().lowercase() }.filter { it.isNotBlank() && it != "all" }.toSet()
+        val entries = MangaParserSource.entries.filter { source ->
+            val nsfwOk = !hideNsfw || !isNsfwSource(source)
+            val srcLang = source.locale.trim().lowercase().substringBefore('-').ifBlank { "multi" }
+            val langOk = normLangs.isEmpty() || srcLang in normLangs || (normLangs.contains("multi") && source.locale.isBlank())
+            val typeOk = contentType == null || source.contentType == contentType
+            val enabledOk = includeDisabled || source.name !in disabledSourceNames
+            nsfwOk && langOk && typeOk && enabledOk && !source.isBroken
+        }
+        return entries.sortedWith(
+            compareBy<MangaParserSource> { src ->
+                val idx = recommended.indexOf(src)
+                if (idx >= 0) idx else Int.MAX_VALUE
+            }.thenBy { it.title.lowercase() }
+        )
+    }
+
+    fun recordSourceUsed(sourceName: String) {
+        val cur = db.settings.value
+        val next = (listOf(sourceName) + cur.recentSourceNames.filter { it != sourceName }).take(20)
+        if (next != cur.recentSourceNames) {
+            db.updateSettings(cur.copy(recentSourceNames = next))
+        }
+    }
+
+    fun toggleFavoriteSource(sourceName: String) {
+        val cur = db.settings.value
+        val next = if (sourceName in cur.favoriteSourceNames) cur.favoriteSourceNames - sourceName
+        else cur.favoriteSourceNames + sourceName
+        db.updateSettings(cur.copy(favoriteSourceNames = next))
+    }
+
+    fun getFilteredSources(
+        language: String = db.settings.value.defaultLanguage,
+        hideNsfw: Boolean = db.settings.value.hideNsfw,
+        disabledSourceNames: Set<String> = db.settings.value.disabledSourceNames,
+        includeDisabled: Boolean = false
+    ): List<MangaParserSource> {
+        val langSet = if (language.equals("all", ignoreCase = true) || language.isBlank()) emptySet()
+        else setOf(language)
+        return getCatalogSources(
+            selectedLanguages = langSet,
+            hideNsfw = hideNsfw,
+            disabledSourceNames = disabledSourceNames,
+            includeDisabled = includeDisabled
+        )
+    }
+
+    fun getDefaultBrowseSource(): MangaParserSource {
+        val active = getFilteredSources()
+        return active.firstOrNull { it == MangaParserSource.MANGATOWN }
+            ?: active.firstOrNull { it == MangaParserSource.MANGAFOXFULL }
+            ?: active.firstOrNull { it == MangaParserSource.MANGADEX }
+            ?: active.firstOrNull()
+            ?: MangaParserSource.MANGATOWN
+    }
+
+    suspend fun getFilterOptions(source: MangaParserSource): Result<MangaListFilterOptions> = withContext(Dispatchers.IO) {
+        runCatching {
+            val parser = getParser(source)
+            parser.getFilterOptions()
+        }
+    }
+
+    fun getAvailableSortOrders(source: MangaParserSource): List<SortOrder> {
+        val raw = runCatching { getParser(source).availableSortOrders }.getOrNull().orEmpty()
+        return if (raw.isEmpty()) listOf(SortOrder.POPULARITY, SortOrder.UPDATED) else raw.toList()
+    }
+
+    suspend fun browseManga(
+        source: MangaParserSource,
+        offset: Int = 0,
+        sortOrder: SortOrder? = null,
+        filter: MangaListFilter = MangaListFilter.EMPTY,
+        hideNsfw: Boolean = db.settings.value.hideNsfw
+    ): MangaBrowsePage = withContext(Dispatchers.IO) {
+        val startedAt = System.currentTimeMillis()
+        try {
+            val parser = getParser(source)
+            val orders = parser.availableSortOrders
+            val effectiveOrder = when {
+                sortOrder != null && sortOrder in orders -> sortOrder
+                SortOrder.POPULARITY in orders -> SortOrder.POPULARITY
+                SortOrder.UPDATED in orders -> SortOrder.UPDATED
+                else -> orders.firstOrNull() ?: SortOrder.POPULARITY
+            }
+            val list = withTimeoutOrNull(18_000L) {
+                parser.getList(offset = offset, order = effectiveOrder, filter = filter)
+            } ?: error("Source '${source.title}' timed out after 18s.")
+
+            val filtered = if (hideNsfw) list.filterNot { isNsfwManga(it) } else list
+            val elapsed = System.currentTimeMillis() - startedAt
+            recordHealth(source.name, success = true, latencyMs = elapsed, err = null)
+            MangaBrowsePage(items = filtered, sourceError = null, latencyMs = elapsed)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            val elapsed = System.currentTimeMillis() - startedAt
+            val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            recordHealth(source.name, success = false, latencyMs = elapsed, err = msg)
+            MangaBrowsePage(items = emptyList(), sourceError = msg, latencyMs = elapsed)
+        }
+    }
+
+    suspend fun testSourceHealth(source: MangaParserSource): SourceHealthRecord = withContext(Dispatchers.IO) {
+        val res = browseManga(source, offset = 0)
+        _healthRecords.value[source.name] ?: SourceHealthRecord(
+            sourceName = source.name,
+            lastSuccessAt = if (res.sourceError == null) System.currentTimeMillis() else 0L,
+            lastErrorAt = if (res.sourceError != null) System.currentTimeMillis() else 0L,
+            lastLatencyMs = res.latencyMs,
+            consecutiveFailures = if (res.sourceError == null) 0 else 1,
+            lastErrorMessage = res.sourceError
+        )
+    }
+
+    fun searchAcrossSources(
+        query: String,
+        sources: List<MangaParserSource>,
+        maxConcurrent: Int = 5,
+        filter: MangaListFilter = MangaListFilter.EMPTY,
+        hideNsfw: Boolean = db.settings.value.hideNsfw
+    ): Flow<SourceSearchResult> = channelFlow {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isBlank() && filter.isEmpty()) return@channelFlow
+        val semaphore = Semaphore(maxConcurrent.coerceIn(1, 8))
+        sources.forEach { source ->
+            launch(Dispatchers.IO) {
+                semaphore.withPermit {
+                    currentCoroutineContext().ensureActive()
+                    val t0 = System.currentTimeMillis()
+                    try {
+                        val parser = getParser(source)
+                        val order = if (SortOrder.RELEVANCE in parser.availableSortOrders) {
+                            SortOrder.RELEVANCE
+                        } else {
+                            parser.availableSortOrders.firstOrNull() ?: SortOrder.POPULARITY
+                        }
+                        val effectiveFilter = filter.copy(query = cleanQuery.takeIf { it.isNotBlank() })
+                        val list = withTimeoutOrNull(14_000L) {
+                            parser.getList(offset = 0, order = order, filter = effectiveFilter)
+                        } ?: error("Timed out after 14s")
+                        val safeList = if (hideNsfw) list.filterNot { isNsfwManga(it) } else list
+                        recordHealth(source.name, success = true, latencyMs = System.currentTimeMillis() - t0, err = null)
+                        send(SourceSearchResult(source = source, results = safeList))
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                        recordHealth(source.name, success = false, latencyMs = System.currentTimeMillis() - t0, err = msg)
+                        send(SourceSearchResult(source = source, results = emptyList(), errorMessage = msg))
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun getMangaDetails(parserManga: Manga): Result<LoadedMangaDetails> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = resolveParserSource(parserManga.source)
+                ?: error("Unsupported manga source '${parserManga.source.name}'")
+            val parser = getParser(source)
+            val detailed = withTimeoutOrNull(20_000L) { parser.getDetails(parserManga) } ?: parserManga
+            val rawChapters = detailed.chapters.orEmpty()
+            val langFiltered = filterChaptersByLanguage(source, rawChapters)
+            val entities = toAndroidChapters(detailed.id, source.name, langFiltered)
+            val existing = db.mangaList.value.firstOrNull { it.mangaId == detailed.id }
+            val mangaEntity = toAndroidMangaEntity(detailed, existing)
+            db.saveOnlineChapters(mangaEntity, entities)
+
+            val related = runCatching {
+                withTimeoutOrNull(8_000L) { parser.getRelatedManga(detailed) }.orEmpty()
+            }.getOrDefault(emptyList())
+
+            val branches = langFiltered.mapNotNull { it.branch?.trim()?.takeIf { b -> b.isNotBlank() } }.distinct()
+            LoadedMangaDetails(
+                parserManga = detailed,
+                entity = db.mangaList.value.firstOrNull { it.mangaId == detailed.id } ?: mangaEntity,
+                chapters = db.chaptersByManga.value[detailed.id].orEmpty().ifEmpty { entities },
+                parserChapters = langFiltered,
+                branches = branches,
+                relatedManga = if (db.settings.value.hideNsfw) related.filterNot { isNsfwManga(it) } else related
+            )
+        }
+    }
+
+    suspend fun refreshMangaDetailsFromEntity(entity: AndroidMangaEntity): Result<LoadedMangaDetails> {
+        val stub = toParserManga(entity)
+            ?: return Result.failure(IllegalStateException("Source '${entity.sourceName}' is offline/local."))
+        return getMangaDetails(stub)
+    }
+
+    suspend fun getChapterPages(chapter: AndroidChapterEntity): Result<List<MangaPage>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = findSourceByName(chapter.sourceName)
+                ?: error("Local-only chapter '${chapter.title}' has no online source '${chapter.sourceName}'.")
+            val parser = getParser(source)
+            val pChapter = MangaChapter(
+                id = chapter.chapterId,
+                title = chapter.title,
+                number = chapter.number,
+                volume = chapter.volume,
+                url = chapter.url,
+                scanlator = chapter.scanlator,
+                uploadDate = chapter.uploadDate,
+                branch = chapter.branch,
+                source = source
+            )
+            withTimeoutOrNull(18_000L) { parser.getPages(pChapter) }
+                ?: error("Timed out loading chapter pages from ${source.title}")
+        }
+    }
+
+    suspend fun resolvePageUrl(page: MangaPage): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = resolveParserSource(page.source)
+                ?: return@runCatching networkStack.applyImageProxy(page.url)
+            val parser = getParser(source)
+            val rawUrl = withTimeoutOrNull(12_000L) { parser.getPageUrl(page) } ?: page.url
+            networkStack.applyImageProxy(rawUrl)
+        }
+    }
+
+    suspend fun checkFavoritesForUpdates(
+        favorites: List<AndroidMangaEntity> = db.mangaList.value.filter { it.isFavorite && it.url.isNotBlank() && it.sourceName != "LOCAL_CBZ" },
+        onProgress: (checked: Int, total: Int) -> Unit = { _, _ -> }
+    ): Int = withContext(Dispatchers.IO) {
+        val targets = favorites.distinctBy { it.mangaId }
+        if (targets.isEmpty()) return@withContext 0
+        val semaphore = Semaphore(3)
+        var newUpdates = 0
+        var doneCount = 0
+        targets.forEach { entity ->
+            currentCoroutineContext().ensureActive()
+            semaphore.withPermit {
+                val res = refreshMangaDetailsFromEntity(entity)
+                doneCount++
+                onProgress(doneCount, targets.size)
+                val loaded = res.getOrNull() ?: return@withPermit
+                val newTotal = loaded.chapters.size
+                val prevTotal = entity.lastCheckedChapterCount.takeIf { it > 0 } ?: newTotal
+                if (newTotal > prevTotal) {
+                    val delta = newTotal - prevTotal
+                    newUpdates++
+                    val latestTitle = loaded.chapters.lastOrNull()?.title ?: "Chapter ${loaded.chapters.lastOrNull()?.number ?: ""}"
+                    db.recordUpdateFeedItem(
+                        item = UpdateFeedItemEntity(
+                            id = "upd_${entity.mangaId}_${System.currentTimeMillis()}",
+                            mangaId = entity.mangaId,
+                            mangaTitle = entity.title,
+                            coverUrl = entity.remoteCoverUrl ?: entity.coverPath,
+                            sourceName = entity.sourceName,
+                            newChaptersCount = delta,
+                            latestChapterTitle = latestTitle
+                        ),
+                        mangaNewCount = delta,
+                        totalCount = newTotal
+                    )
+                } else if (entity.lastCheckedChapterCount != newTotal) {
+                    db.upsertManga(entity.copy(lastCheckedChapterCount = newTotal))
+                }
+            }
+        }
+        newUpdates
+    }
+
+    fun toAndroidMangaEntity(manga: Manga, existing: AndroidMangaEntity? = null): AndroidMangaEntity {
+        val srcName = manga.source.name
+        val seriesKey = CompanionSyncMerger.buildSeriesKey(
+            mangaId = manga.id,
+            mangaTitle = manga.title,
+            sourceName = srcName
+        )
+        return AndroidMangaEntity(
+            mangaId = manga.id,
+            seriesKey = existing?.seriesKey ?: seriesKey,
+            title = manga.title,
+            altTitles = manga.altTitles.toList(),
+            authors = manga.authors.toList(),
+            sourceName = srcName,
+            url = manga.url,
+            publicUrl = manga.publicUrl,
+            coverPath = existing?.coverPath,
+            categories = existing?.categories ?: emptyList(),
+            addedAt = existing?.addedAt ?: System.currentTimeMillis(),
+            updatedAt = System.currentTimeMillis(),
+            remoteCoverUrl = manga.largeCoverUrl ?: manga.coverUrl,
+            description = manga.description,
+            tags = manga.tags.map { it.title },
+            stateName = manga.state?.name,
+            rating = manga.rating,
+            isNsfw = manga.isNsfw || manga.contentRating == ContentRating.ADULT,
+            isFavorite = existing?.isFavorite ?: false,
+            newChaptersCount = existing?.newChaptersCount ?: 0,
+            lastCheckedChapterCount = existing?.lastCheckedChapterCount ?: manga.chapters.orEmpty().size
+        )
+    }
+
+    fun toParserManga(entity: AndroidMangaEntity): Manga? {
+        val src = findSourceByName(entity.sourceName) ?: return null
+        if (entity.url.isBlank()) return null
+        return Manga(
+            id = entity.mangaId,
+            title = entity.title,
+            altTitles = entity.altTitles.toSet(),
+            url = entity.url,
+            publicUrl = entity.publicUrl.ifBlank { entity.url },
+            rating = entity.rating,
+            contentRating = if (entity.isNsfw) ContentRating.ADULT else ContentRating.SAFE,
+            coverUrl = entity.remoteCoverUrl.orEmpty(),
+            tags = emptySet(),
+            state = null,
+            authors = entity.authors.toSet(),
+            largeCoverUrl = entity.remoteCoverUrl,
+            description = entity.description,
+            chapters = null,
+            source = src
+        )
+    }
+
+    fun toAndroidChapters(
+        mangaId: Long,
+        sourceName: String,
+        chapters: List<MangaChapter>
+    ): List<AndroidChapterEntity> = chapters.map { ch ->
+        AndroidChapterEntity(
+            chapterId = ch.id,
+            mangaId = mangaId,
+            syncKey = CompanionSyncMerger.buildChapterSyncKey(
+                mangaId = mangaId,
+                sourceName = sourceName,
+                chapterId = ch.id,
+                chapterNumber = ch.number,
+                chapterTitle = ch.name
+            ),
+            title = ch.name,
+            number = ch.number,
+            volume = ch.volume,
+            branch = ch.branch,
+            url = ch.url,
+            scanlator = ch.scanlator,
+            uploadDate = ch.uploadDate,
+            sourceName = sourceName
+        )
+    }
+
+    private fun filterChaptersByLanguage(
+        source: MangaParserSource,
+        chapters: List<MangaChapter>
+    ): List<MangaChapter> {
+        if (chapters.isEmpty()) return chapters
+        val lang = db.settings.value.defaultLanguage.trim().lowercase()
+        if (lang.isBlank() || lang == "all") return chapters
+        val isMultiLang = source.name.contains("MANGADEX", ignoreCase = true) || source.locale.isBlank()
+        if (!isMultiLang) return chapters
+        val keywords = when (lang) {
+            "en" -> listOf("english", "en")
+            "ja" -> listOf("japanese", "ja", "jp")
+            "ko" -> listOf("korean", "ko", "kr")
+            "zh" -> listOf("chinese", "zh", "cn")
+            "es" -> listOf("spanish", "español", "es")
+            "fr" -> listOf("french", "français", "fr")
+            "pt" -> listOf("portuguese", "português", "pt")
+            else -> listOf(lang)
+        }
+        val filtered = chapters.filter { ch ->
+            val b = ch.branch?.trim()?.lowercase().orEmpty()
+            b.isBlank() || keywords.any { kw -> b == kw || b.startsWith("$kw ") || b.startsWith("$kw-") || b.contains("($kw)") }
+        }
+        return filtered.ifEmpty { chapters }
+    }
+
+    private fun recordHealth(sourceName: String, success: Boolean, latencyMs: Long, err: String?) {
+        val now = System.currentTimeMillis()
+        val prev = _healthRecords.value[sourceName] ?: SourceHealthRecord(sourceName)
+        val updated = if (success) {
+            prev.copy(lastSuccessAt = now, lastLatencyMs = latencyMs, consecutiveFailures = 0, lastErrorMessage = null)
+        } else {
+            prev.copy(lastErrorAt = now, lastLatencyMs = latencyMs, consecutiveFailures = prev.consecutiveFailures + 1, lastErrorMessage = err)
+        }
+        _healthRecords.value = _healthRecords.value + (sourceName to updated)
+    }
+
+    companion object {
+        @Volatile
+        private var instance: AndroidMangaRepository? = null
+
+        fun getInstance(
+            context: Context,
+            db: KotatsuAndroidDatabase = KotatsuAndroidDatabase.getInstance(context),
+            networkStack: AndroidNetworkStack = AndroidNetworkStack.getInstance(context, db)
+        ): AndroidMangaRepository =
+            instance ?: synchronized(this) {
+                instance ?: AndroidMangaRepository(context.applicationContext, db, networkStack).also { instance = it }
+            }
+    }
+}

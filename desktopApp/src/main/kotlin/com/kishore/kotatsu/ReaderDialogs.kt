@@ -230,10 +230,18 @@ internal fun ReaderOptionsSheetDialog(
     webtoonWidthPercent: Float,
     autoScrollEnabled: Boolean,
     autoScrollSpeed: Float,
+    spreadStandaloneCover: Boolean = true,
+    splitWidePages: Boolean = false,
+    autoCropBorders: Boolean = false,
+    magnifyingGlassEnabled: Boolean = false,
     onSelectMode: (ReaderMode, Boolean) -> Unit,
     onWebtoonWidthChange: (Float) -> Unit,
     onToggleAutoScroll: () -> Unit,
     onAutoScrollSpeedChange: (Float) -> Unit,
+    onToggleSpreadStandaloneCover: () -> Unit = {},
+    onToggleSplitWidePages: () -> Unit = {},
+    onToggleAutoCropBorders: () -> Unit = {},
+    onToggleMagnifyingGlass: () -> Unit = {},
     onSaveCurrentPage: () -> Unit,
     onOpenChapterDetails: () -> Unit,
     onOpenColorCorrection: () -> Unit,
@@ -247,7 +255,10 @@ internal fun ReaderOptionsSheetDialog(
             Text("Reader Options", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
                 Text("Read mode", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
 
                 // Segmented 4-button selector matching Screenshot 1!
@@ -371,6 +382,70 @@ internal fun ReaderOptionsSheetDialog(
                             }
                         }
                     }
+                }
+
+                if (readerMode == ReaderMode.DOUBLE) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleSpreadStandaloneCover() }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Standalone Cover Page", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text("Show page 1 alone so spreads align", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        }
+                        Switch(checked = spreadStandaloneCover, onCheckedChange = { onToggleSpreadStandaloneCover() })
+                    }
+                }
+
+                if (readerMode == ReaderMode.SINGLE) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleSplitWidePages() }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Split Wide Landscape Spreads", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text("Read wide 2-page images one half at a time", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        }
+                        Switch(checked = splitWidePages, onCheckedChange = { onToggleSplitWidePages() })
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleAutoCropBorders() }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-Crop Scanner Borders", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text("Trim outer solid white/black scan margins", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                    }
+                    Switch(checked = autoCropBorders, onCheckedChange = { onToggleAutoCropBorders() })
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleMagnifyingGlass() }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Magnifying Glass Loupe (M)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                        Text("Show cursor zoom lens over manga details", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                    }
+                    Switch(checked = magnifyingGlassEnabled, onCheckedChange = { onToggleMagnifyingGlass() })
                 }
 
                 Surface(

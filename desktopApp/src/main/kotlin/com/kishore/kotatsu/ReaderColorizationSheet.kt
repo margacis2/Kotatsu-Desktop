@@ -2,6 +2,7 @@ package com.kishore.kotatsu
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -775,6 +776,29 @@ internal fun ReaderColorizationDialog(
                                 if (appSettings.colorizationReferencePath.isNotBlank()) {
                                     TextButton(onClick = { onSettingsChanged(appSettings.copy(colorizationReferencePath = "")) }) { Text("Clear") }
                                 }
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        onSettingsChanged(
+                                            appSettings.copy(enhancementDescreenEnabled = !appSettings.enhancementDescreenEnabled)
+                                        )
+                                    }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Pre-descreen Halftones", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                    Text("Smooth screentone dots before colorizing", style = MaterialTheme.typography.labelSmall, color = Color(0xFFA8B3C5))
+                                }
+                                Switch(
+                                    checked = appSettings.enhancementDescreenEnabled,
+                                    onCheckedChange = { onSettingsChanged(appSettings.copy(enhancementDescreenEnabled = it)) }
+                                )
                             }
 
                             // Model Selector by Tier

@@ -177,15 +177,15 @@ fun DownloadsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = {
-                        val dialog = FileDialog(null as Frame?, "Import CBZ / ZIP Archive", FileDialog.LOAD)
+                        val dialog = FileDialog(null as Frame?, "Import Archive (CBZ / ZIP / CBR / CB7 / CBT / PDF)", FileDialog.LOAD)
                         dialog.setFilenameFilter { _, name ->
-                            name.endsWith(".cbz", ignoreCase = true) || name.endsWith(".zip", ignoreCase = true)
+                            LocalArchiveExtractor.isSupportedArchive(File(name))
                         }
                         dialog.isVisible = true
                         val dir = dialog.directory
                         val file = dialog.file
                         if (dir != null && file != null) {
-                            downloadManager.importCbzArchive(File(dir, file), userStore)
+                            downloadManager.importLocalArchive(File(dir, file), userStore)
                                 .onSuccess { imported ->
                                     actionBanner = "Imported \"${imported.title}\" to offline library."
                                     refreshTick++
@@ -199,7 +199,7 @@ fun DownloadsScreen(
                 ) {
                     Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Import CBZ/ZIP")
+                    Text("Import Archive")
                 }
                 OutlinedButton(
                     onClick = {

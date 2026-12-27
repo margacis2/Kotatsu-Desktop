@@ -55,3 +55,16 @@
 -keep class okio.*Kt$* { *; }
 -keep class okhttp3.*Kt { *; }
 -keep class coil3.**Kt { *; }
+
+# 7. SQLite JDBC, Multi-format Archives, PDFBox, WebP ImageIO & Tracker / Reader engines
+-keep class org.sqlite.** { *; }
+-keep class com.github.junrar.** { *; }
+-keep class org.apache.commons.compress.** { *; }
+-keep class org.tukaani.xz.** { *; }
+-keep class org.apache.pdfbox.** { *; }
+-keep class org.apache.fontbox.** { *; }
+-keep class org.sejda.imageio.** { *; }
+-keep class com.kishore.kotatsu.ai.colorization.OnnxColorizationEngineImpl { *; }
+-keep class com.kishore.kotatsu.ai.colorization.OnnxColorizationEngineImpl$* { *; }
+-keep class com.kishore.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl { *; }
+-keep class com.kishore.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl$* { *; }

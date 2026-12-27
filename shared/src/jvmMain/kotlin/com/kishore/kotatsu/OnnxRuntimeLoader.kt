@@ -1,6 +1,7 @@
 package com.kishore.kotatsu
 
 import com.kishore.kotatsu.ai.colorization.ColorizationEngine
+import com.kishore.kotatsu.ai.enhancement.EnhancementEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,6 +40,9 @@ object OnnxRuntimeLoader {
 
     @Volatile
     private var cachedColorizationEngine: ColorizationEngine? = null
+
+    @Volatile
+    private var cachedEnhancementEngine: EnhancementEngine? = null
 
     @Volatile
     private var sharedBridgeLoader: IsolatedOrtClassLoader? = null
@@ -134,6 +138,41 @@ object OnnxRuntimeLoader {
             }
         }
 
+    suspend fun getOrInstallEnhancementEngine(onProgress: (Float) -> Unit = {}): Result<EnhancementEngine> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                cachedEnhancementEngine?.let {
+                    _runtimeStatus.value = RuntimeDownloadStatus.Ready
+                    return@withContext Result.success(it)
+                }
+
+                runCatching {
+                    if (!isInstalled()) {
+                        _runtimeStatus.value = RuntimeDownloadStatus.Downloading(0f, "Downloading ONNX Runtime engine...")
+                        downloadAndSlimJar { p ->
+                            _runtimeStatus.value = RuntimeDownloadStatus.Downloading(
+                                progress = p * 0.9f,
+                                stage = if (p < 0.99f) "Downloading ONNX Runtime (${(p * 100).toInt()}%)..."
+                                else "Extracting native runtime..."
+                            )
+                            onProgress(p)
+                        }
+                    }
+                    val bridgeLoader = sharedBridgeLoader ?: IsolatedOrtClassLoader(
+                        urls = arrayOf(jarFile.toURI().toURL()),
+                        parent = OnnxRuntimeLoader::class.java.classLoader
+                    ).also { sharedBridgeLoader = it }
+                    val implClass = bridgeLoader.loadClass("com.kishore.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl")
+                    val instance = implClass.getDeclaredConstructor().newInstance() as EnhancementEngine
+                    cachedEnhancementEngine = instance
+                    _runtimeStatus.value = RuntimeDownloadStatus.Ready
+                    instance
+                }.onFailure { err ->
+                    _runtimeStatus.value = RuntimeDownloadStatus.Error(err.message ?: "Runtime download failed")
+                }
+            }
+        }
+
     private class IsolatedOrtClassLoader(
         urls: Array<URL>,
         parent: ClassLoader
@@ -142,10 +181,11 @@ object OnnxRuntimeLoader {
             synchronized(getClassLoadingLock(name)) {
                 findLoadedClass(name)?.let { return it }
 
-                // 1. Define OnnxRuntimeEngineImpl (and its inner classes) directly inside this loader
-                //    by reading its .class resource bytes from the parent loader
+                // 1. Define engine implementation classes directly inside this loader
+                //    by reading their .class resource bytes from the parent loader
                 if (name.startsWith("com.kishore.kotatsu.OnnxRuntimeEngineImpl") ||
-                    name.startsWith("com.kishore.kotatsu.ai.colorization.OnnxColorizationEngineImpl")
+                    name.startsWith("com.kishore.kotatsu.ai.colorization.OnnxColorizationEngineImpl") ||
+                    name.startsWith("com.kishore.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl")
                 ) {
                     val path = name.replace('.', '/') + ".class"
                     val bytes = parent.getResourceAsStream(path)?.use { it.readBytes() }

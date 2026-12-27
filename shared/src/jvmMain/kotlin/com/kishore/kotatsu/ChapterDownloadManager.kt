@@ -224,7 +224,7 @@ class ChapterDownloadManager(
         val chapterDir = File(mangaDir, chapterId.toString())
         if (chapterDir.exists() && chapterDir.isDirectory && File(chapterDir, ".complete").exists()) {
             val imageFiles = chapterDir.listFiles()
-                ?.filter { it.isFile && it.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp") }
+                ?.filter { it.isFile && CompanionCbzArchive.isImageEntryName(it.name) }
                 ?.sortedBy { it.name }
                 .orEmpty()
             if (imageFiles.isNotEmpty()) {
@@ -252,7 +252,7 @@ class ChapterDownloadManager(
             } else {
                 java.util.zip.ZipFile(cbzFile).use { zip ->
                     zip.entries().asSequence()
-                        .filter { !it.isDirectory && it.name.substringAfterLast('.').lowercase() in setOf("jpg", "jpeg", "png", "webp", "gif") }
+                        .filter { !it.isDirectory && CompanionCbzArchive.isImageEntryName(it.name) }
                         .sortedBy { it.name }
                         .forEachIndexed { idx, entry ->
                             val ext = entry.name.substringAfterLast('.', "jpg")
@@ -589,6 +589,67 @@ class ChapterDownloadManager(
     }
 
     /**
+     * Imports a local comic/manga archive (`.cbz`, `.zip`, `.cbr`, `.cb7`, `.cbt`, `.pdf`) into the offline library.
+     */
+    @OptIn(DirectParsersAccess::class)
+    fun importLocalArchive(archiveFile: File, store: UserDataStore): Result<SavedManga> = runCatching {
+        require(archiveFile.exists() && archiveFile.isFile) { "Archive file does not exist." }
+        val ext = archiveFile.extension.lowercase()
+        if (ext == "cbz" || ext == "zip") {
+            return importCbzArchive(archiveFile, store)
+        }
+        val sha = CompanionCbzArchive.computeFileSha256(archiveFile)
+        val fallbackTitle = archiveFile.nameWithoutExtension.ifBlank { "Imported Manga" }
+        val existingBySha = store.findChapterByCbzSha(sha)
+        val mangaId = existingBySha?.first
+            ?: -(kotlin.math.abs((fallbackTitle.lowercase() + "|" + sha.take(12)).hashCode().toLong()) + 10_000L)
+        val chapterId = existingBySha?.second ?: (mangaId * 10L - 1L)
+
+        val mangaDir = File(defaultDownloadsDir, mangaId.toString()).apply { mkdirs() }
+        val chapterDir = File(mangaDir, chapterId.toString())
+        if (chapterDir.exists()) {
+            chapterDir.deleteRecursively()
+        }
+        val extracted = LocalArchiveExtractor.extractToChapterDir(archiveFile, chapterDir)
+        File(chapterDir, ".complete").writeText("ok")
+
+        val coverFile = File(mangaDir, ".cover.jpg")
+        val firstPage = extracted.firstOrNull()
+        if (firstPage != null && !coverFile.exists()) {
+            runCatching { firstPage.copyTo(coverFile, overwrite = true) }
+        }
+        val coverUri = (coverFile.takeIf { it.exists() } ?: firstPage)?.toURI()?.toString()
+
+        val savedManga = SavedManga(
+            id = mangaId,
+            title = fallbackTitle,
+            url = archiveFile.toURI().toString(),
+            publicUrl = "local://$ext/$mangaId",
+            coverUrl = coverUri,
+            largeCoverUrl = coverUri,
+            sourceName = MangaParserSource.MANGADEX.name
+        )
+        val cachedChapter = CachedChapter(
+            id = chapterId,
+            title = archiveFile.nameWithoutExtension,
+            number = 1f,
+            volume = 0,
+            url = "local://$ext/$mangaId/$chapterId",
+            uploadDate = System.currentTimeMillis(),
+            sourceName = MangaParserSource.MANGADEX.name
+        )
+        store.recordCbzArchiveSha(mangaId, chapterId, sha)
+        store.importCompanionMangaAndChapters(
+            manga = savedManga,
+            chapter = cachedChapter,
+            description = "Imported local ${ext.uppercase()} archive (${extracted.size} pages)",
+            addToFavorites = true
+        )
+        store.getFavorites().find { it.id == mangaId }
+            ?: error("Imported manga record missing for ${archiveFile.name}")
+    }
+
+    /**
      * Imports a local CBZ/ZIP archive into the offline library under a stable synthetic local manga ID
      * (or uses embedded `.kotatsu-meta.json` metadata when transferred from Companion).
      */
@@ -721,10 +782,16 @@ class ChapterDownloadManager(
                 if (entry.isDirectory && File(entry, ".complete").exists()) {
                     val chId = entry.name.toLongOrNull() ?: return@forEach
                     if (!seenChIds.add(chId)) return@forEach
-                    val imgs = entry.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }.orEmpty()
+                    val imgs = entry.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }?.sortedBy { it.name }.orEmpty()
                     if (imgs.isEmpty()) return@forEach
                     val chMeta = cachedChapterById[chId]
                     val size = imgs.sumOf { it.length() }
+                    val colorBundle = com.kishore.kotatsu.ai.colorization.ColorizationService.resolveCachedPagesForChapter(
+                        appRootDir = store.getAppDir(),
+                        chapterId = chId,
+                        sourceName = saved?.sourceName.orEmpty(),
+                        localPageFiles = imgs
+                    )
                     chapterDtos.add(
                         CompanionCatalogChapterDto(
                             chapterId = chId,
@@ -735,7 +802,8 @@ class ChapterDownloadManager(
                             archiveSha256 = store.getCbzArchiveSha(mangaId, chId),
                             sizeBytes = size,
                             pageCount = imgs.size,
-                            isCbzFile = false
+                            isCbzFile = false,
+                            hasColorizedPages = colorBundle.filesByPageIndex.isNotEmpty()
                         )
                     )
                 } else if (entry.isFile && entry.name.endsWith(".cbz", ignoreCase = true)) {
@@ -749,6 +817,11 @@ class ChapterDownloadManager(
                         }
                     }
                     val (pkgMeta, imgCount) = runCatching { CompanionCbzArchive.inspectCbzMetadata(entry) }.getOrDefault(null to 0)
+                    val colorBundle = com.kishore.kotatsu.ai.colorization.ColorizationService.resolveCachedPagesForChapter(
+                        appRootDir = store.getAppDir(),
+                        chapterId = chId,
+                        sourceName = saved?.sourceName.orEmpty()
+                    )
                     chapterDtos.add(
                         CompanionCatalogChapterDto(
                             chapterId = chId,
@@ -759,7 +832,8 @@ class ChapterDownloadManager(
                             archiveSha256 = existingSha,
                             sizeBytes = entry.length(),
                             pageCount = imgCount,
-                            isCbzFile = true
+                            isCbzFile = true,
+                            hasColorizedPages = colorBundle.filesByPageIndex.isNotEmpty() || (pkgMeta?.hasColorizedPages == true)
                         )
                     )
                 }
@@ -853,6 +927,21 @@ class ChapterDownloadManager(
         val safeCh = chTitle.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim().take(50).ifBlank { "ch_$chapterId" }
         val targetCbz = File(shareCacheDir, "${safeManga}_${safeCh}_${chapterId}.cbz")
 
+        val localImgs = if (sourceItem.isDirectory) {
+            sourceItem.listFiles()
+                ?.filter { it.isFile && CompanionCbzArchive.isImageEntryName(it.name) }
+                ?.sortedWith(compareBy({ CompanionCbzArchive.naturalSortKey(it.name) }, { it.name }))
+                .orEmpty()
+        } else emptyList()
+        val colorBundle = if (explicitSourceCbz == null) {
+            com.kishore.kotatsu.ai.colorization.ColorizationService.resolveCachedPagesForChapter(
+                appRootDir = store.getAppDir(),
+                chapterId = chapterId,
+                sourceName = saved?.sourceName.orEmpty(),
+                localPageFiles = localImgs
+            )
+        } else com.kishore.kotatsu.ai.colorization.ColorizationService.ChapterColorizedBundle(emptyMap())
+
         val packageMeta = CbzPackageMeta(
             manga = CompanionMangaMetaDto(
                 mangaId = mangaId,
@@ -878,11 +967,22 @@ class ChapterDownloadManager(
                 prefs?.isRightToLeft == true -> "RTL"
                 else -> "LTR"
             },
-            lastPageIndex = if (hist?.lastChapterId == chapterId) hist.lastPageIndex else 0
+            lastPageIndex = if (hist?.lastChapterId == chapterId) hist.lastPageIndex else 0,
+            hasColorizedPages = colorBundle.filesByPageIndex.isNotEmpty() || (embeddedMeta?.hasColorizedPages == true),
+            defaultShowColorized = colorBundle.filesByPageIndex.isNotEmpty() || (embeddedMeta?.defaultShowColorized == true),
+            colorizedModelName = colorBundle.modelName.ifBlank { embeddedMeta?.colorizedModelName.orEmpty() },
+            colorizedPresetName = colorBundle.presetName.ifBlank { embeddedMeta?.colorizedPresetName.orEmpty() },
+            colorizedStyleName = colorBundle.styleName.ifBlank { embeddedMeta?.colorizedStyleName.orEmpty() }
         )
 
         val coverFile = resolveLocalCoverFile(mangaId, saved)
-        val sizeBytes = CompanionCbzArchive.buildNormalizedCbz(sourceItem, targetCbz, packageMeta, coverFile)
+        val sizeBytes = CompanionCbzArchive.buildNormalizedCbz(
+            sourceDirOrCbz = sourceItem,
+            targetCbz = targetCbz,
+            packageMeta = packageMeta,
+            extraCoverFile = coverFile,
+            colorizedPagesByIndex = colorBundle.filesByPageIndex
+        )
         val sha256 = CompanionCbzArchive.computeFileSha256(targetCbz)
         store.recordCbzArchiveSha(mangaId, chapterId, sha256)
 

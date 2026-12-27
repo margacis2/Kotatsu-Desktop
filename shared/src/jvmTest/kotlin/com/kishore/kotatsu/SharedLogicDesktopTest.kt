@@ -9,7 +9,20 @@ import com.kishore.kotatsu.ai.colorization.ColorizationService
 import com.kishore.kotatsu.ai.colorization.ColorizationSettings
 import com.kishore.kotatsu.ai.colorization.ColorizationStyle
 import com.kishore.kotatsu.ai.colorization.CustomPaletteConfig
+import com.kishore.kotatsu.ai.enhancement.EnhancementModelManager
+import com.kishore.kotatsu.ai.enhancement.HalftoneDescreener
+import com.kishore.kotatsu.companion.core.CompanionCbzArchive
+import com.sun.net.httpserver.HttpServer
+import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.apache.pdfbox.pdmodel.PDDocument
+import org.apache.pdfbox.pdmodel.PDPage
+import org.apache.pdfbox.pdmodel.PDPageContentStream
+import java.awt.Color
 import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
 import javax.imageio.ImageIO
 import java.net.HttpURLConnection
 import java.net.URL
@@ -951,5 +964,470 @@ class SharedLogicDesktopTest {
         )
         assertEquals(listOf(1L, 3L, 512L, 512L), outShape.toList())
         assertEquals(3 * 512 * 512, outArr.size)
+    }
+
+    @OptIn(DirectParsersAccess::class)
+    @Test
+    fun sqliteAutoMigratesLegacyUserdataAndPersistsIncrementally() {
+        val tempDir = Files.createTempDirectory("kotatsu_test_sqlite").toFile()
+        try {
+            val legacyJson = File(tempDir, "userdata.json")
+            val jsonFmt = kotlinx.serialization.json.Json { encodeDefaults = true; ignoreUnknownKeys = true }
+            val src = MangaParserSource.MANGADEX
+            val oldManga = Manga(
+                id = 51001L,
+                title = "Legacy Series",
+                altTitles = emptySet(),
+                url = "https://example.com/m/old",
+                publicUrl = "https://example.com/m/old",
+                rating = 4.2f,
+                contentRating = null,
+                coverUrl = null,
+                largeCoverUrl = null,
+                tags = emptySet(),
+                state = null,
+                authors = setOf("Author A"),
+                source = src
+            )
+            val savedOld = SavedManga.fromKotatsuManga(oldManga, src)
+            val legacyData = KotatsuBackupData(
+                favorites = listOf(savedOld.copy(categoryIds = setOf("cat_1"))),
+                history = listOf(
+                    ReadingHistoryEntry(
+                        manga = savedOld,
+                        lastChapterId = 7001L,
+                        lastChapterTitle = "Ch. 3",
+                        lastChapterNumber = 3f,
+                        lastPageIndex = 14,
+                        readChapterIds = setOf(7001L)
+                    )
+                ),
+                bookmarks = listOf(
+                    PageBookmark(
+                        id = "bm_1",
+                        mangaId = oldManga.id,
+                        mangaTitle = oldManga.title,
+                        sourceName = src.name,
+                        chapterId = 7001L,
+                        chapterTitle = "Ch. 3",
+                        chapterNumber = 3f,
+                        pageIndex = 14,
+                        note = "Legacy note"
+                    )
+                ),
+                categories = listOf(FavoriteCategory(id = "cat_1", name = "Favorites", order = 0)),
+                perMangaReaderSettings = mapOf(
+                    oldManga.id to PerMangaReaderSettings(readerModeName = "WEBTOON", isRightToLeft = false, webtoonWidthPercent = 0.72f)
+                ),
+                settings = AppSettings(
+                    defaultLanguage = "ja",
+                    spreadStandaloneCover = false,
+                    flareSolverrEnabled = true,
+                    malUsername = "reader_test"
+                )
+            )
+            legacyJson.writeText(jsonFmt.encodeToString(KotatsuBackupData.serializer(), legacyData))
+
+            // 1. First load auto-migrates legacy userdata.json -> kotatsu.db
+            val store = UserDataStore(appDir = tempDir)
+            assertTrue(File(tempDir, "kotatsu.db").exists(), "kotatsu.db should be created on migration")
+            assertTrue(legacyJson.exists(), "Legacy userdata.json backup should be kept intact")
+            assertEquals(1, store.getFavorites().size)
+            assertEquals(1, store.getHistory().size)
+            assertEquals(14, store.getHistory().first().lastPageIndex)
+            assertEquals(1, store.getBookmarks().size)
+            assertEquals("Legacy note", store.getBookmarks().first().note)
+            assertEquals("ja", store.getSettings().defaultLanguage)
+            assertFalse(store.getSettings().spreadStandaloneCover)
+            assertTrue(store.getSettings().flareSolverrEnabled)
+            assertEquals("reader_test", store.getSettings().malUsername)
+
+            // 2. Migrate manga source and verify bookmarks + reader prefs + favorites move cleanly
+            val newSrc = MangaParserSource.MANGATOWN
+            val newManga = oldManga.copy(id = 62002L, url = "https://example.com/mt/new", publicUrl = "https://example.com/mt/new", source = newSrc)
+            store.migrateMangaSource(oldManga.id, newManga, newSrc)
+
+            val reloaded = UserDataStore(appDir = tempDir)
+            assertTrue(reloaded.isFavorite(newManga.id))
+            assertFalse(reloaded.isFavorite(oldManga.id))
+            assertEquals(newSrc.name, reloaded.getHistory().first().manga.sourceName)
+            assertEquals(newManga.id, reloaded.getBookmarks().first().mangaId)
+            assertEquals("WEBTOON", reloaded.getPerMangaReaderSettings(newManga.id)?.readerModeName)
+            assertTrue(reloaded.getLibrarySourceCounts()[newSrc.name] == 1)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @OptIn(DirectParsersAccess::class)
+    @Test
+    fun readerGeometryHandlesSpreadsBordersAndSmartBackground() {
+        // 1. Double-page slots with Cover Offset + wide page index 3
+        val slots = ReaderGeometry.buildDoublePageSlots(
+            totalPages = 6,
+            widePageIndices = setOf(3),
+            shiftCoverOffset = true
+        )
+        assertEquals(
+            listOf(
+                SpreadSlot(listOf(0), isWideSolo = false),
+                SpreadSlot(listOf(1, 2), isWideSolo = false),
+                SpreadSlot(listOf(3), isWideSolo = true),
+                SpreadSlot(listOf(4, 5), isWideSolo = false)
+            ),
+            slots
+        )
+        assertEquals(1, ReaderGeometry.nextDoublePageIndex(0, 6, setOf(3), true))
+        assertEquals(3, ReaderGeometry.nextDoublePageIndex(1, 6, setOf(3), true))
+        assertEquals(4, ReaderGeometry.nextDoublePageIndex(3, 6, setOf(3), true))
+        assertEquals(1, ReaderGeometry.prevDoublePageIndex(3, 6, setOf(3), true))
+        assertEquals(0, ReaderGeometry.prevDoublePageIndex(1, 6, setOf(3), true))
+
+        // 2. Auto-crop scanner borders trims solid white margins safely
+        val w = 120
+        val h = 140
+        val img = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        val g = img.createGraphics()
+        g.color = Color.WHITE
+        g.fillRect(0, 0, w, h)
+        g.color = Color.BLACK
+        g.drawRect(18, 22, 76, 92)
+        g.fillRect(30, 40, 20, 20)
+        g.dispose()
+        val pixels = img.getRGB(0, 0, w, h, null, 0, w)
+        val crop = ReaderGeometry.computeSafeBorderCropRect(pixels, w, h)
+        assertNotNull(crop)
+        val (cropLeft, cropTop, cropWidth, cropHeight) = crop
+        assertTrue(cropLeft in 16..18, "Unexpected left crop=$cropLeft")
+        assertTrue(cropTop in 20..22, "Unexpected top crop=$cropTop")
+        assertTrue(cropWidth in 76..82, "Unexpected width crop=$cropWidth")
+        assertTrue(cropHeight in 92..98, "Unexpected height crop=$cropHeight")
+
+        // 3. Smart edge background detects dark vs light margins
+        val darkPixels = IntArray(64 * 64) { Color(18, 20, 24).rgb }
+        val sampledDark = ReaderGeometry.sampleSmartBackgroundArgb(darkPixels, 64, 64)
+        val sampledColor = Color(sampledDark, true)
+        assertTrue(sampledColor.red < 32 && sampledColor.green < 32 && sampledColor.blue < 36)
+    }
+
+    @OptIn(DirectParsersAccess::class)
+    @Test
+    fun localArchiveExtractorSupportsPdfCb7CbtAndImageExtensions() {
+        assertTrue(CompanionCbzArchive.isImageEntryName("001.avif"))
+        assertTrue(CompanionCbzArchive.isImageEntryName("002.jxl"))
+        assertTrue(CompanionCbzArchive.isImageEntryName("folder/page_03.webp"))
+
+        val tempDir = Files.createTempDirectory("kotatsu_test_archives").toFile()
+        try {
+            val store = UserDataStore(appDir = tempDir)
+            val svc = MangaService()
+            val dm = ChapterDownloadManager(service = svc, userStore = store)
+            dm.configure(File(tempDir, "downloads").absolutePath, maxConcurrentDownloads = 2)
+
+            // Create minimal 1x1 valid PNG bytes
+            val pngBytes = ByteArrayOutputStream().use { out ->
+                val bi = BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB).apply {
+                    val g = createGraphics()
+                    g.color = Color.WHITE; g.fillRect(0, 0, 32, 32)
+                    g.color = Color.BLUE; g.fillRect(4, 4, 24, 24)
+                    g.dispose()
+                }
+                ImageIO.write(bi, "png", out)
+                out.toByteArray()
+            }
+
+            // A. Import a multi-page PDF rendered via PDFBox
+            val pdfFile = File(tempDir, "Sample_Manga.pdf")
+            PDDocument().use { doc ->
+                repeat(2) { idx ->
+                    val page = PDPage()
+                    doc.addPage(page)
+                    PDPageContentStream(doc, page).use { cs ->
+                        cs.setNonStrokingColor(Color(40 + idx * 60, 40, 120))
+                        cs.addRect(50f, 50f, 200f, 200f)
+                        cs.fill()
+                    }
+                }
+                doc.save(pdfFile)
+            }
+            val importedPdf = dm.importLocalArchive(pdfFile, store).getOrThrow()
+            val pdfHistory = store.getCachedDetails(importedPdf.id)
+            assertNotNull(pdfHistory)
+            assertEquals(1, pdfHistory.chapters.size)
+            val pdfPages = dm.getLocalChapterPages(importedPdf.id, pdfHistory.chapters.first().id, MangaParserSource.MANGADEX)
+            assertNotNull(pdfPages)
+            assertEquals(2, pdfPages.size)
+
+            // B. Import a .cb7 archive and check natural page sorting (page_2 before page_10)
+            val cb7File = File(tempDir, "SevenZip_Comic.cb7")
+            SevenZOutputFile(cb7File).use { sz ->
+                listOf("page_10.png", "page_2.png").forEach { entryName ->
+                    val tmpImg = File(tempDir, entryName).apply { writeBytes(pngBytes) }
+                    val entry = sz.createArchiveEntry(tmpImg, entryName)
+                    sz.putArchiveEntry(entry)
+                    sz.write(pngBytes)
+                    sz.closeArchiveEntry()
+                    tmpImg.delete()
+                }
+            }
+            val importedCb7 = dm.importLocalArchive(cb7File, store).getOrThrow()
+            val cb7Ch = store.getCachedDetails(importedCb7.id)!!.chapters.first()
+            val cb7Pages = dm.getLocalChapterPages(importedCb7.id, cb7Ch.id, MangaParserSource.MANGADEX)!!
+            assertEquals(2, cb7Pages.size)
+
+            // C. Import a .cbt (TAR) archive
+            val cbtFile = File(tempDir, "Tar_Volume.cbt")
+            TarArchiveOutputStream(cbtFile.outputStream()).use { tos ->
+                listOf("02.png", "01.png").forEach { entryName ->
+                    val entry = TarArchiveEntry(entryName).apply { size = pngBytes.size.toLong() }
+                    tos.putArchiveEntry(entry)
+                    tos.write(pngBytes)
+                    tos.closeArchiveEntry()
+                }
+            }
+            val importedCbt = dm.importLocalArchive(cbtFile, store).getOrThrow()
+            val cbtCh = store.getCachedDetails(importedCbt.id)!!.chapters.first()
+            val cbtPages = dm.getLocalChapterPages(importedCbt.id, cbtCh.id, MangaParserSource.MANGADEX)!!
+            assertEquals(2, cbtPages.size)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun halftoneDescreeningAndEnhancementCatalogIntegrity() {
+        val mgr = EnhancementModelManager()
+        assertTrue(mgr.availableModels.size >= 4)
+        mgr.availableModels.forEach { spec ->
+            assertTrue(spec.downloadUrl.startsWith("https://"), "Bad URL for ${spec.id}")
+            assertEquals(64, spec.sha256.length, "Expected 64-char SHA-256 for ${spec.id}")
+            assertTrue(spec.expectedSizeBytes > 0L)
+            assertTrue(spec.scaleFactor >= 1)
+        }
+
+        // Synthetic checkerboard screentone on left half + solid black vertical ink line at x=48
+        val img = BufferedImage(64, 64, BufferedImage.TYPE_INT_RGB)
+        for (y in 0 until 64) {
+            for (x in 0 until 64) {
+                val c = when {
+                    x in 47..49 -> 0
+                    x < 36 && ((x + y) % 2 == 0) -> 220
+                    x < 36 -> 90
+                    else -> 245
+                }
+                img.setRGB(x, y, Color(c, c, c).rgb)
+            }
+        }
+        val out = HalftoneDescreener.descreenBufferedImage(img)
+        assertEquals(64, out.width)
+        assertEquals(64, out.height)
+
+        // Check screentone region variance dropped substantially while solid ink line remained dark
+        val dotSamples = (12..24).map { x -> Color(out.getRGB(x, 20)).red }
+        val spread = (dotSamples.maxOrNull() ?: 0) - (dotSamples.minOrNull() ?: 0)
+        assertTrue(spread < 30, "Expected screentone checkerboard smoothing, got spread=$spread")
+        assertTrue(Color(out.getRGB(48, 20)).red < 90, "Ink line should stay dark after descreening")
+    }
+
+    @Test
+    fun flareSolverrInterceptsChallengeAndPersistsClearance() {
+        NetworkConfig.clearHostClearances()
+        val tempDir = Files.createTempDirectory("kotatsu_test_fs").toFile()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/v1") { ex ->
+                ex.requestBody.readBytes()
+                val jsonBody = """{"status":"ok","solution":{"userAgent":"KotatsuSolverUA/1.0","cookies":[{"name":"cf_clearance","value":"SOLVED_TOKEN_999"}]}}"""
+                val bytes = jsonBody.toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            server.createContext("/protected") { ex ->
+                val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+                val ua = ex.requestHeaders.getFirst("User-Agent").orEmpty()
+                if (cookie.contains("cf_clearance=SOLVED_TOKEN_999") && ua == "KotatsuSolverUA/1.0") {
+                    val ok = "CLEARANCE_PASSED".toByteArray()
+                    ex.sendResponseHeaders(200, ok.size.toLong())
+                    ex.responseBody.use { it.write(ok) }
+                } else {
+                    val ch = "<html><title>Just a moment...</title></html>".toByteArray()
+                    ex.responseHeaders.add("cf-mitigated", "challenge")
+                    ex.responseHeaders.add("Content-Type", "text/html")
+                    ex.sendResponseHeaders(403, ch.size.toLong())
+                    ex.responseBody.use { it.write(ch) }
+                }
+            }
+            server.start()
+            val port = server.address.port
+            NetworkConfig.applySettings(
+                AppSettings(
+                    flareSolverrEnabled = true,
+                    flareSolverrUrl = "http://127.0.0.1:$port/v1"
+                )
+            )
+            val svc = MangaService()
+            val req = okhttp3.Request.Builder()
+                .url("http://127.0.0.1:$port/protected")
+                .get()
+                .build()
+            svc.httpClient.newCall(req).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals("CLEARANCE_PASSED", resp.body.string())
+            }
+            assertTrue(NetworkConfig.getClearedCookiesForHost("127.0.0.1").any { it.name == "cf_clearance" })
+        } finally {
+            server.stop(0)
+            NetworkConfig.clearHostClearances()
+            NetworkConfig.applySettings(AppSettings())
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun windowsCompanionServerPairingAndStatusWorkOverTlsBridge() {
+        val tempDir = Files.createTempDirectory("kotatsu_test_companion").toFile()
+        val store = UserDataStore(appDir = tempDir)
+        val service = MangaService()
+        val downloadMgr = ChapterDownloadManager(service, store)
+        val server = WindowsCompanionServer(store, downloadMgr, service)
+        try {
+            server.start(preferredPort = 19443)
+            val state = server.uiState.value
+            assertTrue(state.isRunning, "Companion server should start: ${state.lastError}")
+            assertTrue(state.certFingerprint.length == 64)
+            assertTrue(state.pairingCode.isNotBlank())
+
+            val tm = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedTrustManager(state.certFingerprint)
+            val sslCtx = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedSslContext(state.certFingerprint)
+            val client = okhttp3.OkHttpClient.Builder()
+                .sslSocketFactory(sslCtx.socketFactory, tm)
+                .hostnameVerifier { _, _ -> true }
+                .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+
+            val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+            val jsonMedia = okhttp3.MediaType.Companion.run { "application/json; charset=utf-8".toMediaType() }
+
+            // Unauthenticated status returns 401 quickly
+            val unauthReq = okhttp3.Request.Builder()
+                .url("https://127.0.0.1:${state.port}/api/v1/status")
+                .get()
+                .build()
+            client.newCall(unauthReq).execute().use { resp ->
+                assertEquals(401, resp.code)
+            }
+
+            // Valid pairing exchange issues bearer token and rotates pairing code
+            val pairReq = com.kishore.kotatsu.companion.core.PairExchangeRequest(
+                code = state.pairingCode,
+                deviceId = "android-test-1",
+                deviceName = "Test Phone",
+                platform = "ANDROID",
+                appVersion = "0.4.8"
+            )
+            val pairHttp = okhttp3.Request.Builder()
+                .url("https://127.0.0.1:${state.port}/api/v1/pair")
+                .post(
+                    okhttp3.RequestBody.Companion.run {
+                        json.encodeToString(com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(), pairReq)
+                            .toRequestBody(jsonMedia)
+                    }
+                )
+                .build()
+            val token = client.newCall(pairHttp).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val parsed = json.decodeFromString(
+                    com.kishore.kotatsu.companion.core.PairExchangeResponse.serializer(),
+                    resp.body.string()
+                )
+                assertTrue(parsed.accepted)
+                assertTrue(parsed.deviceToken.isNotBlank())
+                parsed.deviceToken
+            }
+
+            // Replaying consumed code must fail with 403
+            client.newCall(pairHttp).execute().use { resp ->
+                assertEquals(403, resp.code)
+            }
+
+            // Authenticated status and theme endpoints succeed and preserve client IP
+            val authStatus = okhttp3.Request.Builder()
+                .url("https://127.0.0.1:${state.port}/api/v1/status")
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+            client.newCall(authStatus).execute().use { resp ->
+                assertEquals(200, resp.code)
+                val dto = json.decodeFromString(
+                    com.kishore.kotatsu.companion.core.CompanionServerStatusDto.serializer(),
+                    resp.body.string()
+                )
+                assertEquals(state.certFingerprint, dto.certSha256)
+                assertNotNull(dto.theme)
+            }
+            val recorded = store.getPairedDevices().firstOrNull { it.deviceId == "android-test-1" }
+            assertNotNull(recorded)
+            assertEquals("127.0.0.1", recorded.lastAddress)
+        } finally {
+            server.stop()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun prepareChapterCbzForShareBundlesPcColorizedPagesWhileKeepingOriginals() {
+        val tempDir = Files.createTempDirectory("kotatsu_test_pc_color_share").toFile()
+        try {
+            val store = UserDataStore(appDir = tempDir)
+            val service = MangaService()
+            val dl = ChapterDownloadManager(service, store)
+            val mangaId = 777L
+            val chId = 888L
+
+            val chDir = File(dl.defaultDownloadsDir, "$mangaId/$chId").apply { mkdirs() }
+            File(chDir, "0001.jpg").writeBytes(ByteArray(300) { 10 })
+            File(chDir, "0002.jpg").writeBytes(ByteArray(300) { 20 })
+            File(chDir, ".complete").writeText("done")
+
+            val colorCacheRoot = File(tempDir, "colorization_cache")
+            val colored0 = File(colorCacheRoot, "test_model_MANGA_NATURAL_ANIME_0/abc0.png").apply {
+                parentFile.mkdirs()
+                writeBytes(ByteArray(400) { 77 })
+            }
+            ColorizationService.recordChapterPageMapping(
+                cacheRoot = colorCacheRoot,
+                chapterId = chId,
+                pageIndex = 0,
+                outputFile = colored0,
+                modelName = "Manga Light v6",
+                presetName = "Manga",
+                styleName = "Natural Anime"
+            )
+
+            val shareDir = File(tempDir, "share_cache")
+            val (cbzFile, manifest) = dl.prepareChapterCbzForShare(
+                mangaId = mangaId,
+                chapterId = chId,
+                store = store,
+                shareCacheDir = shareDir
+            )
+            assertTrue(cbzFile.exists())
+            assertEquals(2, manifest.chapterMeta.pageCount)
+
+            val (meta, count) = CompanionCbzArchive.inspectCbzMetadata(cbzFile)
+            assertEquals(2, count)
+            assertNotNull(meta)
+            assertTrue(meta.hasColorizedPages)
+            assertTrue(meta.defaultShowColorized)
+            assertEquals("Manga Light v6", meta.colorizedModelName)
+
+            val extractedColors = CompanionCbzArchive.extractColorizedPagesIfPresent(cbzFile, File(tempDir, "rx_colors"))
+            assertEquals(1, extractedColors.size)
+            assertEquals(400L, extractedColors[0]?.length())
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

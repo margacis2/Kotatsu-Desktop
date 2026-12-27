@@ -134,6 +134,7 @@ data class ColorizationSettings(
     val preferGpuDirectMl: Boolean = true,
     val longSideResolution: Int = 576,
     val preserveLineArt: Boolean = true,
+    val descreenBeforeColorize: Boolean = false,
     val autoColorizeDownloaded: Boolean = false
 ) {
     fun resolvedPreset(): ColorizationContentPreset =

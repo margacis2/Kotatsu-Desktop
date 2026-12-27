@@ -1075,6 +1075,43 @@ fun SettingsScreen(
                                     onCheckedChange = { onSettingsChanged(appSettings.copy(showCornerPageCounter = it)) }
                                 )
                             }
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                            Text(
+                                text = "Spread, Borders & Magnifier",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                            PreferenceSwitchRow(
+                                icon = Icons.Rounded.AutoStories,
+                                title = "Standalone cover in double-page spread",
+                                subtitle = "Display page 1 alone before pairing double spreads",
+                                checked = appSettings.spreadStandaloneCover,
+                                onCheckedChange = { onSettingsChanged(appSettings.copy(spreadStandaloneCover = it)) }
+                            )
+                            PreferenceSwitchRow(
+                                icon = Icons.Rounded.Splitscreen,
+                                title = "Split wide landscape spreads (Single mode)",
+                                subtitle = "Read wide two-page spreads half at a time in RTL/LTR order",
+                                checked = appSettings.splitWidePages,
+                                onCheckedChange = { onSettingsChanged(appSettings.copy(splitWidePages = it)) }
+                            )
+                            PreferenceSwitchRow(
+                                icon = Icons.Rounded.Crop,
+                                title = "Auto-crop scanner borders",
+                                subtitle = "Automatically trim solid white or black scanner margins",
+                                checked = appSettings.autoCropBorders,
+                                onCheckedChange = { onSettingsChanged(appSettings.copy(autoCropBorders = it)) }
+                            )
+                            PreferenceSwitchRow(
+                                icon = Icons.Rounded.ZoomIn,
+                                title = "Magnifying glass hover loupe (M)",
+                                subtitle = "Enable high-resolution cursor zoom lens inside reader",
+                                checked = appSettings.magnifyingGlassEnabled,
+                                onCheckedChange = { onSettingsChanged(appSettings.copy(magnifyingGlassEnabled = it)) }
+                            )
                         }
                     }
 
@@ -1491,6 +1528,9 @@ fun SettingsScreen(
                     var showSyncIntervalDialog by remember { mutableStateOf(false) }
                     var showAniListDialog by remember { mutableStateOf(false) }
                     var showMangaBakaDialog by remember { mutableStateOf(false) }
+                    var showMalDialog by remember { mutableStateOf(false) }
+                    var showKitsuDialog by remember { mutableStateOf(false) }
+                    var showMangaUpdatesDialog by remember { mutableStateOf(false) }
                     var isSyncBusy by remember { mutableStateOf(false) }
                     var isVerifying by remember { mutableStateOf(false) }
 
@@ -1605,10 +1645,40 @@ fun SettingsScreen(
                                 subtitle = if (appSettings.mangabakaAccessToken.isNotBlank()) "Connected • Tap to update or disconnect" else "Not connected • Tap to connect",
                                 onClick = { showMangaBakaDialog = true }
                             )
+                            PreferenceClickRow(
+                                icon = Icons.Rounded.LibraryBooks,
+                                title = "MyAnimeList (MAL)",
+                                subtitle = if (appSettings.malAccessToken.isNotBlank()) {
+                                    "Connected${appSettings.malUsername.takeIf { it.isNotBlank() }?.let { " as $it" } ?: ""} • Tap to update or disconnect"
+                                } else {
+                                    "Not connected • OAuth2 PKCE or Token"
+                                },
+                                onClick = { showMalDialog = true }
+                            )
+                            PreferenceClickRow(
+                                icon = Icons.Rounded.Pets,
+                                title = "Kitsu",
+                                subtitle = if (appSettings.kitsuAccessToken.isNotBlank()) {
+                                    "Connected${appSettings.kitsuUsername.takeIf { it.isNotBlank() }?.let { " as $it" } ?: ""} • Tap to update or disconnect"
+                                } else {
+                                    "Not connected • Sign in with email/username"
+                                },
+                                onClick = { showKitsuDialog = true }
+                            )
+                            PreferenceClickRow(
+                                icon = Icons.Rounded.Update,
+                                title = "MangaUpdates (Baka-Updates)",
+                                subtitle = if (appSettings.mangaUpdatesSessionToken.isNotBlank()) {
+                                    "Connected${appSettings.mangaUpdatesUsername.takeIf { it.isNotBlank() }?.let { " as $it" } ?: ""} • Tap to update or disconnect"
+                                } else {
+                                    "Not connected • Sign in with MangaUpdates account"
+                                },
+                                onClick = { showMangaUpdatesDialog = true }
+                            )
                             PreferenceSwitchRow(
                                 icon = Icons.Rounded.AutoFixHigh,
                                 title = "Auto-bind series to trackers",
-                                subtitle = "Automatically match and link manga on AniList or MangaBaka when opening details",
+                                subtitle = "Automatically match and link manga on AniList, MangaBaka, MAL, Kitsu, or MangaUpdates",
                                 checked = appSettings.autoBindTrackers,
                                 onCheckedChange = { enabled ->
                                     onSettingsChanged(appSettings.copy(autoBindTrackers = enabled))
@@ -1873,6 +1943,296 @@ fun SettingsScreen(
                                         ) { Text("Disconnect", color = MaterialTheme.colorScheme.error) }
                                     }
                                     TextButton(enabled = !isVerifying, onClick = { showMangaBakaDialog = false }) { Text("Cancel") }
+                                }
+                            }
+                        )
+                    }
+
+                    if (showMalDialog) {
+                        var clientIdInput by remember(appSettings.malClientId) { mutableStateOf(appSettings.malClientId) }
+                        var tokenInput by remember(appSettings.malAccessToken) { mutableStateOf(appSettings.malAccessToken) }
+                        AlertDialog(
+                            onDismissRequest = { if (!isVerifying) showMalDialog = false },
+                            title = { Text("MyAnimeList Tracker", style = MaterialTheme.typography.headlineSmall) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text(
+                                        "Create a free MAL API app (App Redirect URI: http://127.0.0.1) at myanimelist.net/apiconfig, enter your Client ID, and sign in via browser PKCE.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                    OutlinedTextField(
+                                        value = clientIdInput,
+                                        onValueChange = { clientIdInput = it },
+                                        label = { Text("MAL Client ID") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Button(
+                                        enabled = clientIdInput.isNotBlank() && !isVerifying,
+                                        onClick = {
+                                            isVerifying = true
+                                            settingsScope.launch {
+                                                val cleanCid = clientIdInput.trim()
+                                                onSettingsChanged(appSettings.copy(malClientId = cleanCid))
+                                                TrackerSyncService.loginMalOAuth(cleanCid) { url ->
+                                                    openUrlCrossPlatform(url)
+                                                }.onSuccess { bundle ->
+                                                    onSettingsChanged(
+                                                        appSettings.copy(
+                                                            malClientId = cleanCid,
+                                                            malAccessToken = bundle.accessToken,
+                                                            malRefreshToken = bundle.refreshToken,
+                                                            malExpiresAt = bundle.expiresAt,
+                                                            malUsername = bundle.username
+                                                        )
+                                                    )
+                                                    statusMessage = "Connected to MyAnimeList as ${bundle.username}!"
+                                                    showMalDialog = false
+                                                }.onFailure { err ->
+                                                    statusMessage = "MAL OAuth failed: ${err.message}"
+                                                }
+                                                isVerifying = false
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(if (isVerifying) "Waiting for Browser..." else "Sign in with Browser (OAuth PKCE)")
+                                    }
+                                    OutlinedTextField(
+                                        value = tokenInput,
+                                        onValueChange = { tokenInput = it },
+                                        label = { Text("Or paste MAL Bearer Token") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    enabled = tokenInput.isNotBlank() && !isVerifying,
+                                    onClick = {
+                                        isVerifying = true
+                                        settingsScope.launch {
+                                            TrackerSyncService.verifyMalToken(tokenInput)
+                                                .onSuccess { user ->
+                                                    onSettingsChanged(
+                                                        appSettings.copy(
+                                                            malClientId = clientIdInput.trim(),
+                                                            malAccessToken = tokenInput.trim(),
+                                                            malUsername = user
+                                                        )
+                                                    )
+                                                    statusMessage = "Connected to MyAnimeList as $user!"
+                                                    showMalDialog = false
+                                                }
+                                                .onFailure { statusMessage = "MAL error: ${it.message}" }
+                                            isVerifying = false
+                                        }
+                                    }
+                                ) {
+                                    Text(if (isVerifying) "Verifying..." else "Save & Verify Token")
+                                }
+                            },
+                            dismissButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (appSettings.malAccessToken.isNotBlank()) {
+                                        TextButton(
+                                            enabled = !isVerifying,
+                                            onClick = {
+                                                onSettingsChanged(
+                                                    appSettings.copy(
+                                                        malAccessToken = "",
+                                                        malRefreshToken = "",
+                                                        malExpiresAt = 0L,
+                                                        malUsername = ""
+                                                    )
+                                                )
+                                                statusMessage = "Disconnected from MyAnimeList."
+                                                showMalDialog = false
+                                            }
+                                        ) { Text("Disconnect", color = MaterialTheme.colorScheme.error) }
+                                    }
+                                    TextButton(enabled = !isVerifying, onClick = { showMalDialog = false }) { Text("Cancel") }
+                                }
+                            }
+                        )
+                    }
+
+                    if (showKitsuDialog) {
+                        var userInput by remember(appSettings.kitsuUsername) { mutableStateOf(appSettings.kitsuUsername) }
+                        var passInput by remember { mutableStateOf("") }
+                        var tokenInput by remember(appSettings.kitsuAccessToken) { mutableStateOf(appSettings.kitsuAccessToken) }
+                        AlertDialog(
+                            onDismissRequest = { if (!isVerifying) showKitsuDialog = false },
+                            title = { Text("Kitsu Tracker", style = MaterialTheme.typography.headlineSmall) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = userInput,
+                                        onValueChange = { userInput = it },
+                                        label = { Text("Kitsu Email or Username") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = passInput,
+                                        onValueChange = { passInput = it },
+                                        label = { Text("Password") },
+                                        singleLine = true,
+                                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = tokenInput,
+                                        onValueChange = { tokenInput = it },
+                                        label = { Text("Or Bearer Token (optional)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    enabled = ((userInput.isNotBlank() && passInput.isNotBlank()) || tokenInput.isNotBlank()) && !isVerifying,
+                                    onClick = {
+                                        isVerifying = true
+                                        settingsScope.launch {
+                                            if (userInput.isNotBlank() && passInput.isNotBlank()) {
+                                                TrackerSyncService.loginKitsu(userInput, passInput)
+                                                    .onSuccess { bundle ->
+                                                        onSettingsChanged(
+                                                            appSettings.copy(
+                                                                kitsuAccessToken = bundle.accessToken,
+                                                                kitsuRefreshToken = bundle.refreshToken,
+                                                                kitsuUsername = bundle.username
+                                                            )
+                                                        )
+                                                        statusMessage = "Connected to Kitsu as ${bundle.username}!"
+                                                        showKitsuDialog = false
+                                                    }
+                                                    .onFailure { statusMessage = "Kitsu error: ${it.message}" }
+                                            } else {
+                                                TrackerSyncService.verifyKitsuToken(tokenInput)
+                                                    .onSuccess { name ->
+                                                        onSettingsChanged(appSettings.copy(kitsuAccessToken = tokenInput.trim(), kitsuUsername = name))
+                                                        statusMessage = "Connected to Kitsu as $name!"
+                                                        showKitsuDialog = false
+                                                    }
+                                                    .onFailure { statusMessage = "Kitsu error: ${it.message}" }
+                                            }
+                                            isVerifying = false
+                                        }
+                                    }
+                                ) {
+                                    Text(if (isVerifying) "Connecting..." else "Connect")
+                                }
+                            },
+                            dismissButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (appSettings.kitsuAccessToken.isNotBlank()) {
+                                        TextButton(
+                                            enabled = !isVerifying,
+                                            onClick = {
+                                                onSettingsChanged(
+                                                    appSettings.copy(kitsuAccessToken = "", kitsuRefreshToken = "", kitsuUsername = "")
+                                                )
+                                                statusMessage = "Disconnected from Kitsu."
+                                                showKitsuDialog = false
+                                            }
+                                        ) { Text("Disconnect", color = MaterialTheme.colorScheme.error) }
+                                    }
+                                    TextButton(enabled = !isVerifying, onClick = { showKitsuDialog = false }) { Text("Cancel") }
+                                }
+                            }
+                        )
+                    }
+
+                    if (showMangaUpdatesDialog) {
+                        var userInput by remember(appSettings.mangaUpdatesUsername) { mutableStateOf(appSettings.mangaUpdatesUsername) }
+                        var passInput by remember { mutableStateOf("") }
+                        var tokenInput by remember(appSettings.mangaUpdatesSessionToken) { mutableStateOf(appSettings.mangaUpdatesSessionToken) }
+                        AlertDialog(
+                            onDismissRequest = { if (!isVerifying) showMangaUpdatesDialog = false },
+                            title = { Text("MangaUpdates Tracker", style = MaterialTheme.typography.headlineSmall) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = userInput,
+                                        onValueChange = { userInput = it },
+                                        label = { Text("MangaUpdates Username") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = passInput,
+                                        onValueChange = { passInput = it },
+                                        label = { Text("Password") },
+                                        singleLine = true,
+                                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = tokenInput,
+                                        onValueChange = { tokenInput = it },
+                                        label = { Text("Or Session Token (optional)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    enabled = ((userInput.isNotBlank() && passInput.isNotBlank()) || tokenInput.isNotBlank()) && !isVerifying,
+                                    onClick = {
+                                        isVerifying = true
+                                        settingsScope.launch {
+                                            if (userInput.isNotBlank() && passInput.isNotBlank()) {
+                                                TrackerSyncService.loginMangaUpdates(userInput, passInput)
+                                                    .onSuccess { bundle ->
+                                                        onSettingsChanged(
+                                                            appSettings.copy(
+                                                                mangaUpdatesSessionToken = bundle.sessionToken,
+                                                                mangaUpdatesUsername = bundle.username
+                                                            )
+                                                        )
+                                                        statusMessage = "Connected to MangaUpdates as ${bundle.username}!"
+                                                        showMangaUpdatesDialog = false
+                                                    }
+                                                    .onFailure { statusMessage = "MangaUpdates error: ${it.message}" }
+                                            } else {
+                                                TrackerSyncService.verifyMangaUpdatesToken(tokenInput)
+                                                    .onSuccess { name ->
+                                                        onSettingsChanged(
+                                                            appSettings.copy(mangaUpdatesSessionToken = tokenInput.trim(), mangaUpdatesUsername = name)
+                                                        )
+                                                        statusMessage = "Connected to MangaUpdates as $name!"
+                                                        showMangaUpdatesDialog = false
+                                                    }
+                                                    .onFailure { statusMessage = "MangaUpdates error: ${it.message}" }
+                                            }
+                                            isVerifying = false
+                                        }
+                                    }
+                                ) {
+                                    Text(if (isVerifying) "Connecting..." else "Connect")
+                                }
+                            },
+                            dismissButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (appSettings.mangaUpdatesSessionToken.isNotBlank()) {
+                                        TextButton(
+                                            enabled = !isVerifying,
+                                            onClick = {
+                                                onSettingsChanged(
+                                                    appSettings.copy(mangaUpdatesSessionToken = "", mangaUpdatesUsername = "")
+                                                )
+                                                statusMessage = "Disconnected from MangaUpdates."
+                                                showMangaUpdatesDialog = false
+                                            }
+                                        ) { Text("Disconnect", color = MaterialTheme.colorScheme.error) }
+                                    }
+                                    TextButton(enabled = !isVerifying, onClick = { showMangaUpdatesDialog = false }) { Text("Cancel") }
                                 }
                             }
                         )
@@ -2697,6 +3057,8 @@ fun SettingsScreen(
                     var showImgProxyDialog by remember { mutableStateOf(false) }
                     var showProxyConfigDialog by remember { mutableStateOf(false) }
                     var showCookieDialog by remember { mutableStateOf(false) }
+                    var showFlareSolverrDialog by remember { mutableStateOf(false) }
+                    var isTestingFlareSolverr by remember { mutableStateOf(false) }
 
                     val dohLabel = when (appSettings.dohProvider) {
                         "CLOUDFLARE" -> "Cloudflare (1.1.1.1)"
@@ -2764,6 +3126,57 @@ fun SettingsScreen(
                                 title = "Clearance cookie (cf_clearance)",
                                 subtitle = if (appSettings.mangadexClearanceCookie.isBlank()) "Not set" else "Configured",
                                 onClick = { showCookieDialog = true }
+                            )
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                            Text(
+                                text = "Cloudflare Challenge Solver (FlareSolverr)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                            PreferenceSwitchRow(
+                                icon = Icons.Rounded.Shield,
+                                title = "Auto-solve Cloudflare challenges via FlareSolverr",
+                                subtitle = "Automatically invoke local FlareSolverr when a source returns a Cloudflare challenge",
+                                checked = appSettings.flareSolverrEnabled,
+                                onCheckedChange = { onSettingsChanged(appSettings.copy(flareSolverrEnabled = it)) }
+                            )
+                            PreferenceClickRow(
+                                icon = Icons.Rounded.Link,
+                                title = "FlareSolverr endpoint URL",
+                                subtitle = appSettings.flareSolverrUrl.ifBlank { "http://localhost:8191/v1" },
+                                onClick = { showFlareSolverrDialog = true }
+                            )
+                            PreferenceClickRow(
+                                icon = Icons.Rounded.NetworkCheck,
+                                title = "Test FlareSolverr connection",
+                                subtitle = if (isTestingFlareSolverr) "Testing endpoint..." else "Check whether FlareSolverr is reachable",
+                                onClick = {
+                                    if (!isTestingFlareSolverr) {
+                                        isTestingFlareSolverr = true
+                                        settingsScope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                FlareSolverrClient.testConnection(appSettings.flareSolverrUrl)
+                                            }.onSuccess { msg ->
+                                                statusMessage = msg
+                                            }.onFailure { err ->
+                                                statusMessage = "FlareSolverr error: ${err.message}"
+                                            }
+                                            isTestingFlareSolverr = false
+                                        }
+                                    }
+                                }
+                            )
+                            PreferenceClickRow(
+                                icon = Icons.Rounded.CleaningServices,
+                                title = "Clear per-host solved cookies",
+                                subtitle = "Reset cached cf_clearance & User-Agent clearances solved this session",
+                                onClick = {
+                                    NetworkConfig.clearHostClearances()
+                                    statusMessage = "Cleared cached per-host Cloudflare cookies."
+                                }
                             )
                         }
                     }
@@ -2921,6 +3334,37 @@ fun SettingsScreen(
                             },
                             dismissButton = {
                                 TextButton(onClick = { showCookieDialog = false }) { Text("Cancel") }
+                            }
+                        )
+                    }
+
+                    if (showFlareSolverrDialog) {
+                        var fsUrlInput by remember(appSettings.flareSolverrUrl) { mutableStateOf(appSettings.flareSolverrUrl) }
+                        AlertDialog(
+                            onDismissRequest = { showFlareSolverrDialog = false },
+                            title = { Text("FlareSolverr URL", style = MaterialTheme.typography.headlineSmall) },
+                            text = {
+                                OutlinedTextField(
+                                    value = fsUrlInput,
+                                    onValueChange = { fsUrlInput = it },
+                                    label = { Text("Endpoint URL (e.g. http://localhost:8191/v1)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            },
+                            confirmButton = {
+                                Button(onClick = {
+                                    onSettingsChanged(
+                                        appSettings.copy(
+                                            flareSolverrUrl = fsUrlInput.trim().ifBlank { "http://localhost:8191/v1" }
+                                        )
+                                    )
+                                    statusMessage = "FlareSolverr endpoint saved!"
+                                    showFlareSolverrDialog = false
+                                }) { Text("Save") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showFlareSolverrDialog = false }) { Text("Cancel") }
                             }
                         )
                     }
@@ -3174,6 +3618,19 @@ fun SettingsScreen(
                                     Text("Clear Image Cache")
                                 }
                             }
+
+                            HorizontalDivider()
+
+                            Text("SQLite Persistent Library Database", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = "Database file: ${userStore.getStoragePath()}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = "Database & WAL Size: ${String.format("%.2f MB", userStore.getDatabaseSizeBytes() / (1024.0 * 1024.0))}",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
                         }
                     }
                     if (showConcurrentDialog) {
@@ -3324,7 +3781,7 @@ fun SettingsScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     Text(
-                                        "Original Compose Multiplatform desktop port foundation: QuantumKish16 (Kotatsu Desktop Contributors).",
+                                        "Fork Maintainer: margacis2 (github.com/margacis2/Kotatsu-Desktop).",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -3368,6 +3825,13 @@ fun SettingsScreen(
                                     Text("GitHub Profile (github.com/margacis2)")
                                 }
                                 OutlinedButton(
+                                    onClick = { openUrlCrossPlatform(com.kishore.kotatsu.companion.core.CompanionReleaseLinks.RELEASES_LATEST_URL) }
+                                ) {
+                                    Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Android APK Releases")
+                                }
+                                OutlinedButton(
                                     onClick = { openUrlCrossPlatform("https://www.gnu.org/licenses/gpl-3.0.html") }
                                 ) {
                                     Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -3390,6 +3854,7 @@ fun SettingsScreen(
                                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text("Application Version: ${AppUpdateChecker.CURRENT_VERSION}", style = MaterialTheme.typography.bodySmall)
                                     Text("Build Version: ${AppUpdateChecker.CURRENT_VERSION}-win", style = MaterialTheme.typography.bodySmall)
+                                    Text("Maintainer: margacis2 (github.com/margacis2)", style = MaterialTheme.typography.bodySmall)
                                     Text("Platform: ${System.getProperty("os.name") ?: "Windows"} (${System.getProperty("os.version") ?: ""})", style = MaterialTheme.typography.bodySmall)
                                     Text("Architecture: ${System.getProperty("os.arch") ?: "amd64"}", style = MaterialTheme.typography.bodySmall)
                                     Text("Runtime: Java ${System.getProperty("java.version") ?: "21"}", style = MaterialTheme.typography.bodySmall)
@@ -3420,15 +3885,16 @@ fun SettingsScreen(
                                     )
                                     HorizontalDivider()
                                     val libs = listOf(
-                                        "Kotlin (2.5.0)" to "Apache-2.0 — JetBrains",
-                                        "Compose Multiplatform & Material3 (1.13.0)" to "Apache-2.0 — JetBrains",
-                                        "kotatsu-parsers-redo" to "GPL-3.0 — Kotatsu-Redo Contributors",
+                                        "Kotatsu-Redo & kotatsu-parsers-redo" to "GPL-3.0 — Upstream Creators & Contributors",
+                                        "Kotlin (2.5.0) & Coroutines / Serialization" to "Apache-2.0 — JetBrains",
+                                        "Compose Multiplatform, Material3 & Skiko" to "Apache-2.0 — JetBrains",
                                         "Coil 3 (3.7.0)" to "Apache-2.0 — Coil Contributors",
                                         "OkHttp & OkHttp DoH (5.5.1)" to "Apache-2.0 — Square, Inc.",
-                                        "ONNX Runtime (1.32.0)" to "MIT — Microsoft Corporation",
+                                        "Microsoft ONNX Runtime (1.32.0)" to "MIT — Microsoft Corporation",
+                                        "ZXing Core, PDFBox, Commons Compress, WebP ImageIO, XZ" to "Apache-2.0 / Public Domain",
+                                        "SQLite-JDBC & junrar" to "Apache-2.0 / Junrar License",
                                         "Jsoup (1.24.1)" to "MIT — Jonathan Hedley",
-                                        "Kotlinx Coroutines / Serialization" to "Apache-2.0 — JetBrains",
-                                        "Optional ONNX Colorization Models" to "Unlicense (Mini-UNet), MIT (MangaColorV2, ColorUNet-Manga), Apache-2.0 (DDColor, Sana Manga Coloring), CC-BY-NC-SA-4.0 (Manga Light v6)"
+                                        "Open-Source ONNX Colorization & Panel Models" to "Unlicense (Mini-UNet), MIT (MangaColorV2, ColorUNet-Manga), Apache-2.0 (DDColor, Sana Manga Coloring), CC-BY-NC-SA-4.0 (Manga Light v6 by sharky172), YOLO Panel Detector"
                                     )
                                     libs.forEach { (name, license) ->
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {

@@ -95,6 +95,10 @@ import com.kishore.kotatsu.ai.colorization.ColorizationService
 import com.kishore.kotatsu.ai.colorization.ColorizationSettings
 import com.kishore.kotatsu.ai.colorization.ColorizationStyle
 import com.kishore.kotatsu.ai.colorization.CustomPaletteConfig
+import com.kishore.kotatsu.ai.enhancement.EnhancementResult
+import com.kishore.kotatsu.ai.enhancement.EnhancementService
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
@@ -145,6 +149,7 @@ fun MangaReaderScreen(
     onSettingsChanged: (AppSettings) -> Unit,
     onOpenSettings: () -> Unit,
     colorizationService: ColorizationService? = null,
+    enhancementService: EnhancementService? = null,
     backGuard: DesktopNavigationBackGuard = DesktopNavigationBackGuard()
 )
  {
@@ -245,6 +250,14 @@ fun MangaReaderScreen(
         runCatching { ReaderBackgroundOption.valueOf(appSettings.readerBackgroundName) }
             .getOrDefault(ReaderBackgroundOption.DARK_GRAY)
     }
+    var smartSampledBg by remember(bgOption) { mutableStateOf(bgOption.color) }
+    val effectiveReaderBg by animateColorAsState(
+        targetValue = if (bgOption == ReaderBackgroundOption.SMART) smartSampledBg else bgOption.color,
+        animationSpec = tween(durationMillis = 280),
+        label = "ReaderSmartBg"
+    )
+    val widePageIndices = remember(currentChapter.id) { mutableStateMapOf<Int, Boolean>() }
+    var wideSplitSecondHalf by remember(currentChapter.id, currentPageIndex) { mutableStateOf(false) }
      var fitMode by remember(appSettings.readerFitModeName) {
          mutableStateOf(
              runCatching { ReaderFitMode.valueOf(appSettings.readerFitModeName) }
@@ -260,6 +273,11 @@ fun MangaReaderScreen(
      var showBoundaryOverlay by remember { mutableStateOf(false) }
      var isEditingPanels by remember { mutableStateOf(false) }
      var showColorizationDialog by remember { mutableStateOf(false) }
+     var showEnhancementDialog by remember { mutableStateOf(false) }
+     var enhancedDisplayEnabled by remember { mutableStateOf(true) }
+     var isEnhancingPage by remember { mutableStateOf(false) }
+     var enhanceStatusMsg by remember { mutableStateOf<String?>(null) }
+     var lastEnhancementResult by remember { mutableStateOf<EnhancementResult?>(null) }
      val resolvedOriginalImageByPage = remember(currentChapter.id) {
          mutableStateMapOf<Long, Any>()
      }
@@ -268,11 +286,24 @@ fun MangaReaderScreen(
          appSettings.colorizationModelId,
          appSettings.colorizationContentPreset,
          appSettings.colorizationStyle,
-         appSettings.colorizationReferencePath
+         appSettings.colorizationReferencePath,
+         appSettings.enhancementDescreenEnabled
+     ) {
+         mutableStateMapOf<Long, File>()
+     }
+     val enhancedFiles = remember(
+         currentChapter.id,
+         appSettings.enhancementModelId,
+         appSettings.enhancementDescreenEnabled
      ) {
          mutableStateMapOf<Long, File>()
      }
      var colorizedDisplayEnabled by remember { mutableStateOf(true) }
+     fun effectiveOverrideForPage(page: MangaPage): File? = when {
+         colorizedDisplayEnabled && colorizedFiles[page.id] != null -> colorizedFiles[page.id]
+         enhancedDisplayEnabled && enhancedFiles[page.id] != null -> enhancedFiles[page.id]
+         else -> null
+     }
      var isColorizingPage by remember { mutableStateOf(false) }
      var colorizeStatusMsg by remember { mutableStateOf<String?>(null) }
      var cachedVariantsTick by remember { mutableStateOf(0) }
@@ -300,6 +331,7 @@ fun MangaReaderScreen(
          appSettings.colorizationCpuThreads,
          appSettings.colorizationPreferGpu,
          appSettings.colorizationPreserveLineArt,
+         appSettings.enhancementDescreenEnabled,
          appSettings.colorizationAutoDownloaded
      ) {
          ColorizationSettings(
@@ -321,6 +353,7 @@ fun MangaReaderScreen(
              cpuThreads = appSettings.colorizationCpuThreads,
              preferGpuDirectMl = appSettings.colorizationPreferGpu,
              preserveLineArt = appSettings.colorizationPreserveLineArt,
+             descreenBeforeColorize = appSettings.enhancementDescreenEnabled,
              autoColorizeDownloaded = appSettings.colorizationAutoDownloaded
          )
      }
@@ -344,7 +377,16 @@ fun MangaReaderScreen(
          }
      }
 
-     LaunchedEffect(pages, currentChapter.id, colorizationSettings) {
+     LaunchedEffect(pages, currentChapter.id, colorizationSettings, appSettings.enhancementModelId, appSettings.enhancementDescreenEnabled) {
+         val es = enhancementService
+         if (es != null) {
+             val modelId = appSettings.enhancementModelId.takeIf { es.modelManager.isModelReady(it) }
+             pages.forEach { p ->
+                 es.getCachedEnhancedFile(pageCacheKey(p), modelId, appSettings.enhancementDescreenEnabled)?.let { f ->
+                     enhancedFiles[p.id] = f
+                 }
+             }
+         }
          val cs = colorizationService ?: return@LaunchedEffect
          pages.forEach { p ->
              cs.getCachedColorizedFile(pageCacheKey(p), colorizationSettings)?.let { f ->
@@ -395,8 +437,6 @@ fun MangaReaderScreen(
 
 
 
-     val pageStep = if (readerMode == ReaderMode.DOUBLE) 2 else 1
-
      fun goNextPage() {
          if (pages.isEmpty()) return
 
@@ -421,7 +461,29 @@ fun MangaReaderScreen(
              return
          }
 
-         val next = currentPageIndex + pageStep
+         if (readerMode == ReaderMode.SINGLE && !isPanelModeActive && appSettings.splitWidePages && widePageIndices[currentPageIndex] == true) {
+             if (!wideSplitSecondHalf) {
+                 wideSplitSecondHalf = true
+                 return
+             }
+         }
+
+         if (readerMode == ReaderMode.DOUBLE) {
+             val next = ReaderGeometry.nextDoublePageIndex(
+                 currentPageIndex = currentPageIndex,
+                 totalPages = pages.size,
+                 widePageIndices = widePageIndices.filterValues { it }.keys,
+                 shiftCoverOffset = appSettings.spreadStandaloneCover
+             )
+             if (next != null) {
+                 currentPageIndex = next
+             } else if (nextChapterIndex in effectiveChapters.indices) {
+                 selectEffectiveChapter(nextChapterIndex)
+             }
+             return
+         }
+
+         val next = currentPageIndex + 1
          if (next <= pages.lastIndex) {
              currentPageIndex = next
          } else if (nextChapterIndex in effectiveChapters.indices) {
@@ -458,11 +520,41 @@ fun MangaReaderScreen(
              return
          }
 
-         val prev = currentPageIndex - pageStep
+         if (readerMode == ReaderMode.SINGLE && !isPanelModeActive && appSettings.splitWidePages) {
+             if (wideSplitSecondHalf) {
+                 wideSplitSecondHalf = false
+                 return
+             }
+             val prevPageIdx = currentPageIndex - 1
+             if (prevPageIdx >= 0) {
+                 currentPageIndex = prevPageIdx
+                 if (widePageIndices[prevPageIdx] == true) {
+                     wideSplitSecondHalf = true
+                 }
+                 return
+             }
+         }
+
+         if (readerMode == ReaderMode.DOUBLE) {
+             val prev = ReaderGeometry.prevDoublePageIndex(
+                 currentPageIndex = currentPageIndex,
+                 totalPages = pages.size,
+                 widePageIndices = widePageIndices.filterValues { it }.keys,
+                 shiftCoverOffset = appSettings.spreadStandaloneCover
+             )
+             if (prev != null) {
+                 currentPageIndex = prev
+             } else if (currentPageIndex > 0) {
+                 currentPageIndex = 0
+             } else if (prevChapterIndex in effectiveChapters.indices) {
+                 selectEffectiveChapter(prevChapterIndex)
+             }
+             return
+         }
+
+         val prev = currentPageIndex - 1
          if (prev >= 0) {
              currentPageIndex = prev
-         } else if (currentPageIndex > 0) {
-             currentPageIndex = 0
          } else if (prevChapterIndex in effectiveChapters.indices) {
              selectEffectiveChapter(prevChapterIndex)
          }
@@ -744,6 +836,7 @@ fun MangaReaderScreen(
         pendingReaderScopePrompt != null -> { pendingReaderScopePrompt = null; true }
         showPanelOnboardingDialog -> { showPanelOnboardingDialog = false; true }
         showPanelModelDownloadDialog -> { showPanelModelDownloadDialog = false; true }
+        showEnhancementDialog -> { showEnhancementDialog = false; true }
         showColorizationDialog -> { showColorizationDialog = false; true }
         showColorCorrectionDialog -> { showColorCorrectionDialog = false; true }
         showChapterDetailsDialog -> { showChapterDetailsDialog = false; true }
@@ -753,6 +846,7 @@ fun MangaReaderScreen(
     }
     LaunchedEffect(
         showColorizationDialog,
+        showEnhancementDialog,
         showChapterListDialog,
         showChapterDetailsDialog,
         showColorCorrectionDialog,
@@ -763,6 +857,7 @@ fun MangaReaderScreen(
     ) {
         if (
             !showColorizationDialog &&
+            !showEnhancementDialog &&
             !showChapterListDialog &&
             !showChapterDetailsDialog &&
             !showColorCorrectionDialog &&
@@ -775,7 +870,7 @@ fun MangaReaderScreen(
         }
     }
      Box(
-        modifier = Modifier.fillMaxSize().clipToBounds().background(bgOption.color)
+        modifier = Modifier.fillMaxSize().clipToBounds().background(effectiveReaderBg)
             .onSizeChanged { readerViewportSize = it }
             .focusRequester(focusRequester).focusable()
             .onPreviewKeyEvent { event ->
@@ -858,6 +953,10 @@ fun MangaReaderScreen(
                         event.key == Key.H -> {
                             showControls = !showControls
                             if (showControls) hudInteractionTick++
+                            true
+                        }
+                        event.key == Key.M && !event.isCtrlPressed && !isTextInputFocused -> {
+                            onSettingsChanged(appSettings.copy(magnifyingGlassEnabled = !appSettings.magnifyingGlassEnabled))
                             true
                         }
                         event.key == Key.MoveHome && pages.isNotEmpty() -> {
@@ -1078,9 +1177,14 @@ fun MangaReaderScreen(
                                 appSettings = appSettings,
                                 contentScale = ContentScale.FillWidth,
                                 colorFilter = activeColorFilter,
-                                overrideImageFile = if (colorizedDisplayEnabled) colorizedFiles[page.id] else null,
+                                overrideImageFile = effectiveOverrideForPage(page),
                                 rotationDegrees = rotationDegrees,
+                                autoCropBorders = appSettings.autoCropBorders,
+                                magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
+                                magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
+                                aspectCacheKey = "${source.name}:${page.id}:${page.url}",
                                 onResolvedImageReady = { resolvedOriginalImageByPage[page.id] = it },
+                                onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                                 modifier = Modifier.fillMaxWidth(effectiveWebtoonWidth)
                             )
                         }
@@ -1162,9 +1266,14 @@ fun MangaReaderScreen(
                             appSettings = appSettings,
                             contentScale = ContentScale.Fit,
                             colorFilter = activeColorFilter,
-                            overrideImageFile = if (colorizedDisplayEnabled) colorizedFiles[page.id] else null,
+                            overrideImageFile = effectiveOverrideForPage(page),
                             rotationDegrees = rotationDegrees,
+                            autoCropBorders = appSettings.autoCropBorders,
+                            magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
+                            magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
+                            aspectCacheKey = "${source.name}:${page.id}:${page.url}",
                             onResolvedImageReady = { resolvedOriginalImageByPage[page.id] = it },
+                            onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                             modifier = Modifier.fillParentMaxHeight().widthIn(min = 500.dp)
                         )
                     }
@@ -1254,6 +1363,10 @@ fun MangaReaderScreen(
                     if (readerMode == ReaderMode.SINGLE) {
                         val activePage = pages.getOrNull(animatedPageIndex)
                         if (activePage != null) {
+                            val isCurrentWide = widePageIndices[animatedPageIndex] == true
+                            val splitHalfParam: Boolean? = if (appSettings.splitWidePages && !isPanelModeActive && isCurrentWide) {
+                                if (animatedPageIndex == currentPageIndex) (isRightToLeft != wideSplitSecondHalf) else isRightToLeft
+                            } else null
                             MangaPageImage(
                                 page = activePage,
                                 source = source,
@@ -1262,10 +1375,19 @@ fun MangaReaderScreen(
                                 appSettings = appSettings,
                                 contentScale = ContentScale.Fit,
                                 colorFilter = activeColorFilter,
-                                overrideImageFile = if (colorizedDisplayEnabled) colorizedFiles[activePage.id] else null,
+                                overrideImageFile = effectiveOverrideForPage(activePage),
                                 rotationDegrees = rotationDegrees,
+                                autoCropBorders = appSettings.autoCropBorders,
+                                splitHalfRight = splitHalfParam,
+                                magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled && !isPanelModeActive,
+                                magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
+                                aspectCacheKey = "${source.name}:${activePage.id}:${activePage.url}",
                                 onResolvedImageReady = { resolvedOriginalImageByPage[activePage.id] = it },
+                                onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                                 onImageDimensionsMeasured = { w, h ->
+                                    if (w > 0 && h > 0 && w > (h * 1.15f)) {
+                                        widePageIndices[animatedPageIndex] = true
+                                    }
                                     if (!userManuallyChangedModeInSession &&
                                         appSettings.autoWebtoonForManhwaManhua &&
                                         readerMode != ReaderMode.WEBTOON &&
@@ -1329,11 +1451,60 @@ fun MangaReaderScreen(
                         }
                     }
                     else {
-                        val firstPage = pages.getOrNull(animatedPageIndex)
-                        if (firstPage != null) {
-                            val secondPage = pages.getOrNull(animatedPageIndex + 1)
-                            val leftPage = if (isRightToLeft) secondPage else firstPage
-                            val rightPage = if (isRightToLeft) firstPage else secondPage
+                        val spreadSlots = remember(
+                            pages.size,
+                            widePageIndices.toMap(),
+                            appSettings.spreadStandaloneCover
+                        ) {
+                            ReaderGeometry.buildDoublePageSlots(
+                                totalPages = pages.size,
+                                widePageIndices = widePageIndices.filterValues { it }.keys,
+                                shiftCoverOffset = appSettings.spreadStandaloneCover
+                            )
+                        }
+                        val slotIdx = ReaderGeometry.findSpreadSlotIndex(spreadSlots, animatedPageIndex)
+                        val slot = spreadSlots.getOrNull(slotIdx)
+                        if (slot != null && slot.indices.size == 1) {
+                            val soloIdx = slot.indices[0]
+                            val soloPage = pages.getOrNull(soloIdx)
+                            if (soloPage != null) {
+                                MangaPageImage(
+                                    page = soloPage,
+                                    source = source,
+                                    refererUrl = manga.publicUrl,
+                                    service = service,
+                                    appSettings = appSettings,
+                                    contentScale = fitMode.contentScale,
+                                    colorFilter = activeColorFilter,
+                                    alignment = Alignment.Center,
+                                    overrideImageFile = effectiveOverrideForPage(soloPage),
+                                    rotationDegrees = rotationDegrees,
+                                    autoCropBorders = appSettings.autoCropBorders,
+                                    magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
+                                    magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
+                                    aspectCacheKey = "${source.name}:${soloPage.id}:${soloPage.url}",
+                                    onResolvedImageReady = { resolvedOriginalImageByPage[soloPage.id] = it },
+                                    onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
+                                    onImageDimensionsMeasured = { w, h ->
+                                        if (w > 0 && h > 0 && w > (h * 1.15f)) {
+                                            widePageIndices[soloIdx] = true
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxSize().graphicsLayer {
+                                        scaleX = zoomScale
+                                        scaleY = zoomScale
+                                        translationX = panOffset.x
+                                        translationY = panOffset.y
+                                    }
+                                )
+                            }
+                        } else if (slot != null && slot.indices.size == 2) {
+                            val firstIdx = slot.indices[0]
+                            val secondIdx = slot.indices[1]
+                            val leftIdx = if (isRightToLeft) secondIdx else firstIdx
+                            val rightIdx = if (isRightToLeft) firstIdx else secondIdx
+                            val leftPage = pages.getOrNull(leftIdx)
+                            val rightPage = pages.getOrNull(rightIdx)
                             Row(
                                 modifier = Modifier.fillMaxSize().graphicsLayer {
                                     scaleX = zoomScale
@@ -1341,7 +1512,10 @@ fun MangaReaderScreen(
                                     translationX = panOffset.x
                                     translationY = panOffset.y
                                 },
-                                horizontalArrangement = Arrangement.Center,
+                                horizontalArrangement = Arrangement.spacedBy(
+                                    appSettings.spreadGutterDp.dp,
+                                    Alignment.CenterHorizontally
+                                ),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 if (leftPage != null) {
@@ -1354,9 +1528,19 @@ fun MangaReaderScreen(
                                         contentScale = fitMode.contentScale,
                                         colorFilter = activeColorFilter,
                                         alignment = Alignment.CenterEnd,
-                                        overrideImageFile = if (colorizedDisplayEnabled) colorizedFiles[leftPage.id] else null,
+                                        overrideImageFile = effectiveOverrideForPage(leftPage),
                                         rotationDegrees = rotationDegrees,
+                                        autoCropBorders = appSettings.autoCropBorders,
+                                        magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
+                                        magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
+                                        aspectCacheKey = "${source.name}:${leftPage.id}:${leftPage.url}",
                                         onResolvedImageReady = { resolvedOriginalImageByPage[leftPage.id] = it },
+                                        onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
+                                        onImageDimensionsMeasured = { w, h ->
+                                            if (w > 0 && h > 0 && w > (h * 1.15f)) {
+                                                widePageIndices[leftIdx] = true
+                                            }
+                                        },
                                         modifier = Modifier.weight(1f).fillMaxHeight()
                                     )
                                 } else {
@@ -1372,9 +1556,19 @@ fun MangaReaderScreen(
                                         contentScale = fitMode.contentScale,
                                         colorFilter = activeColorFilter,
                                         alignment = Alignment.CenterStart,
-                                        overrideImageFile = if (colorizedDisplayEnabled) colorizedFiles[rightPage.id] else null,
+                                        overrideImageFile = effectiveOverrideForPage(rightPage),
                                         rotationDegrees = rotationDegrees,
+                                        autoCropBorders = appSettings.autoCropBorders,
+                                        magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
+                                        magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
+                                        aspectCacheKey = "${source.name}:${rightPage.id}:${rightPage.url}",
                                         onResolvedImageReady = { resolvedOriginalImageByPage[rightPage.id] = it },
+                                        onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
+                                        onImageDimensionsMeasured = { w, h ->
+                                            if (w > 0 && h > 0 && w > (h * 1.15f)) {
+                                                widePageIndices[rightIdx] = true
+                                            }
+                                        },
                                         modifier = Modifier.weight(1f).fillMaxHeight()
                                     )
                                 } else {
@@ -1467,16 +1661,20 @@ fun MangaReaderScreen(
                         hudInteractionTick++
                         isRightToLeft = !isRightToLeft
                     }, label = { Text(if (isRightToLeft) "RTL" else "LTR", maxLines = 1, softWrap = false) })
-                    OutlinedButton(
+                    FilterChip(
+                        selected = appSettings.spreadStandaloneCover,
                         onClick = {
                             hudInteractionTick++
-                            currentPageIndex = if (currentPageIndex == 0 && pages.size > 1) 1
-                            else (currentPageIndex - 1).coerceAtLeast(0)
+                            onSettingsChanged(appSettings.copy(spreadStandaloneCover = !appSettings.spreadStandaloneCover))
                         },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text("Offset", color = Color.White, maxLines = 1, softWrap = false)
-                    }
+                        label = {
+                            Text(
+                                if (appSettings.spreadStandaloneCover) "Cover +1: ON" else "Cover +1: OFF",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    )
                 }
                 FilterChip(
                     selected = isPanelModeActive,
@@ -1511,6 +1709,34 @@ fun MangaReaderScreen(
                     }
                 )
                 val currentHasColor = currentHudPage != null && colorizedFiles[currentHudPage.id] != null
+                val currentHasEnhancement = currentHudPage != null && enhancedFiles[currentHudPage.id] != null
+
+                FilterChip(
+                    selected = appSettings.magnifyingGlassEnabled,
+                    onClick = {
+                        hudInteractionTick++
+                        onSettingsChanged(appSettings.copy(magnifyingGlassEnabled = !appSettings.magnifyingGlassEnabled))
+                    },
+                    label = { Text(if (appSettings.magnifyingGlassEnabled) "Loupe: ON" else "Loupe") }
+                )
+
+                if (enhancementService != null) {
+                    FilterChip(
+                        selected = enhancedFiles.isNotEmpty() && enhancedDisplayEnabled,
+                        onClick = {
+                            hudInteractionTick++
+                            showEnhancementDialog = true
+                        },
+                        label = {
+                            val label = when {
+                                isEnhancingPage -> "Enhancing..."
+                                currentHasEnhancement && enhancedDisplayEnabled -> "Upscaled"
+                                else -> "Enhance"
+                            }
+                            Text(label)
+                        }
+                    )
+                }
 
                 FilterChip(
                     selected = colorizedFiles.isNotEmpty() && colorizedDisplayEnabled,
@@ -1724,9 +1950,13 @@ fun MangaReaderScreen(
                     onClick = {
                         hudInteractionTick++
                         val targetPage = pages.getOrNull(activeAnchorIndex) ?: return@IconButton
-                        val colorFile = if (colorizedDisplayEnabled) colorizedFiles[targetPage.id] else null
+                        val overrideFile = effectiveOverrideForPage(targetPage)
                         val safeTitle = manga.title.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                        val suffix = if (colorFile != null) "colorized" else "page"
+                        val suffix = when {
+                            colorizedDisplayEnabled && colorizedFiles[targetPage.id] != null -> "colorized"
+                            overrideFile != null -> "enhanced"
+                            else -> "page"
+                        }
                         val dialog = FileDialog(null as Frame?, "Download Page (PNG or JPG)", FileDialog.SAVE).apply {
                             file = "${safeTitle}_p${activeAnchorIndex + 1}_$suffix.png"
                         }
@@ -1736,8 +1966,15 @@ fun MangaReaderScreen(
                             val targetFile = if (f.contains(".")) File(d, f) else File(d, "$f.png")
                             scope.launch {
                                 runCatching {
-                                    if (colorFile != null && colorizationService != null) {
-                                        withContext(Dispatchers.IO) { colorizationService.saveImageFileAs(colorFile, targetFile) }
+                                    if (overrideFile != null) {
+                                        if (colorizationService != null) {
+                                            withContext(Dispatchers.IO) { colorizationService.saveImageFileAs(overrideFile, targetFile) }
+                                        } else {
+                                            withContext(Dispatchers.IO) {
+                                                targetFile.parentFile?.mkdirs()
+                                                overrideFile.copyTo(targetFile, overwrite = true)
+                                            }
+                                        }
                                     } else {
                                         val raw = loadPageBytesForColorization(targetPage)
                                         withContext(Dispatchers.IO) {
@@ -1921,7 +2158,15 @@ fun MangaReaderScreen(
                          colorizeStatusMsg = null
                          runCatching { loadPageBytesForColorization(p) }
                              .mapCatching { bytes ->
-                                 colorizationService.colorizePage(pageCacheKey(p), bytes, colorizationSettings, forceReprocess = true).getOrThrow()
+                                 val idx = pages.indexOfFirst { it.id == p.id }
+                                 colorizationService.colorizePage(
+                                     pageKey = pageCacheKey(p),
+                                     imageBytes = bytes,
+                                     settings = colorizationSettings,
+                                     forceReprocess = true,
+                                     chapterId = currentChapter.id,
+                                     pageIndex = idx
+                                 ).getOrThrow()
                              }
                              .onSuccess { res ->
                                  colorizedDisplayEnabled = true
@@ -2033,6 +2278,107 @@ fun MangaReaderScreen(
              )
          }
 
+         if (showEnhancementDialog && enhancementService != null) {
+             val activePage = pages.getOrNull(
+                 when (readerMode) {
+                     ReaderMode.WEBTOON -> webtoonCurrentIndex
+                     ReaderMode.HORIZONTAL_STRIP -> horizontalCurrentIndex
+                     else -> currentPageIndex
+                 }
+             )
+             LaunchedEffect(activePage?.id) {
+                 val p = activePage ?: return@LaunchedEffect
+                 if (resolvedOriginalImageByPage[p.id] == null && !p.url.startsWith("file:", ignoreCase = true)) {
+                     val resolved = runCatching {
+                         withContext(Dispatchers.IO) { service.resolvePageImageUrl(source, p) }
+                     }.getOrNull()
+                     if (!resolved.isNullOrBlank()) {
+                         resolvedOriginalImageByPage[p.id] = resolved
+                     }
+                 }
+             }
+             ReaderEnhancementDialog(
+                 enhancementService = enhancementService,
+                 appSettings = appSettings,
+                 onSettingsChanged = onSettingsChanged,
+                 originalImageData = activePage?.let { resolvedOriginalImageByPage[it.id] ?: it.url },
+                 originalRefererUrl = runCatching { service.getSourceBaseUrl(source) }.getOrDefault(manga.publicUrl),
+                 enhancedImageFile = activePage?.let { enhancedFiles[it.id] },
+                 lastResult = lastEnhancementResult,
+                 isEnhancing = isEnhancingPage,
+                 enhancedDisplayEnabled = enhancedDisplayEnabled,
+                 enhanceStatusMsg = enhanceStatusMsg,
+                 onToggleEnhancedDisplay = { enhancedDisplayEnabled = it },
+                 onEnhanceCurrentPage = {
+                     val p = activePage ?: return@ReaderEnhancementDialog
+                     scope.launch {
+                         isEnhancingPage = true
+                         enhanceStatusMsg = null
+                         runCatching { loadPageBytesForColorization(p) }
+                             .mapCatching { bytes ->
+                                 val modelReady = enhancementService.modelManager.isModelReady(appSettings.enhancementModelId)
+                                 val activeModelId = if (modelReady) appSettings.enhancementModelId else null
+                                 if (activeModelId == null && !appSettings.enhancementDescreenEnabled) {
+                                     error("Download an AI upscaling model or enable Halftone Descreening first.")
+                                 }
+                                 enhancementService.enhancePage(
+                                     pageKey = pageCacheKey(p),
+                                     imageBytes = bytes,
+                                     modelId = activeModelId,
+                                     descreen = appSettings.enhancementDescreenEnabled,
+                                     cpuThreads = appSettings.colorizationCpuThreads,
+                                     preferDirectMl = appSettings.colorizationPreferGpu
+                                 ).getOrThrow()
+                             }
+                             .onSuccess { res ->
+                                 enhancedDisplayEnabled = true
+                                 enhancedFiles[p.id] = res.outputFile
+                                 lastEnhancementResult = res
+                                 if (!appSettings.enhancementUpscaleEnabled) {
+                                     onSettingsChanged(appSettings.copy(enhancementUpscaleEnabled = true))
+                                 }
+                             }
+                             .onFailure { err ->
+                                 enhanceStatusMsg = "Enhance failed: ${err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName}"
+                             }
+                         isEnhancingPage = false
+                     }
+                 },
+                 onSaveEnhancedPage = {
+                     val p = activePage ?: return@ReaderEnhancementDialog
+                     val srcFile = enhancedFiles[p.id] ?: return@ReaderEnhancementDialog
+                     val safeTitle = manga.title.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                     val dialog = FileDialog(null as Frame?, "Download Enhanced Page (PNG)", FileDialog.SAVE).apply {
+                         file = "${safeTitle}_p${activeAnchorIndex + 1}_enhanced.png"
+                     }
+                     dialog.isVisible = true
+                     val d = dialog.directory; val f = dialog.file
+                     if (d != null && f != null) {
+                         val target = if (f.contains(".")) File(d, f) else File(d, "$f.png")
+                         scope.launch {
+                             runCatching {
+                                 withContext(Dispatchers.IO) {
+                                     target.parentFile?.mkdirs()
+                                     srcFile.copyTo(target, overwrite = true)
+                                 }
+                             }.onFailure { err ->
+                                 enhanceStatusMsg = "Save failed: ${err.message}"
+                             }
+                         }
+                     }
+                 },
+                 onClearEnhancedPage = {
+                     val p = activePage ?: return@ReaderEnhancementDialog
+                     val removedFile = enhancedFiles.remove(p.id)
+                     removedFile?.delete()
+                 },
+                 onDismiss = {
+                     showEnhancementDialog = false
+                     hudInteractionTick++
+                 }
+             )
+         }
+
          if (showPanelOnboardingDialog) {
              AlertDialog(
                  onDismissRequest = {
@@ -2134,6 +2480,10 @@ fun MangaReaderScreen(
                 webtoonWidthPercent = webtoonWidthPercent,
                 autoScrollEnabled = autoScrollEnabled,
                 autoScrollSpeed = autoScrollSpeed,
+                spreadStandaloneCover = appSettings.spreadStandaloneCover,
+                splitWidePages = appSettings.splitWidePages,
+                autoCropBorders = appSettings.autoCropBorders,
+                magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
                 onSelectMode = { newMode, rtl ->
                     userManuallyChangedModeInSession = true
                     isAutoDetectedWebtoon = false
@@ -2160,6 +2510,18 @@ fun MangaReaderScreen(
                     autoScrollEnabled = !autoScrollEnabled
                 },
                 onAutoScrollSpeedChange = { autoScrollSpeed = it },
+                onToggleSpreadStandaloneCover = {
+                    onSettingsChanged(appSettings.copy(spreadStandaloneCover = !appSettings.spreadStandaloneCover))
+                },
+                onToggleSplitWidePages = {
+                    onSettingsChanged(appSettings.copy(splitWidePages = !appSettings.splitWidePages))
+                },
+                onToggleAutoCropBorders = {
+                    onSettingsChanged(appSettings.copy(autoCropBorders = !appSettings.autoCropBorders))
+                },
+                onToggleMagnifyingGlass = {
+                    onSettingsChanged(appSettings.copy(magnifyingGlassEnabled = !appSettings.magnifyingGlassEnabled))
+                },
                 onOpenChapterDetails = {
                     showChapterDetailsDialog = true
                 },

@@ -316,6 +316,30 @@ data class AppSettings(
     val colorizationPreserveLineArt: Boolean = true,
     val colorizationAutoDownloaded: Boolean = false,
     val panelOnboardingSeen: Boolean = false,
+    // Reader Spreads, Border Crop, Loupe & Image Enhancement
+    val spreadStandaloneCover: Boolean = true,
+    val spreadGutterDp: Int = 6,
+    val splitWidePages: Boolean = false,
+    val autoCropBorders: Boolean = false,
+    val magnifyingGlassEnabled: Boolean = false,
+    val magnifyingGlassZoom: Float = 2.6f,
+    val enhancementModelId: String = "realesrgan_anime_4x",
+    val enhancementDescreenEnabled: Boolean = false,
+    val enhancementUpscaleEnabled: Boolean = false,
+    // FlareSolverr Cloudflare Bypass
+    val flareSolverrEnabled: Boolean = false,
+    val flareSolverrUrl: String = "http://localhost:8191/v1",
+    // Expanded Trackers (MyAnimeList, Kitsu, MangaUpdates)
+    val malClientId: String = "",
+    val malAccessToken: String = "",
+    val malRefreshToken: String = "",
+    val malExpiresAt: Long = 0L,
+    val malUsername: String = "",
+    val kitsuAccessToken: String = "",
+    val kitsuRefreshToken: String = "",
+    val kitsuUsername: String = "",
+    val mangaUpdatesSessionToken: String = "",
+    val mangaUpdatesUsername: String = "",
     // Android Companion Pairing & LAN Sync
     val companionDeviceId: String = "",
     val companionDeviceName: String = "",
@@ -453,13 +477,16 @@ class UserDataStore(
         encodeDefaults = true
     }
 
-    // Active save file stored in C:\Users\<YourName>\.kotatsu-desktop\userdata.json
+    // Active SQLite store (`kotatsu.db`), automatically migrating legacy `userdata.json` on first open
     private val dataFile = File(appDir, "userdata.json")
+    private val sqliteBackend = SqliteUserDataBackend(appDir, json)
 
-    private var currentData: KotatsuBackupData = loadFromDisk()
+    private var lastPersistedData: KotatsuBackupData = KotatsuBackupData()
+    private var currentData: KotatsuBackupData = loadInitialData()
 
     fun getSettings(): AppSettings = currentData.settings
 
+    @Synchronized
     fun updateSettings(newSettings: AppSettings) {
         currentData = currentData.copy(settings = newSettings)
         saveToDisk()
@@ -477,9 +504,32 @@ class UserDataStore(
         saveToDisk()
     }
 
-    fun getStoragePath(): String = dataFile.absolutePath
+    fun getStoragePath(): String = sqliteBackend.dbFile.absolutePath
 
-    private fun loadFromDisk(): KotatsuBackupData {
+    fun getDatabaseSizeBytes(): Long =
+        listOf(
+            sqliteBackend.dbFile,
+            File(appDir, "kotatsu.db-wal"),
+            File(appDir, "kotatsu.db-shm")
+        ).filter { it.exists() }.sumOf { it.length() }
+
+    private fun loadInitialData(): KotatsuBackupData {
+        val loaded = if (sqliteBackend.isInitialized()) {
+            runCatching { sqliteBackend.loadAll() }.getOrNull()
+        } else {
+            null
+        }
+        if (loaded != null) {
+            lastPersistedData = loaded
+            return loaded
+        }
+        val legacy = loadLegacyJsonFromDisk()
+        runCatching { sqliteBackend.writeAll(legacy) }
+        lastPersistedData = legacy
+        return legacy
+    }
+
+    private fun loadLegacyJsonFromDisk(): KotatsuBackupData {
         if (!dataFile.exists()) {
             val backupFile = File(appDir, "userdata.json.bak")
             if (backupFile.exists()) {
@@ -503,31 +553,15 @@ class UserDataStore(
 
     @Synchronized
     private fun saveToDisk() {
+        val prev = lastPersistedData
+        val next = currentData
         runCatching {
-            val serialized = json.encodeToString(currentData)
-            val tmpFile = File(appDir, "userdata.json.tmp")
-            val bakFile = File(appDir, "userdata.json.bak")
-            tmpFile.writeText(serialized)
-            if (dataFile.exists()) {
-                runCatching { dataFile.copyTo(bakFile, overwrite = true) }
-            }
-            runCatching {
-                java.nio.file.Files.move(
-                    tmpFile.toPath(),
-                    dataFile.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE
-                )
-            }.getOrElse {
-                java.nio.file.Files.move(
-                    tmpFile.toPath(),
-                    dataFile.toPath(),
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING
-                )
-            }
-        }.onFailure {
-            runCatching { dataFile.writeText(json.encodeToString(currentData)) }
-                .onFailure { err -> err.printStackTrace() }
+            sqliteBackend.persistDelta(prev, next)
+            lastPersistedData = next
+        }.onFailure { err ->
+            err.printStackTrace()
+            // Emergency JSON fallback only if SQLite write encounters an unexpected disk error
+            runCatching { dataFile.writeText(json.encodeToString(next)) }
         }
     }
 
@@ -626,8 +660,7 @@ class UserDataStore(
             }
         }
 
-        currentData = KotatsuBackupData(
-            version = 1,
+        currentData = currentData.copy(
             exportedAt = System.currentTimeMillis(),
             favorites = mergedFavoritesMap.values.toList(),
             history = mergedHistoryMap.values.toList()
@@ -1117,6 +1150,7 @@ class UserDataStore(
     }
 
     @OptIn(DirectParsersAccess::class)
+    @Synchronized
     fun migrateMangaSource(
         oldMangaId: Long,
         newManga: Manga,
@@ -1149,7 +1183,7 @@ class UserDataStore(
             currentData.history
         }
 
-        // 3. Migrate Tracker Bindings (AniList / MangaBaka)
+        // 3. Migrate Tracker Bindings & Per-Manga Reader Settings
         val oldTrackers = currentData.trackedManga[oldMangaId]
         val updatedTrackers = if (!oldTrackers.isNullOrEmpty()) {
             (currentData.trackedManga - oldMangaId) + (newManga.id to oldTrackers)
@@ -1157,12 +1191,51 @@ class UserDataStore(
             currentData.trackedManga
         }
 
+        val oldReaderPrefs = currentData.perMangaReaderSettings[oldMangaId]
+        val updatedReaderPrefs = if (oldReaderPrefs != null) {
+            (currentData.perMangaReaderSettings - oldMangaId) + (newManga.id to oldReaderPrefs)
+        } else {
+            currentData.perMangaReaderSettings
+        }
+
+        val updatedBookmarks = currentData.bookmarks.map { bm ->
+            if (bm.mangaId == oldMangaId) {
+                bm.copy(mangaId = newManga.id, mangaTitle = newManga.title, sourceName = newSource.name)
+            } else bm
+        }
+
         currentData = currentData.copy(
             favorites = updatedFavorites,
             history = updatedHistory,
-            trackedManga = updatedTrackers
+            trackedManga = updatedTrackers,
+            perMangaReaderSettings = updatedReaderPrefs,
+            bookmarks = updatedBookmarks
         )
         saveToDisk()
+    }
+
+    /** Returns counts of Favorites + unique History entries grouped by `sourceName`. */
+    @Synchronized
+    fun getLibrarySourceCounts(): Map<String, Int> {
+        val seenBySource = LinkedHashMap<String, MutableSet<Long>>()
+        currentData.favorites.forEach { fav ->
+            seenBySource.getOrPut(fav.sourceName) { LinkedHashSet() }.add(fav.id)
+        }
+        currentData.history.forEach { hist ->
+            seenBySource.getOrPut(hist.manga.sourceName) { LinkedHashSet() }.add(hist.manga.id)
+        }
+        return seenBySource.mapValues { it.value.size }
+    }
+
+    /** Returns distinct SavedManga items (favorites first, then history) belonging to [sourceName]. */
+    @Synchronized
+    fun getLibraryEntriesForSource(sourceName: String): List<SavedManga> {
+        val byId = LinkedHashMap<Long, SavedManga>()
+        currentData.favorites.filter { it.sourceName == sourceName }.forEach { byId[it.id] = it }
+        currentData.history.map { it.manga }.filter { it.sourceName == sourceName }.forEach { m ->
+            if (m.id !in byId) byId[m.id] = m
+        }
+        return byId.values.toList()
     }
 
     fun getNewChaptersCount(mangaId: Long): Int {

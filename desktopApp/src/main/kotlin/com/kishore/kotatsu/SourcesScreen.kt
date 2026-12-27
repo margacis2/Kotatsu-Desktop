@@ -1,6 +1,7 @@
 package com.kishore.kotatsu
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -11,11 +12,20 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.koitharu.kotatsu.parsers.DirectParsersAccess
+import org.koitharu.kotatsu.parsers.model.Manga
 import org.koitharu.kotatsu.parsers.model.MangaParserSource
 
 @OptIn(DirectParsersAccess::class)
@@ -24,7 +34,9 @@ internal fun SourcesScreen(
     service: MangaService,
     appSettings: AppSettings,
     onSettingsChanged: (AppSettings) -> Unit,
-    onOpenSource: (MangaParserSource) -> Unit
+    onOpenSource: (MangaParserSource) -> Unit,
+    userStore: UserDataStore? = null,
+    onDataChanged: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
@@ -33,6 +45,7 @@ internal fun SourcesScreen(
     var healthMap by remember { mutableStateOf(service.getSourceHealthSnapshot()) }
     var checkingSourceName by remember { mutableStateOf<String?>(null) }
     var isBatchChecking by remember { mutableStateOf(false) }
+    var showBulkMigrateDialog by remember { mutableStateOf(false) }
 
     val allSources = remember(languageFilter, appSettings.hideNsfw) {
         service.getFilteredSources(language = languageFilter, hideNsfw = appSettings.hideNsfw)
@@ -66,6 +79,16 @@ internal fun SourcesScreen(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (userStore != null) {
+                    FilledTonalButton(
+                        onClick = { showBulkMigrateDialog = true },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.SwapHoriz, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Bulk Migrate")
+                    }
+                }
                 OutlinedButton(
                     enabled = !isBatchChecking && filteredSources.isNotEmpty(),
                     onClick = {
@@ -237,4 +260,274 @@ internal fun SourcesScreen(
             }
         }
     }
+
+    if (showBulkMigrateDialog && userStore != null) {
+        BulkSourceMigrationDialog(
+            userStore = userStore,
+            service = service,
+            appSettings = appSettings,
+            candidateSources = allSources,
+            onDataChanged = onDataChanged,
+            onDismiss = { showBulkMigrateDialog = false }
+        )
+    }
+}
+
+@OptIn(DirectParsersAccess::class)
+@Composable
+private fun BulkSourceMigrationDialog(
+    userStore: UserDataStore,
+    service: MangaService,
+    appSettings: AppSettings,
+    candidateSources: List<MangaParserSource>,
+    onDataChanged: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var refreshTick by remember { mutableStateOf(0) }
+    val sourceCounts = remember(refreshTick) {
+        userStore.getLibrarySourceCounts()
+            .filterKeys { !it.equals("LOCAL_IMPORT", ignoreCase = true) }
+            .entries
+            .sortedByDescending { it.value }
+    }
+    var selectedOldSourceName by remember(sourceCounts) {
+        mutableStateOf(sourceCounts.firstOrNull()?.key)
+    }
+    var selectedTargetSource by remember {
+        mutableStateOf(
+            candidateSources.firstOrNull {
+                (appSettings.enableAllSources || it.name !in appSettings.disabledSourceNames) &&
+                    it.name != selectedOldSourceName
+            } ?: candidateSources.firstOrNull()
+        )
+    }
+    var showTargetPicker by remember { mutableStateOf(false) }
+    var targetSearch by remember { mutableStateOf("") }
+
+    val sourceEntries = remember(selectedOldSourceName, refreshTick) {
+        selectedOldSourceName?.let { userStore.getLibraryEntriesForSource(it) }.orEmpty()
+    }
+    val matches = remember(selectedOldSourceName, selectedTargetSource?.name, refreshTick) {
+        mutableStateMapOf<Long, Pair<Manga, MangaParserSource>?>()
+    }
+    val checkedIds = remember(selectedOldSourceName, selectedTargetSource?.name, refreshTick) {
+        mutableStateMapOf<Long, Boolean>()
+    }
+    var isMatching by remember { mutableStateOf(false) }
+    var matchProgress by remember { mutableStateOf(0) }
+    var isMigrating by remember { mutableStateOf(false) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    fun norm(s: String): String = s.lowercase().replace(Regex("[^a-z0-9]"), "")
+
+    AlertDialog(
+        onDismissRequest = { if (!isMigrating) onDismiss() },
+        modifier = Modifier.widthIn(min = 660.dp, max = 860.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.SwapHoriz, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Column {
+                    Text("Bulk Source Migration", fontWeight = FontWeight.Bold)
+                    Text(
+                        "Transfer library favorites, history, bookmarks & reader settings from an old/broken source to a working source",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (sourceCounts.isEmpty()) {
+                    Text("No online manga entries found in your library to migrate.")
+                } else {
+                    Text("1. Source to migrate FROM:", style = MaterialTheme.typography.labelLarge)
+                    LazyColumn(modifier = Modifier.heightIn(max = 96.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(sourceCounts, key = { it.key }) { (srcName, count) ->
+                            val selected = srcName == selectedOldSourceName
+                            val display = MangaParserSource.entries.find { it.name == srcName }?.title ?: srcName
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).clickable(enabled = !isMatching && !isMigrating) {
+                                    selectedOldSourceName = srcName
+                                    statusBanner = null
+                                }
+                            ) {
+                                Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(display, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                                    Text("$count series", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("2. Target source:", style = MaterialTheme.typography.labelLarge)
+                        Box {
+                            OutlinedButton(
+                                enabled = !isMatching && !isMigrating,
+                                onClick = { showTargetPicker = true }
+                            ) {
+                                Text(selectedTargetSource?.title ?: "Select target source")
+                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.Rounded.ArrowDropDown, null)
+                            }
+                            DropdownMenu(
+                                expanded = showTargetPicker,
+                                onDismissRequest = { showTargetPicker = false },
+                                modifier = Modifier.width(300.dp).heightIn(max = 320.dp)
+                            ) {
+                                Box(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                                    OutlinedTextField(
+                                        value = targetSearch,
+                                        onValueChange = { targetSearch = it },
+                                        placeholder = { Text("Filter source...") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                val picks = candidateSources.filter {
+                                    it.name != selectedOldSourceName &&
+                                        (targetSearch.isBlank() || it.title.contains(targetSearch, ignoreCase = true))
+                                }.take(35)
+                                picks.forEach { src ->
+                                    DropdownMenuItem(
+                                        text = { Text("${src.title} (${src.locale.uppercase()})") },
+                                        onClick = {
+                                            selectedTargetSource = src
+                                            showTargetPicker = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.weight(1f))
+
+                        Button(
+                            enabled = !isMatching && !isMigrating && sourceEntries.isNotEmpty() && selectedTargetSource != null,
+                            onClick = {
+                                val tgt = selectedTargetSource ?: return@Button
+                                scope.launch {
+                                    isMatching = true
+                                    matchProgress = 0
+                                    statusBanner = null
+                                    val sem = Semaphore(3)
+                                    coroutineScope {
+                                        sourceEntries.map { entry ->
+                                            async {
+                                                sem.withPermit {
+                                                    val found = runCatching {
+                                                        service.searchManga(
+                                                            source = tgt,
+                                                            query = entry.title,
+                                                            hideNsfw = appSettings.hideNsfw,
+                                                            offset = 0
+                                                        )
+                                                    }.getOrDefault(emptyList())
+                                                    val targetNorm = norm(entry.title)
+                                                    val best = found.firstOrNull { norm(it.title) == targetNorm }
+                                                        ?: found.firstOrNull {
+                                                            val fn = norm(it.title)
+                                                            fn.isNotEmpty() && targetNorm.isNotEmpty() &&
+                                                                (fn.contains(targetNorm) || targetNorm.contains(fn))
+                                                        }
+                                                        ?: found.firstOrNull()
+                                                    matches[entry.id] = best?.let { it to tgt }
+                                                    checkedIds[entry.id] = (best != null)
+                                                    matchProgress++
+                                                }
+                                            }
+                                        }.awaitAll()
+                                    }
+                                    val hitCount = matches.values.count { it != null }
+                                    statusBanner = "Matched $hitCount of ${sourceEntries.size} series on ${tgt.title}."
+                                    isMatching = false
+                                }
+                            }
+                        ) {
+                            Text(if (isMatching) "Searching ($matchProgress/${sourceEntries.size})..." else "Find Matches (${sourceEntries.size})")
+                        }
+                    }
+
+                    statusBanner?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+
+                    LazyColumn(modifier = Modifier.weight(1f, fill = false).heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(sourceEntries, key = { it.id }) { entry ->
+                            val match = matches[entry.id]
+                            val checked = checkedIds[entry.id] == true && match != null
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        enabled = match != null && !isMigrating,
+                                        onCheckedChange = { checkedIds[entry.id] = it }
+                                    )
+                                    AsyncImage(
+                                        model = match?.first?.coverUrl ?: entry.coverUrl,
+                                        contentDescription = entry.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.size(34.dp, 48.dp).clip(RoundedCornerShape(4.dp))
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(entry.title, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        val detail = when {
+                                            match != null -> "→ ${match.first.title} (${match.second.title})"
+                                            entry.id in matches -> "No match found on ${selectedTargetSource?.title}"
+                                            else -> "Pending search"
+                                        }
+                                        Text(
+                                            detail,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (match != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val readyCount = sourceEntries.count { checkedIds[it.id] == true && matches[it.id] != null }
+            Button(
+                enabled = readyCount > 0 && !isMigrating && !isMatching,
+                onClick = {
+                    isMigrating = true
+                    var migrated = 0
+                    sourceEntries.forEach { entry ->
+                        val pair = matches[entry.id]
+                        if (checkedIds[entry.id] == true && pair != null) {
+                            userStore.migrateMangaSource(entry.id, pair.first, pair.second)
+                            migrated++
+                        }
+                    }
+                    onDataChanged()
+                    refreshTick++
+                    isMigrating = false
+                    statusBanner = "Migrated $migrated series cleanly (history, bookmarks, categories & reader prefs preserved)."
+                }
+            ) {
+                Text(if (isMigrating) "Migrating..." else "Migrate Selected ($readyCount)")
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !isMigrating, onClick = onDismiss) { Text("Close") }
+        }
+    )
 }

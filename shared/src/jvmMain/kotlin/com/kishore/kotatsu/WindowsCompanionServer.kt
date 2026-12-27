@@ -2,9 +2,7 @@ package com.kishore.kotatsu
 
 import com.kishore.kotatsu.companion.core.*
 import com.sun.net.httpserver.HttpExchange
-import com.sun.net.httpserver.HttpsConfigurator
-import com.sun.net.httpserver.HttpsParameters
-import com.sun.net.httpserver.HttpsServer
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,7 +13,10 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.net.*
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 
 enum class DesktopTransferDirection {
     WINDOWS_TO_ANDROID,
@@ -91,7 +92,13 @@ class WindowsCompanionServer(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var httpsServer: HttpsServer? = null
+    private var httpBackend: HttpServer? = null
+    private var tlsServerSocket: SSLServerSocket? = null
+    private var tlsAcceptJob: Job? = null
+    private var bridgeExecutor: ExecutorService? = null
+    @Volatile
+    private var publicPort: Int = 0
+    private val loopbackRemoteIps = ConcurrentHashMap<Int, String>()
     private var udpSocket: DatagramSocket? = null
     private var udpJob: Job? = null
 
@@ -115,7 +122,7 @@ class WindowsCompanionServer(
 
     @Synchronized
     fun start(preferredPort: Int = userStore.getSettings().companionPort) {
-        if (httpsServer != null) {
+        if (tlsServerSocket != null && httpBackend != null) {
             refreshUiState()
             return
         }
@@ -125,31 +132,50 @@ class WindowsCompanionServer(
             tlsIdentity = identity
             val sslContext = identity.buildServerSslContext()
 
-            var boundServer: HttpsServer? = null
+            val backend = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 64)
+            backend.executor = Executors.newCachedThreadPool()
+            registerContexts(backend, pcName, identity)
+            backend.start()
+            val backendPort = backend.address.port
+
+            val ssf = sslContext.serverSocketFactory
+            var boundSslSocket: SSLServerSocket? = null
             var boundPort = preferredPort.coerceIn(1024, 65000)
             for (candidate in boundPort..(boundPort + 10)) {
                 val attempt = runCatching {
-                    HttpsServer.create(InetSocketAddress("0.0.0.0", candidate), 32)
+                    (ssf.createServerSocket() as SSLServerSocket).apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress("0.0.0.0", candidate), 64)
+                    }
                 }
                 if (attempt.isSuccess) {
-                    boundServer = attempt.getOrThrow()
+                    boundSslSocket = attempt.getOrThrow()
                     boundPort = candidate
                     break
                 }
             }
-            val srv = boundServer ?: error("No available local port in range $boundPort..${boundPort + 10}")
-            srv.httpsConfigurator = object : HttpsConfigurator(sslContext) {
-                override fun configure(params: HttpsParameters) {
-                    val sslParams = sslContext.defaultSSLParameters
-                    params.cipherSuites = sslParams.cipherSuites
-                    params.protocols = sslParams.protocols
-                    params.setSSLParameters(sslParams)
-                }
+            val srvSocket = boundSslSocket ?: run {
+                runCatching { backend.stop(0) }
+                error("No available local port in range $boundPort..${boundPort + 10}")
             }
-            srv.executor = Executors.newCachedThreadPool()
-            registerContexts(srv, pcName, identity)
-            srv.start()
-            httpsServer = srv
+            srvSocket.useClientMode = false
+            srvSocket.needClientAuth = false
+            val preferredProtocols = sslContext.supportedSSLParameters.protocols
+                ?.filter { it == "TLSv1.3" || it == "TLSv1.2" }
+                ?.toTypedArray()
+            if (!preferredProtocols.isNullOrEmpty()) {
+                srvSocket.enabledProtocols = preferredProtocols
+            }
+
+            val executor = Executors.newCachedThreadPool()
+            httpBackend = backend
+            tlsServerSocket = srvSocket
+            bridgeExecutor = executor
+            publicPort = boundPort
+
+            // Terminate TLS on SSLServerSocket and relay bytes to 127.0.0.1 HttpServer so
+            // jdk.httpserver's SSLStreams never stalls on Windows reverse-DNS (getHostByAddr).
+            startTlsRelayAcceptLoop(srvSocket, backendPort, executor)
 
             generateNewPairingCodeInternal(boundPort)
             startUdpDiscoveryResponder(pcName, boundPort, identity.sha256Fingerprint)
@@ -171,14 +197,22 @@ class WindowsCompanionServer(
         udpJob = null
         runCatching { udpSocket?.close() }
         udpSocket = null
-        runCatching { httpsServer?.stop(0) }
-        httpsServer = null
+        runCatching { tlsAcceptJob?.cancel() }
+        tlsAcceptJob = null
+        runCatching { tlsServerSocket?.close() }
+        tlsServerSocket = null
+        runCatching { httpBackend?.stop(0) }
+        httpBackend = null
+        runCatching { bridgeExecutor?.shutdownNow() }
+        bridgeExecutor = null
+        publicPort = 0
+        loopbackRemoteIps.clear()
         _uiState.value = _uiState.value.copy(isRunning = false)
     }
 
     @Synchronized
     fun regeneratePairingCode() {
-        val port = httpsServer?.address?.port ?: userStore.getSettings().companionPort
+        val port = publicPort.takeIf { it > 0 } ?: userStore.getSettings().companionPort
         generateNewPairingCodeInternal(port)
         failedPairAttempts = 0
         pairLockoutUntilMs = 0L
@@ -190,8 +224,8 @@ class WindowsCompanionServer(
         if (clean.isBlank()) return
         val current = userStore.getSettings()
         userStore.updateSettings(current.copy(companionDeviceName = clean))
-        val port = httpsServer?.address?.port ?: current.companionPort
-        if (httpsServer != null) {
+        val port = publicPort.takeIf { it > 0 } ?: current.companionPort
+        if (tlsServerSocket != null) {
             generateNewPairingCodeInternal(port)
         }
         refreshUiState()
@@ -351,7 +385,7 @@ class WindowsCompanionServer(
         refreshUiState()
     }
 
-    private fun registerContexts(srv: HttpsServer, pcName: String, identity: CompanionCrypto.TlsIdentity) {
+    private fun registerContexts(srv: HttpServer, pcName: String, identity: CompanionCrypto.TlsIdentity) {
         // 1. Pairing exchange (unauthenticated only with valid expiring code)
         srv.createContext("/api/v1/pair") { ex ->
             runCatching {
@@ -402,7 +436,7 @@ class WindowsCompanionServer(
                     "android-" + CompanionCrypto.generateSecureTokenHex(8)
                 }
                 val bearerToken = CompanionCrypto.generateSecureTokenHex(32)
-                val remoteAddr = ex.remoteAddress?.address?.hostAddress
+                val remoteAddr = resolveRemoteIp(ex)
                 val deviceInfo = PairedDeviceInfo(
                     deviceId = deviceId,
                     deviceName = req.deviceName.trim().take(64).ifBlank { "Android Device" },
@@ -414,7 +448,7 @@ class WindowsCompanionServer(
                 )
                 userStore.registerPairedDevice(deviceInfo, bearerToken)
                 // Consume current code and auto-generate a fresh one so replay fails
-                generateNewPairingCodeInternal(srv.address.port)
+                generateNewPairingCodeInternal(publicPort.takeIf { it > 0 } ?: userStore.getSettings().companionPort)
                 refreshUiState()
 
                 val okResp = PairExchangeResponse(
@@ -441,9 +475,16 @@ class WindowsCompanionServer(
                 favoritesCount = userStore.getFavorites().size,
                 historyCount = userStore.getHistory().size,
                 downloadedMangaCount = downloadManager.getAllDownloadedManga(userStore).size,
-                pendingOutgoingCount = pendingForDevice
+                pendingOutgoingCount = pendingForDevice,
+                theme = resolveCurrentThemeDto()
             )
             sendJson(ex, 200, json.encodeToString(dto))
+        }
+
+        // 2b. Synchronized Windows theme configuration
+        srv.createContext("/api/v1/theme") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            sendJson(ex, 200, json.encodeToString(resolveCurrentThemeDto()))
         }
 
         // 3. Catalog of downloadable / imported manga & chapters on Windows
@@ -879,6 +920,96 @@ class WindowsCompanionServer(
         }
     }
 
+    private fun resolveRemoteIp(ex: HttpExchange): String? {
+        val remote = ex.remoteAddress ?: return null
+        return loopbackRemoteIps[remote.port] ?: remote.address?.hostAddress
+    }
+
+    private fun startTlsRelayAcceptLoop(
+        srvSocket: SSLServerSocket,
+        backendPort: Int,
+        executor: ExecutorService
+    ) {
+        tlsAcceptJob?.cancel()
+        tlsAcceptJob = serverScope.launch {
+            while (isActive && !srvSocket.isClosed) {
+                val client = try {
+                    srvSocket.accept() as SSLSocket
+                } catch (_: Throwable) {
+                    if (srvSocket.isClosed || !isActive) break
+                    continue
+                }
+                runCatching {
+                    executor.execute {
+                        relayTlsConnection(client, backendPort, executor)
+                    }
+                }.onFailure {
+                    runCatching { client.close() }
+                }
+            }
+        }
+    }
+
+    private fun relayTlsConnection(
+        client: SSLSocket,
+        backendPort: Int,
+        executor: ExecutorService
+    ) {
+        var backend: Socket? = null
+        var localBridgePort = -1
+        var upFuture: java.util.concurrent.Future<*>? = null
+        try {
+            client.soTimeout = 15_000
+            client.startHandshake()
+            client.soTimeout = 120_000
+
+            val clientIp = client.inetAddress?.hostAddress
+            backend = Socket().apply {
+                tcpNoDelay = true
+                bind(InetSocketAddress("127.0.0.1", 0))
+            }
+            localBridgePort = backend.localPort
+            if (!clientIp.isNullOrBlank() && localBridgePort > 0) {
+                loopbackRemoteIps[localBridgePort] = clientIp
+            }
+            backend.connect(InetSocketAddress("127.0.0.1", backendPort), 5_000)
+
+            val cIn = client.inputStream
+            val cOut = client.outputStream
+            val bIn = backend.getInputStream()
+            val bOut = backend.getOutputStream()
+
+            upFuture = executor.submit {
+                runCatching {
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = cIn.read(buf)
+                        if (n <= 0) break
+                        bOut.write(buf, 0, n)
+                        bOut.flush()
+                    }
+                    runCatching { backend.shutdownOutput() }
+                }
+            }
+
+            runCatching {
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = bIn.read(buf)
+                    if (n <= 0) break
+                    cOut.write(buf, 0, n)
+                    cOut.flush()
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            if (localBridgePort > 0) loopbackRemoteIps.remove(localBridgePort)
+            runCatching { backend?.close() }
+            runCatching { client.close() }
+            runCatching { upFuture?.cancel(true) }
+        }
+    }
+
     private fun requireAuthenticatedDevice(ex: HttpExchange): PairedDeviceInfo? {
         val auth = ex.requestHeaders.getFirst("Authorization").orEmpty()
         val token = auth.removePrefix("Bearer ").trim()
@@ -887,7 +1018,7 @@ class WindowsCompanionServer(
             sendJson(ex, 401, """{"error":"Unauthorized or revoked device token"}""")
             return null
         }
-        val remoteIp = ex.remoteAddress?.address?.hostAddress
+        val remoteIp = resolveRemoteIp(ex)
         userStore.touchPairedDevice(device.deviceId, remoteIp)
         return device
     }
@@ -925,7 +1056,7 @@ class WindowsCompanionServer(
         lastSyncAtOverride: Long? = null
     ) {
         val (pcId, pcName) = userStore.ensureCompanionDeviceIdentity()
-        val port = portOverride ?: httpsServer?.address?.port ?: userStore.getSettings().companionPort
+        val port = portOverride ?: publicPort.takeIf { it > 0 } ?: userStore.getSettings().companionPort
         val ips = detectLanIpv4Addresses()
         val fp = tlsIdentity?.sha256Fingerprint ?: _uiState.value.certFingerprint
         val qrUri = if (currentPairingCode.isNotBlank() && fp.isNotBlank()) {
@@ -940,7 +1071,7 @@ class WindowsCompanionServer(
         } else ""
 
         _uiState.value = _uiState.value.copy(
-            isRunning = httpsServer != null,
+            isRunning = tlsServerSocket != null && httpBackend != null,
             pcDeviceId = pcIdOverride ?: pcId,
             pcName = pcNameOverride ?: pcName,
             hostIps = ips,
@@ -962,9 +1093,11 @@ class WindowsCompanionServer(
         runCatching { udpSocket?.close() }
         udpJob = serverScope.launch {
             runCatching {
-                val sock = DatagramSocket(DEFAULT_DISCOVERY_UDP_PORT, InetAddress.getByName("0.0.0.0")).apply {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
                     broadcast = true
                     soTimeout = 1500
+                    bind(InetSocketAddress("0.0.0.0", DEFAULT_DISCOVERY_UDP_PORT))
                 }
                 udpSocket = sock
                 val buf = ByteArray(512)
@@ -993,6 +1126,46 @@ class WindowsCompanionServer(
         }
     }
 
+    private fun resolveCurrentThemeDto(): CompanionThemeDto {
+        val s = userStore.getSettings()
+        val sysDark = isWindowsSystemDarkMode()
+        val effectiveMode = if (s.appThemeMode == "SYSTEM") {
+            if (sysDark) "DARK" else "LIGHT"
+        } else {
+            s.appThemeMode
+        }
+        val (bgHex, surfaceHex, cardHex) = when (effectiveMode) {
+            "LIGHT" -> Triple(0xFFF6F7F9L, 0xFFF0F2F5L, 0xFFE9ECF0L)
+            "AMOLED" -> Triple(0xFF000000L, 0xFF050505L, 0xFF0A0A0AL)
+            "MIDNIGHT_BLUE" -> Triple(0xFF0B132BL, 0xFF111A36L, 0xFF1C2541L)
+            "SAKURA" -> Triple(0xFF1A1016L, 0xFF20131BL, 0xFF281922L)
+            "CUSTOM" -> Triple(s.customBackgroundColor, s.customBackgroundColor, s.customCardColor)
+            else -> Triple(0xFF14161AL, 0xFF191C22L, 0xFF1F232BL)
+        }
+        val primaryHex = if (effectiveMode == "CUSTOM") s.customPrimaryColor else when (effectiveMode) {
+            "MIDNIGHT_BLUE" -> 0xFF82B1FFL
+            "SAKURA" -> 0xFFFF80ABL
+            else -> s.accentColorHex
+        }
+        val secondaryHex = if (effectiveMode == "CUSTOM") s.customSecondaryColor else when (effectiveMode) {
+            "MIDNIGHT_BLUE" -> 0xFF90CAF9L
+            "SAKURA" -> 0xFFF48FB1L
+            else -> s.accentColorHex
+        }
+        return CompanionThemeDto(
+            themeMode = s.appThemeMode,
+            accentColorHex = s.accentColorHex,
+            primaryColorHex = primaryHex,
+            secondaryColorHex = secondaryHex,
+            backgroundColorHex = bgHex,
+            surfaceColorHex = surfaceHex,
+            cardColorHex = cardHex,
+            visualStyle = "MATERIAL",
+            isSystemDark = sysDark,
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+
     private fun detectBestLanIpForTarget(remote: InetAddress?): String {
         val ips = detectLanIpv4Addresses()
         if (remote == null) return ips.firstOrNull() ?: "127.0.0.1"
@@ -1007,21 +1180,47 @@ class WindowsCompanionServer(
     }
 
     fun detectLanIpv4Addresses(): List<String> {
-        val result = mutableListOf<String>()
+        data class RankedIp(val ip: String, val priority: Int)
+        val candidates = mutableListOf<RankedIp>()
+        val virtualHints = listOf(
+            "wsl", "vethernet", "virtualbox", "vbox", "vmware", "hyper-v",
+            "tailscale", "zerotier", "loopback", "host-only", "tun", "tap", "bluetooth", "docker"
+        )
         runCatching {
             NetworkInterface.getNetworkInterfaces().asSequence()
                 .filter { it.isUp && !it.isLoopback && !it.isVirtual }
                 .forEach { iface ->
+                    val label = "${iface.name} ${iface.displayName}".lowercase()
+                    val isVirtualAdapter = virtualHints.any { label.contains(it) }
+                    val isWifi = label.contains("wi-fi") || label.contains("wifi") || label.contains("wlan") || label.contains("wireless")
+                    val isPhysicalEthernet = !isVirtualAdapter && (label.contains("ethernet") || label.startsWith("eth") || label.startsWith("en"))
                     iface.inetAddresses.asSequence()
                         .filterIsInstance<Inet4Address>()
-                        .filter { !it.isLoopbackAddress && (it.isSiteLocalAddress || it.hostAddress.startsWith("192.168.") || it.hostAddress.startsWith("10.") || it.hostAddress.startsWith("172.")) }
+                        .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
                         .forEach { addr ->
                             val ip = addr.hostAddress
-                            if (ip !in result) result.add(ip)
+                            if (ip.startsWith("169.254.")) return@forEach
+                            val isPrivateLan = addr.isSiteLocalAddress ||
+                                ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")
+                            if (!isPrivateLan) return@forEach
+                            val score = when {
+                                isVirtualAdapter -> 100
+                                isWifi && ip.startsWith("192.168.") -> 1
+                                isWifi -> 2
+                                isPhysicalEthernet && ip.startsWith("192.168.") -> 3
+                                isPhysicalEthernet -> 4
+                                ip.startsWith("192.168.") -> 10
+                                else -> 20
+                            }
+                            candidates.add(RankedIp(ip, score))
                         }
                 }
         }
-        return result.ifEmpty { listOf("127.0.0.1") }
+        return candidates
+            .sortedWith(compareBy<RankedIp> { it.priority }.thenBy { it.ip })
+            .map { it.ip }
+            .distinct()
+            .ifEmpty { listOf("127.0.0.1") }
     }
 
     private fun sendJson(ex: HttpExchange, code: Int, body: String) {

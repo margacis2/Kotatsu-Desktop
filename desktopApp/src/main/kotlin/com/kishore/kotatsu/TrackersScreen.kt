@@ -83,6 +83,9 @@ internal fun TrackersScreen(
                                     val hasToken = when (binding.trackerId) {
                                         "ANILIST" -> appSettings.anilistAccessToken.isNotBlank()
                                         "MANGABAKA" -> appSettings.mangabakaAccessToken.isNotBlank()
+                                        "MAL" -> appSettings.malAccessToken.isNotBlank()
+                                        "KITSU" -> appSettings.kitsuAccessToken.isNotBlank()
+                                        "MANGAUPDATES" -> appSettings.mangaUpdatesSessionToken.isNotBlank()
                                         else -> false
                                     }
                                     if (!hasToken) {
@@ -128,7 +131,7 @@ internal fun TrackersScreen(
 
         Spacer(Modifier.height(14.dp))
 
-        // Account status cards
+        // Account status cards (Row 1 + Row 2)
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             TrackerAccountCard(
                 name = "AniList",
@@ -148,6 +151,30 @@ internal fun TrackersScreen(
                 name = "Kotatsu Sync",
                 connected = appSettings.kotatsuSyncEnabled && appSettings.kotatsuSyncToken.isNotBlank(),
                 detail = if (appSettings.kotatsuSyncEnabled && appSettings.kotatsuSyncToken.isNotBlank()) appSettings.kotatsuSyncEmail.ifBlank { "Enabled" } else "Disabled",
+                modifier = Modifier.weight(1f),
+                onClick = onOpenTrackerSettings
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            TrackerAccountCard(
+                name = "MyAnimeList",
+                connected = appSettings.malAccessToken.isNotBlank(),
+                detail = if (appSettings.malAccessToken.isNotBlank()) appSettings.malUsername.ifBlank { "Connected" } else "Not connected",
+                modifier = Modifier.weight(1f),
+                onClick = onOpenTrackerSettings
+            )
+            TrackerAccountCard(
+                name = "Kitsu",
+                connected = appSettings.kitsuAccessToken.isNotBlank(),
+                detail = if (appSettings.kitsuAccessToken.isNotBlank()) appSettings.kitsuUsername.ifBlank { "Connected" } else "Not connected",
+                modifier = Modifier.weight(1f),
+                onClick = onOpenTrackerSettings
+            )
+            TrackerAccountCard(
+                name = "MangaUpdates",
+                connected = appSettings.mangaUpdatesSessionToken.isNotBlank(),
+                detail = if (appSettings.mangaUpdatesSessionToken.isNotBlank()) appSettings.mangaUpdatesUsername.ifBlank { "Connected" } else "Not connected",
                 modifier = Modifier.weight(1f),
                 onClick = onOpenTrackerSettings
             )
@@ -230,7 +257,7 @@ internal fun TrackersScreen(
         if (trackedEntries.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    "No series linked to trackers yet. Open any manga details page to link AniList or MangaBaka.",
+                    "No series linked to trackers yet. Open any manga details page to link AniList, MangaBaka, MAL, Kitsu, or MangaUpdates.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

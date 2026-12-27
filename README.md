@@ -36,6 +36,18 @@ An unofficial community-developed desktop fork of [Kotatsu-Redo](https://github.
 
 ---
 
+## 📱 Android Companion App Screenshots (`v0.5.0`)
+
+| Home Dashboard | Source Discovery | Manga Details | Simplified Reader |
+| :---: | :---: | :---: | :---: |
+| ![Android Home](android/screenshots/Home.png) | ![Android Browse](android/screenshots/Browse.png) | ![Android Details](android/screenshots/MangaDetails.png) | ![Android Reader](android/screenshots/Reader.png) |
+
+| Scrollable Reader Settings | AI Colorization & Panel Studio | About & Open-Source Credits |
+| :---: | :---: | :---: |
+| ![Android Reader Settings](android/screenshots/ReaderSettings.png) | ![Android AI Studio](android/screenshots/AIStudio.png) | ![Android About](android/screenshots/About.png) |
+
+---
+
 ## ✨ Features
 
 ### 📚 Manga Discovery & Multi-Source Search
@@ -67,7 +79,7 @@ Runs **100% locally on Windows** (CPU baseline with optional DirectML GPU accele
 - **Library & History Management:** Custom categories, right-click context menus with high-res cover preview, reading progress tracking, incognito mode, single/multi-select/clear-all history deletion with undo, and restart persistence.
 - **Offline Downloads Manager:** Queue single chapters or batches with pause/resume/retry, speed & storage reporting, `.cbz`/`.zip` archive import, `.cbz` export, and corrupted download verification.
 - **Trackers & Android Companion Sync:**
-  - Native **Android Companion App** (`:androidApp`, package `com.kishore.kotatsu.companion`) with QR & manual pairing over cert-pinned TLS (`kotatsu-pair://v1`), **bidirectional chunked CBZ sharing** (Windows ↔ Android with HTTP `Range`/chunk resume & SHA-256 verification), **exact chapter + page reading progress sync** with conflict recovery, an adaptive multi-mode mobile manga reader, and **on-device ONNX AI colorization** (`onnxruntime-android`).
+  - Native **Android App** (`android/`, package `com.margacis2.kotatsuredofork.companion`, `v0.5.0`) with standalone multi-source discovery, QR & manual pairing over cert-pinned TLS (`kotatsu-pair://v1`), **bidirectional chunked CBZ sharing** (Windows ↔ Android with HTTP `Range`/chunk resume, SHA-256 verification, and non-destructive `.kotatsu_color/` layer bundling so PC-colorized chapters open colored by default on mobile while preserving B&W originals), **exact chapter + page reading progress sync** with conflict recovery, a multi-mode mobile reader (Single Page, Two-Page Spread, Webtoon, Horizontal Strip, zoom shrink/lock, double-swipe/scroll to next chapter, hardware volume key paging, direct CBZ chapter sharing), and **on-device ONNX AI colorization** (`onnxruntime-android` + Foreground `WorkManager` background service + 14 models).
   - Two-way tracker integration (**AniList**, **MangaBaka**), **Kotatsu Sync Server** (`kotatsuredo.app` / self-hosted `kotatsu-syncserver`), legacy LAN HTTP bridge ([docs/ANDROID_SYNC_COMPATIBILITY.md](docs/ANDROID_SYNC_COMPATIBILITY.md)), JSON backup/export, and Android Kotatsu `.bk.zip` import.
 
 ---
@@ -75,27 +87,32 @@ Runs **100% locally on Windows** (CPU baseline with optional DirectML GPU accele
 ## 💻 Supported Platforms
 
 - **Windows 10 & Windows 11 (x64):** Primary release target with native `.msi` installer (including bundled Java 21 runtime, Desktop/Start Menu shortcuts, and automated upgrade support) and standalone Portable `.zip`.
-- **Android 8.0+ (API 26–36, Companion App):** Native Kotlin + Jetpack Compose Android companion app (`:androidApp`) for ARM64 / ARMv7 phones & tablets, pairing locally with Windows over Wi-Fi / hotspot without cloud accounts.
+- **Android 8.0+ (API 26–36, Native App):** Native Kotlin + Jetpack Compose Android app (`:android:app`, `com.margacis2.kotatsuredofork.companion`) for ARM64 / ARMv7 phones & tablets with standalone manga browsing, offline reading, AI colorization, and LAN companion sync.
 - **Linux (Source / Gradle):** Compose Multiplatform JVM desktop application (`:desktopApp:run`, `:desktopApp:packageDeb`, `:desktopApp:packageRpm`) with JDK 21+.
 
 ---
 
-## 🚀 Installation (v0.4.9)
+## 🚀 Installation (v0.5.0)
 
-Download **`v0.4.9-win`** from the [**Releases Page**](https://github.com/margacis2/Kotatsu-Desktop/releases/tag/v0.4.9-win):
+Download **`v0.5.0`** from the [**Releases Page**](https://github.com/margacis2/Kotatsu-Desktop/releases/tag/v0.5.0):
 
 ### Windows 10 / 11
 
 #### Option 1: Windows Installer (`.msi`) — *Recommended*
-1. Download **`Kotatsu-Redo-Fork-0.4.9-Windows-x64.msi`**.
+1. Download **`Kotatsu-Redo-Fork-0.5.0-Windows-x64.msi`**.
 2. Double-click the installer *(if SmartScreen prompts, click **More info → Run anyway**)*.
-   - **Upgrading from `0.4.6`, `0.4.7`, or `0.4.8`:** Run the `0.4.9` `.msi` directly—Windows Installer upgrades the existing installation automatically without deleting your data.
+   - **Upgrading from `0.4.6`–`0.4.9`:** Run the `0.5.0` `.msi` directly—Windows Installer upgrades the existing installation automatically without deleting your data.
 3. Launch **Kotatsu-Redo (Fork)** from your Desktop or Start Menu shortcut.
 
 #### Option 2: Portable Version (`.zip`) — *No Installation Required*
-1. Download **`Kotatsu-Redo-Fork-0.4.9-Windows-x64-Portable.zip`**.
+1. Download **`Kotatsu-Redo-Fork-0.5.0-Windows-x64-Portable.zip`**.
 2. Extract the entire archive to a folder (do not run from inside Windows Explorer's ZIP preview).
 3. Open the extracted `KotatsuDesktop` folder and double-click **`KotatsuDesktop.exe`**.
+
+### Android 8.0+ (`.apk`)
+1. Download **`Kotatsu-Redo-Fork-0.5.0-Android-Companion-arm64-v8a.apk`** *(recommended for modern 64-bit phones/tablets)*, `armeabi-v7a.apk`, or `universal.apk`.
+2. Install on your Android device (package ID: `com.margacis2.kotatsuredofork.companion`).
+3. Use standalone or pair with **Kotatsu-Redo (Fork)** on Windows over Wi-Fi / hotspot via QR code or pairing code.
 
 > **User Data Preservation:** Settings, library, history, bookmarks, downloads, cached images, ONNX models, and colorization caches are stored cleanly in **`%USERPROFILE%\.kotatsu-desktop`** (on Windows) / **`~/.kotatsu-desktop`** (on Linux), completely separate from installation binaries. Uninstalling or upgrading via MSI preserves your user data.
 
@@ -131,8 +148,8 @@ Download **`v0.4.9-win`** from the [**Releases Page**](https://github.com/margac
   $env:SKIKO_RENDER_API = "SOFTWARE"
   .\KotatsuDesktop.exe
   ```
-- **Portable launch error:** Ensure the entire `Kotatsu-Redo-Fork-0.4.9-Windows-x64-Portable.zip` archive is extracted before launching `KotatsuDesktop.exe`.
-- **Upgrading from very old builds (`<= v0.2.0`):** If upgrading from an ancient pre-fork build produces a JVM launcher conflict, uninstall the pre-fork binary in Windows **Apps & Features** first (`%USERPROFILE%\.kotatsu-desktop` remains untouched) and install `Kotatsu-Redo-Fork-0.4.9-Windows-x64.msi`.
+- **Portable launch error:** Ensure the entire `Kotatsu-Redo-Fork-0.5.0-Windows-x64-Portable.zip` archive is extracted before launching `KotatsuDesktop.exe`.
+- **Upgrading from very old builds (`<= v0.2.0`):** If upgrading from an ancient pre-fork build produces a JVM launcher conflict, uninstall the pre-fork binary in Windows **Apps & Features** first (`%USERPROFILE%\.kotatsu-desktop` remains untouched) and install `Kotatsu-Redo-Fork-0.5.0-Windows-x64.msi`.
 
 ---
 
@@ -149,7 +166,7 @@ Download **`v0.4.9-win`** from the [**Releases Page**](https://github.com/margac
 .\gradlew :desktopApp:run --no-daemon
 
 # Run companion core, Android unit tests, and desktop verification tests
-.\gradlew :companionCore:test :androidApp:testDebugUnitTest :shared:jvmTest --no-daemon
+.\gradlew :companionCore:test :android:app:testDebugUnitTest :shared:jvmTest --no-daemon
 
 # Build standalone portable desktop folder (output: desktopApp/build/compose/releases/main/app/KotatsuDesktop)
 .\gradlew :desktopApp:createDistributable --no-daemon
@@ -157,8 +174,8 @@ Download **`v0.4.9-win`** from the [**Releases Page**](https://github.com/margac
 # Build Windows .msi installer (output: desktopApp/build/compose/releases/main/msi/)
 .\gradlew :desktopApp:packageMsi --no-daemon
 
-# Build R8-shrunk Android Companion release APKs (arm64-v8a ~15.6 MB, armeabi-v7a ~14.4 MB, universal ~58.8 MB)
-.\gradlew :androidApp:assembleRelease --no-daemon
+# Build R8-shrunk Android release APKs (arm64-v8a ~20.1 MB, armeabi-v7a ~18.9 MB, universal ~65.4 MB)
+.\gradlew :android:app:assembleRelease --no-daemon
 ```
 
 ---
@@ -168,7 +185,7 @@ Download **`v0.4.9-win`** from the [**Releases Page**](https://github.com/margac
 ### Original Project
 This application is an **unofficial community-developed desktop fork** based on the open-source [**Kotatsu-Redo**](https://github.com/Kotatsu-Redo/Kotatsu-Redo) project (`GPL-3.0`) and its parser library `kotatsu-parsers-redo`.
 
-Credit and appreciation go to the original **Kotatsu** & **Kotatsu-Redo** maintainers and verified contributors, including **Koitharu** (original Kotatsu creator), **ztimms73** (Kotatsu-Redo maintainer), **clquwu**, **Atraphone**, **infyProductions**, **oersen**, **gekka200**, **dragonx943**, **Anonymouss76**, community translators, and the original Compose Multiplatform desktop port foundation (**QuantumKish16** / Kotatsu Desktop Contributors).
+Credit and appreciation go to the original **Kotatsu** & **Kotatsu-Redo** maintainers and verified contributors, including **Koitharu** (original Kotatsu creator), **ztimms73** (Kotatsu-Redo maintainer), **clquwu**, **Atraphone**, **infyProductions**, **oersen**, **gekka200**, **dragonx943**, **Anonymouss76**, and community translators.
 
 ### Fork Maintainer
 - **GitHub Profile:** [https://github.com/margacis2](https://github.com/margacis2)
@@ -176,12 +193,14 @@ Credit and appreciation go to the original **Kotatsu** & **Kotatsu-Redo** mainta
 
 ### Open-Source Libraries & AI Models
 - **Kotlin** (`2.5.0`) & **Kotlinx Coroutines / Serialization** — Apache-2.0
-- **JetBrains Compose Multiplatform & Material 3** (`1.13.0`) — Apache-2.0
+- **JetBrains Compose Multiplatform, Material 3 & Skiko** (`1.13.0`) — Apache-2.0
 - **kotatsu-parsers-redo** — GPL-3.0
 - **Coil 3** (`3.7.0`) & **OkHttp / DoH** (`5.5.1`) — Apache-2.0
-- **Microsoft ONNX Runtime** (`1.32.0`, optional local download) — MIT
+- **Microsoft ONNX Runtime** (`1.32.0`, Windows & Android) — MIT
+- **ZXing Core, Apache PDFBox, Commons Compress, WebP ImageIO, XZ** — Apache-2.0 / Public Domain
+- **SQLite-JDBC & junrar** — Apache-2.0 / Junrar License
 - **Jsoup** (`1.24.1`) — MIT
-- **Optional ONNX Colorization Models** — Licensed individually by their upstream authors (`Unlicense`, `MIT`, `Apache-2.0`, `CC-BY-NC-SA-4.0`)
+- **Open-Source ONNX Colorization & Panel Models** — Unlicense (`Mini-UNet`), MIT (`MangaColorV2`, `ColorUNet-Manga`), Apache-2.0 (`DDColor`, `Sana Manga Coloring`), CC-BY-NC-SA-4.0 (`Manga Light Colorizer v6` by `sharky172`), YOLO Panel Detector
 
 ---
 

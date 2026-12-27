@@ -36,7 +36,7 @@ class DesktopMangaContext : MangaLoaderContext() {
         }
     }
 
-    // 2. Main OkHttpClient wired to NetworkConfig.smartDns (DoH) & dynamicProxySelector
+    // 2. Main OkHttpClient wired to NetworkConfig.smartDns (DoH), dynamicProxySelector, and optional FlareSolverr
     override val httpClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .dns(NetworkConfig.smartDns)
@@ -45,28 +45,51 @@ class DesktopMangaContext : MangaLoaderContext() {
         .readTimeout(60, TimeUnit.SECONDS)
         .addInterceptor { chain ->
         val original = chain.request()
-        val isMangaDex = original.url.host.contains("mangadex", ignoreCase = true)
-        val builder = original.newBuilder()
-
-        if (isMangaDex) {
-            builder
-                .header("User-Agent", "Kotatsu/8.0 (Windows NT 10.0; Win64; x64)")
-                .header("Accept", "application/json, text/plain, */*")
-                .header("Referer", "https://mangadex.org")
-                .header("Origin", "https://mangadex.org")
+        fun buildWithClearance(req: okhttp3.Request): okhttp3.Request {
+            val isMangaDex = req.url.host.contains("mangadex", ignoreCase = true)
+            val b = req.newBuilder()
+            val clearedUa = NetworkConfig.getClearedUserAgent(req.url.host)
+            val clearedCookies = NetworkConfig.getClearedCookiesForHost(req.url.host)
             val cf = NetworkConfig.activeClearanceCookie
-            if (cf.isNotBlank()) {
-                val cookieVal = if (cf.contains("=")) cf else "cf_clearance=$cf"
-                builder.header("Cookie", cookieVal)
+
+            if (isMangaDex) {
+                b
+                    .header("User-Agent", clearedUa ?: "Kotatsu/8.0 (Windows NT 10.0; Win64; x64)")
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Referer", "https://mangadex.org")
+                    .header("Origin", "https://mangadex.org")
+            } else {
+                b
+                    .header("User-Agent", clearedUa ?: defaultUserAgent)
+                    .header("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
             }
-        } else {
-            builder
-                .header("User-Agent", defaultUserAgent)
-                .header("Accept", "application/json, text/html;q=0.9, */*;q=0.8")
+
+            val cookiePairs = mutableListOf<String>()
+            if (clearedCookies.isNotEmpty()) {
+                clearedCookies.forEach { cookiePairs.add("${it.name}=${it.value}") }
+            } else if (cf.isNotBlank()) {
+                cookiePairs.add(if (cf.contains("=")) cf else "cf_clearance=$cf")
+            }
+            if (cookiePairs.isNotEmpty()) {
+                val existing = req.header("Cookie").orEmpty()
+                val joined = (listOf(existing).filter { it.isNotBlank() } + cookiePairs).joinToString("; ")
+                b.header("Cookie", joined)
+            }
+            return b.build()
         }
 
-        val response = chain.proceed(builder.build())
-        if (isMangaDex) {
+        val firstReq = buildWithClearance(original)
+        var response = chain.proceed(firstReq)
+
+        if (NetworkConfig.flareSolverrEnabled && FlareSolverrClient.isCloudflareChallenge(response)) {
+            val solved = FlareSolverrClient.solveForUrl(original.url, NetworkConfig.flareSolverrUrl)
+            if (solved.isSuccess) {
+                response.close()
+                response = chain.proceed(buildWithClearance(original))
+            }
+        }
+
+        if (original.url.host.contains("mangadex", ignoreCase = true)) {
             val peek = response.peekBody(512).string().trimStart()
             if (peek.startsWith("<")) {
                 throw IOException(

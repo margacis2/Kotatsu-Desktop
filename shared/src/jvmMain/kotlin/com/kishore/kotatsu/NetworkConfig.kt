@@ -1,5 +1,6 @@
 package com.kishore.kotatsu
 
+import okhttp3.Cookie
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
@@ -23,7 +24,16 @@ object NetworkConfig {
     @Volatile
     var activeDohProvider: String = "CLOUDFLARE"
 
+    @Volatile
+    var flareSolverrEnabled: Boolean = false
+
+    @Volatile
+    var flareSolverrUrl: String = "http://localhost:8191/v1"
+
     private val dnsCache = ConcurrentHashMap<String, Pair<List<InetAddress>, Long>>()
+    private val hostClearedCookies = ConcurrentHashMap<String, List<Cookie>>()
+    private val hostClearedUserAgent = ConcurrentHashMap<String, String>()
+    private val hostSolvedAt = ConcurrentHashMap<String, Long>()
 
     fun applySettings(settings: AppSettings) {
         activeProxy = if (settings.proxyEnabled && settings.proxyHost.isNotBlank() && settings.proxyPort > 0) {
@@ -37,11 +47,43 @@ object NetworkConfig {
             Proxy.NO_PROXY
         }
         activeClearanceCookie = settings.mangadexClearanceCookie.trim()
+        flareSolverrEnabled = settings.flareSolverrEnabled
+        flareSolverrUrl = settings.flareSolverrUrl.trim().ifBlank { "http://localhost:8191/v1" }
 
         if (activeDohProvider != settings.dohProvider) {
             activeDohProvider = settings.dohProvider
             dnsCache.clear()
         }
+    }
+
+    fun storeFlareSolverrSolution(host: String, userAgent: String, cookies: List<Cookie>) {
+        val h = host.lowercase()
+        if (userAgent.isNotBlank()) hostClearedUserAgent[h] = userAgent
+        if (cookies.isNotEmpty()) hostClearedCookies[h] = cookies
+        hostSolvedAt[h] = System.currentTimeMillis()
+    }
+
+    fun getClearedCookiesForHost(host: String): List<Cookie> {
+        val h = host.lowercase()
+        return hostClearedCookies[h]
+            ?: hostClearedCookies.entries.firstOrNull { h.endsWith(".${it.key}") }?.value
+            ?: emptyList()
+    }
+
+    fun getClearedUserAgent(host: String): String? {
+        val h = host.lowercase()
+        return hostClearedUserAgent[h]
+            ?: hostClearedUserAgent.entries.firstOrNull { h.endsWith(".${it.key}") }?.value
+    }
+
+    fun getHostSolvedTimestamp(host: String): Long = hostSolvedAt[host.lowercase()] ?: 0L
+
+    fun clearedHostCount(): Int = hostClearedCookies.size
+
+    fun clearHostClearances() {
+        hostClearedCookies.clear()
+        hostClearedUserAgent.clear()
+        hostSolvedAt.clear()
     }
 
     private val bootstrapClient = OkHttpClient.Builder()

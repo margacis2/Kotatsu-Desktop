@@ -141,7 +141,8 @@ internal enum class ReaderBackgroundOption(val label: String, val color: Color) 
     DARK_GRAY("Dark Gray", Color(0xFF0E0E0E)),
     PURE_BLACK("Pure Black", Color(0xFF000000)),
     SEPIA("Sepia Paper", Color(0xFFF4ECD8)),
-    WHITE("Light White", Color(0xFFFFFFFF))
+    WHITE("Light White", Color(0xFFFFFFFF)),
+    SMART("Smart Auto (Page Edge)", Color(0xFF14161A))
 }
 
 

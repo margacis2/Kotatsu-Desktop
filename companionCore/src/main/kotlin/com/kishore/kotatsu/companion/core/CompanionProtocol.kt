@@ -9,6 +9,11 @@ const val DEFAULT_COMPANION_HTTPS_PORT = 8443
 const val DEFAULT_DISCOVERY_UDP_PORT = 8766
 const val DEFAULT_CHUNK_SIZE_BYTES = 256 * 1024
 
+sealed interface QrPayloadValidation {
+    data class Valid(val payload: CompanionPairingPayload) : QrPayloadValidation
+    data class Invalid(val reason: String) : QrPayloadValidation
+}
+
 @Serializable
 data class CompanionPairingPayload(
     val version: Int = COMPANION_PROTOCOL_VERSION,
@@ -32,6 +37,72 @@ data class CompanionPairingPayload(
     }
 
     companion object {
+        fun parseQrWithDiagnostics(
+            raw: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): QrPayloadValidation {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("kotatsu-pair://", ignoreCase = true)) {
+                return QrPayloadValidation.Invalid("Invalid QR format (expected a kotatsu-pair:// pairing code).")
+            }
+            val afterScheme = trimmed.substringAfter("://")
+            val versionSegment = afterScheme.substringBefore('?').trim()
+            val versionNum = versionSegment.removePrefix("v").removePrefix("V").toIntOrNull()
+            if (versionNum == null) {
+                return QrPayloadValidation.Invalid("Unsupported QR format (missing protocol version).")
+            }
+            if (versionNum != COMPANION_PROTOCOL_VERSION) {
+                return QrPayloadValidation.Invalid("Unsupported pairing protocol v$versionNum (expected v$COMPANION_PROTOCOL_VERSION).")
+            }
+            val queryIdx = trimmed.indexOf('?')
+            if (queryIdx < 0) {
+                return QrPayloadValidation.Invalid("Invalid pairing QR payload (missing query parameters).")
+            }
+            val query = trimmed.substring(queryIdx + 1)
+            val params = LinkedHashMap<String, String>()
+            query.split('&').forEach { pair ->
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    val k = pair.substring(0, eq)
+                    val v = runCatching { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }.getOrDefault("")
+                    params[k] = v
+                }
+            }
+            val hosts = params["h"].orEmpty()
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+            if (hosts.isEmpty()) {
+                return QrPayloadValidation.Invalid("Pairing QR code contains no PC IP address.")
+            }
+            val port = params["p"]?.toIntOrNull()?.takeIf { it in 1..65535 }
+                ?: return QrPayloadValidation.Invalid("Pairing QR code has an invalid port.")
+            val fp = params["fp"].orEmpty().trim().lowercase().replace(":", "")
+            val validHexFp = fp.length >= 32 && fp.all { it in '0'..'9' || it in 'a'..'f' }
+            if (!validHexFp) {
+                return QrPayloadValidation.Invalid("Invalid certificate SHA-256 fingerprint in QR code.")
+            }
+            val code = params["c"].orEmpty().trim()
+            if (code.isBlank()) {
+                return QrPayloadValidation.Invalid("Pairing QR code is missing the pairing code.")
+            }
+            val exp = params["e"]?.toLongOrNull() ?: 0L
+            val name = params["n"].orEmpty().ifBlank { "Windows PC" }
+            val payload = CompanionPairingPayload(
+                version = versionNum,
+                hosts = hosts,
+                port = port,
+                fingerprint = fp,
+                code = code,
+                expiresAt = exp,
+                pcName = name
+            )
+            if (payload.isExpired(nowMs)) {
+                return QrPayloadValidation.Invalid("Pairing code expired. Regenerate the QR code on Windows.")
+            }
+            return QrPayloadValidation.Valid(payload)
+        }
+
         fun fromQrUri(raw: String): CompanionPairingPayload? {
             val trimmed = raw.trim()
             if (!trimmed.startsWith("kotatsu-pair://", ignoreCase = true)) return null
@@ -56,7 +127,7 @@ data class CompanionPairingPayload(
             val code = params["c"].orEmpty().trim()
             val exp = params["e"]?.toLongOrNull() ?: 0L
             val name = params["n"].orEmpty().ifBlank { "Windows PC" }
-            if (hosts.isEmpty() || fp.length < 32 || code.isBlank()) return null
+            if (hosts.isEmpty() || fp.length < 32 || !fp.all { it in '0'..'9' || it in 'a'..'f' } || code.isBlank()) return null
             return CompanionPairingPayload(
                 version = 1,
                 hosts = hosts,
@@ -87,7 +158,7 @@ data class PairExchangeRequest(
     val deviceId: String,
     val deviceName: String,
     val platform: String = "ANDROID",
-    val appVersion: String = "0.4.8"
+    val appVersion: String = "0.5.0"
 )
 
 @Serializable
@@ -113,6 +184,20 @@ data class PairedDeviceInfo(
 )
 
 @Serializable
+data class CompanionThemeDto(
+    val themeMode: String = "DARK",
+    val accentColorHex: Long = 0xFF0078D4,
+    val primaryColorHex: Long = 0xFF82B1FF,
+    val secondaryColorHex: Long = 0xFF80CBC4,
+    val backgroundColorHex: Long = 0xFF14161A,
+    val surfaceColorHex: Long = 0xFF191C22,
+    val cardColorHex: Long = 0xFF1F232B,
+    val visualStyle: String = "MATERIAL",
+    val isSystemDark: Boolean = true,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Serializable
 data class CompanionServerStatusDto(
     val protocolVersion: Int = COMPANION_PROTOCOL_VERSION,
     val pcName: String,
@@ -121,7 +206,8 @@ data class CompanionServerStatusDto(
     val favoritesCount: Int = 0,
     val historyCount: Int = 0,
     val downloadedMangaCount: Int = 0,
-    val pendingOutgoingCount: Int = 0
+    val pendingOutgoingCount: Int = 0,
+    val theme: CompanionThemeDto? = null
 )
 
 @Serializable
@@ -134,7 +220,8 @@ data class CompanionCatalogChapterDto(
     val archiveSha256: String = "",
     val sizeBytes: Long = 0L,
     val pageCount: Int = 0,
-    val isCbzFile: Boolean = false
+    val isCbzFile: Boolean = false,
+    val hasColorizedPages: Boolean = false
 )
 
 @Serializable
@@ -185,7 +272,12 @@ data class CbzPackageMeta(
     val chapter: CompanionChapterMetaDto,
     val readingDirection: String = "LTR",
     val lastPageIndex: Int = 0,
-    val exportedAt: Long = System.currentTimeMillis()
+    val exportedAt: Long = System.currentTimeMillis(),
+    val hasColorizedPages: Boolean = false,
+    val defaultShowColorized: Boolean = false,
+    val colorizedModelName: String = "",
+    val colorizedPresetName: String = "",
+    val colorizedStyleName: String = ""
 )
 
 @Serializable

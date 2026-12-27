@@ -67,15 +67,18 @@ compose.desktop {
                 TargetFormat.Rpm
             )
             packageName = "KotatsuDesktop"
-            packageVersion = "0.4.9"
-            vendor = "Kotatsu-Redo (Fork)"
+            packageVersion = "0.5.0"
+            vendor = "margacis2 (Kotatsu-Redo Fork)"
             description = "Kotatsu-Redo (Fork) - Unofficial Desktop Manga & Manhwa Reader"
 
             modules(
                 "java.base",
                 "java.desktop",
                 "java.logging",
+                "java.management",
+                "java.naming",
                 "java.net.http",
+                "java.sql",
                 "java.xml",
                 "jdk.crypto.ec",
                 "jdk.httpserver",

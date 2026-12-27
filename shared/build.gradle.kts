@@ -31,7 +31,12 @@ kotlin {
             implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.5.1")
             implementation("org.jsoup:jsoup:1.24.1")
             implementation("org.json:json:20261213")
-            implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.5.1")
+            implementation("org.xerial:sqlite-jdbc:3.49.1.0")
+            implementation("com.github.junrar:junrar:7.5.5")
+            implementation("org.apache.commons:commons-compress:1.28.0")
+            implementation("org.tukaani:xz:1.10")
+            implementation("org.apache.pdfbox:pdfbox:3.0.7")
+            implementation("org.sejda.imageio:webp-imageio:0.1.6")
             compileOnly("com.microsoft.onnxruntime:onnxruntime:1.32.0")
 
 

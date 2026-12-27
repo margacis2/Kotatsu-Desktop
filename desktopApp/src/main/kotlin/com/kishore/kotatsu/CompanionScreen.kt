@@ -30,8 +30,12 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.kishore.kotatsu.companion.core.CompanionCatalogMangaDto
+import com.kishore.kotatsu.companion.core.CompanionReleaseLinks
 import com.kishore.kotatsu.companion.core.PairedDeviceInfo
+import com.kishore.kotatsu.companion.core.ReleaseDownloadLinks
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.awt.FileDialog
 import java.awt.Frame
 import java.awt.image.BufferedImage
@@ -82,6 +86,12 @@ internal fun CompanionScreen(
     val clipboard = LocalClipboardManager.current
 
     var pcNameInput by remember(state.pcName) { mutableStateOf(state.pcName) }
+    var releaseLinks by remember { mutableStateOf<ReleaseDownloadLinks?>(null) }
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            CompanionReleaseLinks.fetchLatestGithubReleaseLinksSync().onSuccess { releaseLinks = it }
+        }
+    }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.isRunning, state.pairingExpiresAt) {
         while (state.isRunning) {
@@ -279,6 +289,31 @@ internal fun CompanionScreen(
                                 ) {
                                     Text("Copy URI")
                                 }
+                                OutlinedButton(
+                                    enabled = state.isRunning && state.pairingQrUri.isNotBlank(),
+                                    onClick = {
+                                        val size = 512
+                                        val border = 32
+                                        val matrix = QRCodeWriter().encode(state.pairingQrUri, BarcodeFormat.QR_CODE, size - border * 2, size - border * 2)
+                                        val img = BufferedImage(size, size, BufferedImage.TYPE_INT_RGB).apply {
+                                            val g = createGraphics()
+                                            g.color = java.awt.Color.WHITE
+                                            g.fillRect(0, 0, size, size)
+                                            g.dispose()
+                                            for (y in 0 until matrix.height) {
+                                                for (x in 0 until matrix.width) {
+                                                    if (matrix[x, y]) setRGB(x + border, y + border, 0xFF000000.toInt())
+                                                }
+                                            }
+                                        }
+                                        val outFile = File(userStore.getAppDir(), "kotatsu_pairing_qr.png")
+                                        javax.imageio.ImageIO.write(img, "png", outFile)
+                                        actionStatus = "Saved pairing QR PNG: ${outFile.absolutePath}"
+                                    },
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text("Save QR PNG")
+                                }
                             }
                         }
                     }
@@ -402,6 +437,37 @@ internal fun CompanionScreen(
                                 onClick = { onSettingsChanged(appSettings.copy(companionDuplicatePolicy = key)) },
                                 label = { Text(label) }
                             )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                    val apkUrl = releaseLinks?.apkUrl ?: CompanionReleaseLinks.RELEASES_LATEST_URL
+                    val apkQr = remember(apkUrl) { generateQrImageBitmap(apkUrl, 180) }
+                    Text("Get Android Companion App", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (apkQr != null) {
+                            Surface(color = Color.White, shape = RoundedCornerShape(8.dp), modifier = Modifier.size(84.dp)) {
+                                Image(bitmap = apkQr, contentDescription = "Android APK QR", modifier = Modifier.fillMaxSize().padding(4.dp))
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                releaseLinks?.versionTag?.takeIf { it.isNotBlank() }?.let { "Latest Release: $it" }
+                                    ?: "Scan QR with your phone camera or download the matching Android APK:",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { openUrlCrossPlatform(apkUrl) },
+                                    shape = RoundedCornerShape(8.dp)
+                                ) { Text("Download Android APK") }
+                                OutlinedButton(
+                                    onClick = { openUrlCrossPlatform(CompanionReleaseLinks.RELEASES_LATEST_URL) },
+                                    shape = RoundedCornerShape(8.dp)
+                                ) { Text("All Releases") }
+                            }
                         }
                     }
                 }
@@ -615,6 +681,19 @@ internal fun CompanionScreen(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
+                                                if (ch.hasColorizedPages) {
+                                                    Surface(
+                                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                                        shape = RoundedCornerShape(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            "AI Colored",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
                                                 Text(
                                                     "${ch.pageCount}p • ${formatCompanionBytes(ch.sizeBytes)}",
                                                     style = MaterialTheme.typography.labelSmall,
