@@ -432,7 +432,7 @@ fun MangaReaderScreen(
      val panelFailed = remember(currentChapter.id, appSettings.selectedPanelModel) { mutableStateMapOf<Int, String>() }
      var panelRetryTick by remember { mutableStateOf(0) }
      val panelResultCache = remember {
-         PanelResultCache(File(System.getProperty("user.home"), ".kotatsu-desktop"))
+         PanelResultCache(File(System.getProperty("user.home"), ".kotatsu-desktop.fork"))
      }
 
 
@@ -2254,7 +2254,7 @@ fun MangaReaderScreen(
                      {
                          scope.launch {
                              runCatching {
-                                 val refDir = File(System.getProperty("user.home"), ".kotatsu-desktop/colorization_cache/ref_covers").apply { mkdirs() }
+                                 val refDir = File(System.getProperty("user.home"), ".kotatsu-desktop.fork/colorization_cache/ref_covers").apply { mkdirs() }
                                  val refFile = File(refDir, "cover_${manga.id}.img")
                                  withContext(Dispatchers.IO) {
                                      if (!refFile.exists() || refFile.length() == 0L) {

@@ -92,8 +92,8 @@ compose.desktop {
                 menu = true
                 perUserInstall = false
                 dirChooser = true
-                installationPath = "KotatsuDesktop"
-                upgradeUuid = "8f4b2c91-3e7a-4d19-9b62-1a5c8e0f4d23"
+                installationPath = "KotatsuRedoFork"
+                upgradeUuid = "c4a9e7b2-6f1d-4c83-a254-7e9b3d10f862"
             }
 
             linux {

@@ -63,7 +63,7 @@ An unofficial community-developed desktop fork of [Kotatsu-Redo](https://github.
   - **Horizontal Strip**
 - **AI-Assisted Panel Reading Mode:**
   - Detects individual comic/manga panels via local ONNX models (`RF-DETR` / `YOLOv26n`) or geometric contour fallback, crops and zooms each panel cleanly at high readability, and follows your selected `LTR` / `RTL` reading direction.
-  - Includes an interactive **Overlay & Boundary Editor** to inspect, add, resize, reorder, or delete panel boxes, plus a first-time onboarding guide and persistent panel coordinate caching (`%USERPROFILE%\.kotatsu-desktop\panel_cache`).
+  - Includes an interactive **Overlay & Boundary Editor** to inspect, add, resize, reorder, or delete panel boxes, plus a first-time onboarding guide and persistent panel coordinate caching (`%USERPROFILE%\.kotatsu-desktop.fork\panel_cache`).
 - **Desktop Controls & Memory:** Cursor-centered `Ctrl + Scroll` zoom, drag-to-pan, double-click zoom toggle, mouse back/forward navigation, auto-hiding HUD, right-click image preview, page bookmarks, and per-manga reader preferences.
 
 ### 🎨 Local AI Black-and-White Manga Colorization (ONNX Runtime)
@@ -114,7 +114,7 @@ Download **`v0.5.0`** from the [**Releases Page**](https://github.com/margacis2/
 2. Install on your Android device (package ID: `com.margacis2.kotatsuredofork.companion`).
 3. Use standalone or pair with **Kotatsu-Redo (Fork)** on Windows over Wi-Fi / hotspot via QR code or pairing code.
 
-> **User Data Preservation:** Settings, library, history, bookmarks, downloads, cached images, ONNX models, and colorization caches are stored cleanly in **`%USERPROFILE%\.kotatsu-desktop`** (on Windows) / **`~/.kotatsu-desktop`** (on Linux), completely separate from installation binaries. Uninstalling or upgrading via MSI preserves your user data.
+> **User Data Preservation:** Settings, library, history, bookmarks, downloads, cached images, ONNX models, and colorization caches are stored cleanly in **`%USERPROFILE%\.kotatsu-desktop.fork`** (on Windows) / **`~/.kotatsu-desktop.fork`** (on Linux), completely separate from installation binaries. Uninstalling or upgrading via MSI preserves your user data.
 
 ---
 
@@ -149,7 +149,7 @@ Download **`v0.5.0`** from the [**Releases Page**](https://github.com/margacis2/
   .\KotatsuDesktop.exe
   ```
 - **Portable launch error:** Ensure the entire `Kotatsu-Redo-Fork-0.5.0-Windows-x64-Portable.zip` archive is extracted before launching `KotatsuDesktop.exe`.
-- **Upgrading from very old builds (`<= v0.2.0`):** If upgrading from an ancient pre-fork build produces a JVM launcher conflict, uninstall the pre-fork binary in Windows **Apps & Features** first (`%USERPROFILE%\.kotatsu-desktop` remains untouched) and install `Kotatsu-Redo-Fork-0.5.0-Windows-x64.msi`.
+- **Upgrading from very old builds (`<= v0.2.0`):** If upgrading from an ancient pre-fork build produces a JVM launcher conflict, uninstall the pre-fork binary in Windows **Apps & Features** first (`%USERPROFILE%\.kotatsu-desktop.fork` remains untouched) and install `Kotatsu-Redo-Fork-0.5.0-Windows-x64.msi`.
 
 ---
 

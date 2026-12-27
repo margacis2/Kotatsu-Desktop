@@ -18,7 +18,7 @@ import java.util.concurrent.ConcurrentHashMap
  * with pause/resume `.part` downloads and SHA-256 verification.
  */
 class EnhancementModelManager(
-    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop")
+    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop.fork")
 ) {
     private val modelsDir = File(appRootDir, "enhancement_models").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

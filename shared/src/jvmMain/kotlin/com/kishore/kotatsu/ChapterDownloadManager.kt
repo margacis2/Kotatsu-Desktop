@@ -68,7 +68,7 @@ data class MangaDownloadTask @OptIn(DirectParsersAccess::class) constructor(
     val retryChapters: List<MangaChapter> = emptyList(),
     val retrySource: MangaParserSource? = null,
     val retryFormat: DownloadFormat = DownloadFormat.IMAGES,
-    val retryDestinationDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop/downloads")
+    val retryDestinationDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop.fork/downloads")
 )
  {
     val overallProgress: Float
@@ -104,7 +104,7 @@ class ChapterDownloadManager(
     val defaultDownloadsDir: File
         get() = (customDownloadsDir ?: File(
             System.getProperty("user.home"),
-            ".kotatsu-desktop/downloads"
+            ".kotatsu-desktop.fork/downloads"
         )).apply { mkdirs() }
 
     @Volatile

@@ -102,7 +102,7 @@ object HalftoneDescreener {
 
 class EnhancementService(
     val modelManager: EnhancementModelManager,
-    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop")
+    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop.fork")
 ) {
     private val cacheRoot = File(appRootDir, "enhancement_cache").apply { mkdirs() }
 

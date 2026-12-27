@@ -189,7 +189,7 @@ fun main(args: Array<String>) = application {
             preloadedService = loadedService
             // Initialize Coil ImageLoader ONCE at startup instead of on every recomposition
             SingletonImageLoader.setSafe { context ->
-                val cacheDir = File(System.getProperty("user.home"), ".kotatsu-desktop/image_cache").apply { mkdirs() }
+                val cacheDir = File(System.getProperty("user.home"), ".kotatsu-desktop.fork/image_cache").apply { mkdirs() }
                 val cacheBytes = normalizedSettings.imageCacheSizeMb.coerceIn(128, 4096).toLong() * 1024L * 1024L
                 ImageLoader.Builder(context)
                     .maxBitmapSize(Size.ORIGINAL)

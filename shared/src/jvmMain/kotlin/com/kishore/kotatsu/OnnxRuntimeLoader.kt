@@ -48,7 +48,7 @@ object OnnxRuntimeLoader {
     private var sharedBridgeLoader: IsolatedOrtClassLoader? = null
 
     private val runtimeDir: File by lazy {
-        File(System.getProperty("user.home"), ".kotatsu-desktop/runtime").apply { mkdirs() }
+        File(System.getProperty("user.home"), ".kotatsu-desktop.fork/runtime").apply { mkdirs() }
     }
 
     val jarFile: File get() = File(runtimeDir, JAR_NAME)

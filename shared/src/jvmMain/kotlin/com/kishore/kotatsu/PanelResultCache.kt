@@ -14,7 +14,7 @@ private data class CachedPanels(val aspect: Float, val panels: List<CachedRect>)
 
 /**
  * Persists detection results (one tiny JSON file per page) under
- * ~/.kotatsu-desktop/panel_cache so panels survive app restarts and never
+ * ~/.kotatsu-desktop.fork/panel_cache so panels survive app restarts and never
  * need to be detected twice.
  */
 class PanelResultCache(appDataDir: File) {

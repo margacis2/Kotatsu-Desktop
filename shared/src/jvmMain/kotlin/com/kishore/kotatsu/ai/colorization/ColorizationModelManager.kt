@@ -12,7 +12,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 class ColorizationModelManager(
-    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop")
+    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop.fork")
 ) {
     private val modelsDir = File(appRootDir, "colorization_models").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

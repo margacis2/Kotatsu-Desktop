@@ -276,7 +276,7 @@ class PanelModelManager(appDataDir: File) {
 
     /**
      * Ensures ONNX Runtime is installed, validates [sourceFile] with ONNX Runtime,
-     * auto-detects its static input resolution, copies it into ~/.kotatsu-desktop/models/custom/,
+     * auto-detects its static input resolution, copies it into ~/.kotatsu-desktop.fork/models/custom/,
      * and returns the saved [CustomPanelModel].
      */
     suspend fun importCustomModel(

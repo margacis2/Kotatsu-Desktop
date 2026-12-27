@@ -30,7 +30,7 @@
 //    private val json = Json { ignoreUnknownKeys = true }
 //
 //    fun getParsersDir(): File =
-//        File(System.getProperty("user.home"), ".kotatsu-desktop/parsers").apply { mkdirs() }
+//        File(System.getProperty("user.home"), ".kotatsu-desktop.fork/parsers").apply { mkdirs() }
 //
 //    suspend fun checkAndDownloadParserUpdate(currentVersion: String): Result<ParserUpdateResult> =
 //        withContext(Dispatchers.IO) {
@@ -133,7 +133,7 @@ data class ParserUpdateResult(
 object ParserAutoUpdater {
 
     fun getParsersDir(): File =
-        File(System.getProperty("user.home"), ".kotatsu-desktop/parsers").apply { mkdirs() }
+        File(System.getProperty("user.home"), ".kotatsu-desktop.fork/parsers").apply { mkdirs() }
 
     /**
      * Parsers now ship inside the app release (bumped by the update-parsers workflow),

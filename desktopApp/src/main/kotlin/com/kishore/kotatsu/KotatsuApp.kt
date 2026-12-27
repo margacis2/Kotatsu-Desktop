@@ -163,7 +163,7 @@ fun KotatsuApp(
     val downloadTasks by downloadManager.tasks.collectAsState()
 
     val panelModelManager = remember {
-        PanelModelManager(File(System.getProperty("user.home"), ".kotatsu-desktop"))
+        PanelModelManager(File(System.getProperty("user.home"), ".kotatsu-desktop.fork"))
     }
     val colorizationService = remember {
         ColorizationService(ColorizationModelManager())

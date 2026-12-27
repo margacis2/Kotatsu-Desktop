@@ -466,7 +466,7 @@ enum class ModelArchitecture { YOLO, DETR }
 
 
 class UserDataStore(
-    private val appDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop").apply { mkdirs() }
+    private val appDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop.fork").apply { mkdirs() }
 ) {
     init {
         appDir.mkdirs()

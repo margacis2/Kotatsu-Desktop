@@ -979,7 +979,7 @@ fun SettingsScreen(
                             var panelCacheStats by remember { mutableStateOf("Calculating...") }
                             LaunchedEffect(panelCacheTick) {
                                 panelCacheStats = withContext(Dispatchers.IO) {
-                                    val cacheDir = File(File(System.getProperty("user.home"), ".kotatsu-desktop"), "panel_cache")
+                                    val cacheDir = File(File(System.getProperty("user.home"), ".kotatsu-desktop.fork"), "panel_cache")
                                     val files = cacheDir.listFiles()?.filter { it.isFile }.orEmpty()
                                     val bytes = files.sumOf { it.length() }
                                     val mb = String.format("%.2f MB", bytes / (1024.0 * 1024.0))
@@ -992,7 +992,7 @@ fun SettingsScreen(
                                 title = "Clear AI panel detection cache",
                                 subtitle = "$panelCacheStats • Tap to re-detect panels fresh",
                                 onClick = {
-                                    val appRoot = File(System.getProperty("user.home"), ".kotatsu-desktop")
+                                    val appRoot = File(System.getProperty("user.home"), ".kotatsu-desktop.fork")
                                     PanelResultCache(appRoot).clear()
                                     panelCacheTick++
                                     statusMessage = "AI panel detection cache cleared!"
@@ -3512,7 +3512,7 @@ fun SettingsScreen(
                 SettingsSubScreen.DOWNLOADS -> {
                     var cacheRefreshTick by remember { mutableStateOf(0) }
                     var showConcurrentDialog by remember { mutableStateOf(false) }
-                    val appRootDir = remember { File(System.getProperty("user.home"), ".kotatsu-desktop") }
+                    val appRootDir = remember { File(System.getProperty("user.home"), ".kotatsu-desktop.fork") }
                     val downloadsDir = downloadManager.defaultDownloadsDir
                     val imageCacheDir = remember { File(appRootDir, "image_cache") }
 
@@ -3654,7 +3654,7 @@ fun SettingsScreen(
                     var showLicensesDialog by remember { mutableStateOf(false) }
                     val aboutIcon = rememberIcoPainter("app_icon.ico")
                     val isWindowsOs = remember { System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true) }
-                    val displayDataDir = if (isWindowsOs) "%USERPROFILE%\\.kotatsu-desktop" else "~/.kotatsu-desktop"
+                    val displayDataDir = if (isWindowsOs) "%USERPROFILE%\\.kotatsu-desktop.fork" else "~/.kotatsu-desktop.fork"
 
                     // 1. Application Identity Card
                     Card(modifier = Modifier.fillMaxWidth()) {

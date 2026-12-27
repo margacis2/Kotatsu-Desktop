@@ -44,7 +44,7 @@ data class ChapterCbzExportProgress(
 
 class ColorizationService(
     val modelManager: ColorizationModelManager,
-    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop")
+    appRootDir: File = File(System.getProperty("user.home"), ".kotatsu-desktop.fork")
 ) {
     private val cacheRoot = File(appRootDir, "colorization_cache").apply { mkdirs() }
     private val inferenceSemaphore = Semaphore(1)
