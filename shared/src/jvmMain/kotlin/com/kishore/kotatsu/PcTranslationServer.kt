@@ -28,8 +28,9 @@ import java.net.NetworkInterface
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -101,6 +102,7 @@ class PcTranslationServer(
         .build()
 
     private var server: HttpServer? = null
+    private var serverExecutor: java.util.concurrent.ExecutorService? = null
     @Volatile
     private var activeConfig: PcTranslationServerConfig = PcTranslationServerConfig()
 
@@ -112,18 +114,40 @@ class PcTranslationServer(
     private val _state = MutableStateFlow(PcTranslationServerState())
     val state: StateFlow<PcTranslationServerState> = _state.asStateFlow()
 
+    private fun enforceLanAuthToken(config: PcTranslationServerConfig): PcTranslationServerConfig {
+        if (!config.bindLan || config.authToken.isNotBlank()) return config
+        val generated = generateToken()
+        userStore?.let { store ->
+            runCatching {
+                val cur = store.getSettings()
+                store.updateSettings(cur.copy(translationServerToken = generated))
+            }
+        }
+        return config.copy(authToken = generated)
+    }
+
     @Synchronized
     fun start(config: PcTranslationServerConfig = loadConfigFromStore()): Result<PcTranslationServerState> = runCatching {
         stop()
-        val bindPort = config.port.coerceIn(1024, 65000)
-        val srv = HttpServer.create(InetSocketAddress(config.bindHost, bindPort), 32)
-        srv.executor = Executors.newCachedThreadPool()
+        val securedConfig = enforceLanAuthToken(config)
+        val bindPort = securedConfig.port.coerceIn(1024, 65000)
+        val srv = HttpServer.create(InetSocketAddress(securedConfig.bindHost, bindPort), 32)
+        val exec = ThreadPoolExecutor(
+            4,
+            8,
+            60L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(64),
+            ThreadPoolExecutor.AbortPolicy()
+        )
+        srv.executor = exec
         registerRoutes(srv)
         srv.start()
 
         val actualPort = srv.address.port
-        val applied = config.copy(port = actualPort)
+        val applied = securedConfig.copy(port = actualPort)
         server = srv
+        serverExecutor = exec
         activeConfig = applied
         val next = buildUiState(running = true, error = null)
         _state.value = next
@@ -142,20 +166,60 @@ class PcTranslationServer(
         jobCoroutines.clear()
         runCatching { server?.stop(0) }
         server = null
+        runCatching { serverExecutor?.shutdownNow() }
+        serverExecutor = null
         _state.value = _state.value.copy(isRunning = false)
     }
 
+    @Synchronized
     fun updateConfigWhileRunning(config: PcTranslationServerConfig) {
+        val secured = enforceLanAuthToken(config)
         val wasRunning = server != null
-        if (wasRunning && (config.bindLan != activeConfig.bindLan || config.port != activeConfig.port)) {
-            start(config)
+        if (wasRunning && (secured.bindLan != activeConfig.bindLan || secured.port != activeConfig.port)) {
+            start(secured)
         } else {
-            activeConfig = config
+            activeConfig = secured
             if (wasRunning) {
                 _state.value = buildUiState(running = true, error = null)
             }
         }
     }
+
+    @Synchronized
+    fun regenerateToken(): String {
+        val nextToken = generateToken()
+        activeConfig = activeConfig.copy(authToken = nextToken)
+        userStore?.let { store ->
+            runCatching {
+                val cur = store.getSettings()
+                store.updateSettings(cur.copy(translationServerToken = nextToken))
+            }
+        }
+        if (server != null) {
+            _state.value = buildUiState(running = true, error = null)
+        }
+        return nextToken
+    }
+
+    @Synchronized
+    fun revokeToken() {
+        if (activeConfig.bindLan) {
+            regenerateToken()
+        } else {
+            activeConfig = activeConfig.copy(authToken = "")
+            userStore?.let { store ->
+                runCatching {
+                    val cur = store.getSettings()
+                    store.updateSettings(cur.copy(translationServerToken = ""))
+                }
+            }
+            if (server != null) {
+                _state.value = buildUiState(running = true, error = null)
+            }
+        }
+    }
+
+    fun currentActiveToken(): String = activeConfig.authToken
 
     fun loadConfigFromStore(): PcTranslationServerConfig {
         val s = userStore?.getSettings() ?: return PcTranslationServerConfig()
@@ -207,7 +271,7 @@ class PcTranslationServer(
         val merged = baseCap.copy(
             translationServerRunning = server != null,
             translationServerPort = activeConfig.port,
-            translationServerToken = activeConfig.authToken,
+            translationServerToken = "",
             lanIps = detectLanIpv4Addresses()
         )
         sendJson(ex, 200, json.encodeToString(merged))
@@ -220,7 +284,7 @@ class PcTranslationServer(
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
             return
         }
-        val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val body = readBoundedBodyString(ex, MAX_IMAGE_REQUEST_BYTES) ?: return
         val req = try {
             json.decodeFromString<PcColorizePageRequest>(body)
         } catch (_: Throwable) {
@@ -285,7 +349,7 @@ class PcTranslationServer(
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
             return
         }
-        val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val body = readBoundedBodyString(ex, MAX_JSON_REQUEST_BYTES) ?: return
         val root = try {
             json.parseToJsonElement(body).jsonObject
         } catch (_: Throwable) {
@@ -350,7 +414,7 @@ class PcTranslationServer(
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
             return
         }
-        val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val body = readBoundedBodyString(ex, MAX_IMAGE_REQUEST_BYTES) ?: return
         val req = try {
             json.decodeFromString<PcTranslatePageRequest>(body)
         } catch (_: Throwable) {
@@ -442,7 +506,7 @@ class PcTranslationServer(
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
             return
         }
-        val body = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+        val body = readBoundedBodyString(ex, MAX_JSON_REQUEST_BYTES) ?: return
         val req = try {
             json.decodeFromString<PcTranslateChapterRequest>(body)
         } catch (_: Throwable) {
@@ -621,9 +685,39 @@ class PcTranslationServer(
         }
     }
 
+    private fun readBoundedBodyString(ex: HttpExchange, maxBytes: Int): String? {
+        val contentLength = ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull()
+        if (contentLength != null && contentLength > maxBytes.toLong()) {
+            sendJson(ex, 413, """{"error":"Payload too large (limit ${maxBytes / (1024 * 1024)} MB)"}""")
+            return null
+        }
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        ex.requestBody.use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes.toLong()) {
+                    sendJson(ex, 413, """{"error":"Payload too large (limit ${maxBytes / (1024 * 1024)} MB)"}""")
+                    return null
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     private fun checkAuth(ex: HttpExchange): Boolean {
         val expected = activeConfig.authToken.trim()
-        if (expected.isEmpty()) return true
+        if (expected.isEmpty()) {
+            if (activeConfig.bindLan) {
+                sendJson(ex, 401, """{"error":"Unauthorized: LAN authentication token not configured"}""")
+                return false
+            }
+            return true
+        }
         val auth = ex.requestHeaders.getFirst("Authorization")?.trim().orEmpty()
         val provided = if (auth.startsWith("Bearer ", ignoreCase = true)) auth.substring(7).trim() else ""
         val ok = provided.isNotEmpty() && MessageDigest.isEqual(
@@ -668,12 +762,16 @@ class PcTranslationServer(
     private fun sendJson(ex: HttpExchange, code: Int, jsonBody: String) {
         val bytes = jsonBody.toByteArray(Charsets.UTF_8)
         ex.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
+        if (code == 413) ex.responseHeaders.set("Connection", "close")
         ex.sendResponseHeaders(code, bytes.size.toLong())
         ex.responseBody.use { it.write(bytes) }
     }
 
     companion object {
-        fun generateToken(): String = CompanionCrypto.generateSecureTokenHex(16)
+        const val MAX_JSON_REQUEST_BYTES = 2 * 1024 * 1024
+        const val MAX_IMAGE_REQUEST_BYTES = 24 * 1024 * 1024
+
+        fun generateToken(): String = CompanionCrypto.generateSecureTokenHex(24)
 
         fun detectLanIpv4Addresses(): List<String> = runCatching {
             val virtualHints = listOf(

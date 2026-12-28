@@ -7,6 +7,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipEntry
@@ -40,12 +41,34 @@ object CompanionCbzArchive {
     }
 
     fun isSafeArchiveEntryName(entryName: String): Boolean {
-        if (entryName.isBlank()) return false
+        if (entryName.isBlank() || entryName.contains('\u0000')) return false
         val normalized = entryName.replace('\\', '/')
         if (normalized.startsWith("/")) return false
-        if (normalized.contains("../") || normalized == ".." || normalized.endsWith("/..")) return false
-        if (normalized.contains('\u0000')) return false
+        // Reject Windows drive-letter paths (e.g. C:foo, C:/foo)
+        if (normalized.length >= 2 && normalized[0].isLetter() && normalized[1] == ':') return false
+        if (normalized.split('/').any { it == ".." }) return false
         return true
+    }
+
+    /**
+     * Resolves [fileName] inside [destDir] after verifying normalized canonical containment
+     * and rejecting symlink escapes.
+     */
+    fun resolveSafeDestFile(destDir: File, fileName: String): File {
+        require(fileName.isNotBlank() && !fileName.contains('\u0000')) { "Invalid destination file name" }
+        require(!fileName.contains('/') && !fileName.contains('\\') && !fileName.contains(':')) {
+            "Unsafe path separator or drive prefix in destination file name: $fileName"
+        }
+        require(fileName != "." && fileName != "..") { "Unsafe destination file name: $fileName" }
+        val basePath = destDir.canonicalFile.toPath().normalize()
+        require(!Files.isSymbolicLink(basePath)) { "Destination directory must not be a symlink" }
+        val candidate = File(destDir, fileName)
+        val candPath = candidate.canonicalFile.toPath().normalize()
+        require(candPath.startsWith(basePath) && candPath != basePath) {
+            "Blocked archive extraction outside destination directory: $fileName"
+        }
+        require(!Files.isSymbolicLink(candPath)) { "Blocked symlink target: $fileName" }
+        return candidate
     }
 
     fun isImageEntryName(entryName: String): Boolean {
@@ -232,7 +255,8 @@ object CompanionCbzArchive {
                 val rawNum = fileName.substringBeforeLast('.').takeWhile { it.isDigit() }.toIntOrNull()
                 val pageIdx = if (rawNum != null && rawNum >= 1) rawNum - 1 else extracted.size
                 val ext = fileName.substringAfterLast('.', "png").lowercase(Locale.US)
-                val outFile = File(destDir, String.format(Locale.US, "p_%04d.%s", pageIdx, ext))
+                val safeExt = if (ext in imageExtensions) ext else "png"
+                val outFile = resolveSafeDestFile(destDir, String.format(Locale.US, "p_%04d.%s", pageIdx, safeExt))
                 zip.getInputStream(entry).use { input ->
                     BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
                         while (true) {
@@ -275,7 +299,8 @@ object CompanionCbzArchive {
             require(imgEntries.isNotEmpty()) { "Archive contains no valid image pages." }
             imgEntries.forEachIndexed { idx, entry ->
                 val ext = entry.name.substringAfterLast('.', "jpg").lowercase(Locale.US)
-                val outFile = File(destDir, String.format(Locale.US, "%04d.%s", idx + 1, ext))
+                val safeExt = if (ext in imageExtensions) ext else "jpg"
+                val outFile = resolveSafeDestFile(destDir, String.format(Locale.US, "%04d.%s", idx + 1, safeExt))
                 zip.getInputStream(entry).use { input ->
                     BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { output ->
                         while (true) {
@@ -314,7 +339,7 @@ object CompanionCbzArchive {
             if (fallbackEntryName != null) {
                 ZipFile(cbzFile).use { zip ->
                     val firstImg = zip.entries().asSequence()
-                        .filter { !it.isDirectory && isImageEntryName(it.name) }
+                        .filter { !it.isDirectory && isSafeArchiveEntryName(it.name) && isImageEntryName(it.name) }
                         .minWithOrNull(compareBy({ naturalSortKey(it.name) }, { it.name }))
                         ?: return null
                     targetCoverFile.parentFile?.mkdirs()

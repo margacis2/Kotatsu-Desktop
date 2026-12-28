@@ -7,9 +7,18 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.KeyFactory
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
+import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class AppReleaseInfo(
@@ -22,11 +31,33 @@ data class AppReleaseInfo(
     val apkDownloadUrl: String? = null,
     val debDownloadUrl: String? = null,
     val flatpakDownloadUrl: String? = null,
-    val linuxJarUrl: String? = null
+    val linuxJarUrl: String? = null,
+    val expectedSha256: String? = null,
+    val signatureBase64: String? = null
 )
 
 object AppUpdateChecker {
     const val CURRENT_VERSION = "1.0.0"
+
+    /**
+     * Optional Base64-encoded X.509 SubjectPublicKeyInfo (ECDSA SHA256withECDSA) for verifying
+     * detached release signatures. Intentionally null until a real release signing keypair is
+     * provisioned in CI/release infrastructure (never invent a dummy key or embed private keys).
+     */
+    val EMBEDDED_RELEASE_PUBLIC_KEY_DER_BASE64: String? = null
+
+    /**
+     * Optional expected Windows Authenticode signer Subject / CN (e.g. "CN=Kotatsu-Redo")
+     * when Authenticode signing is provisioned in release CI.
+     */
+    val EXPECTED_AUTHENTICODE_PUBLISHER: String? = null
+
+    private val TRUSTED_DOWNLOAD_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com"
+    )
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -131,6 +162,144 @@ object AppUpdateChecker {
         return false
     }
 
+    fun isTrustedDownloadUrl(url: String): Boolean {
+        val parsed = url.trim().toHttpUrlOrNull() ?: return false
+        if (!parsed.isHttps) return false
+        val host = parsed.host.lowercase(Locale.US)
+        return TRUSTED_DOWNLOAD_HOSTS.any { allowed ->
+            host == allowed || host.endsWith(".$allowed")
+        }
+    }
+
+    fun computeFileSha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered(64 * 1024).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                md.update(buf, 0, read)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifyEcdsaSignatureOverSha256(
+        sha256Hex: String,
+        signatureBase64: String,
+        publicKeyDerBase64: String
+    ): Boolean = runCatching {
+        val keyBytes = Base64.getDecoder().decode(publicKeyDerBase64.trim())
+        val sigBytes = Base64.getDecoder().decode(signatureBase64.trim())
+        val pubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(keyBytes))
+        val verifier = Signature.getInstance("SHA256withECDSA")
+        verifier.initVerify(pubKey)
+        verifier.update(sha256Hex.lowercase(Locale.US).toByteArray(Charsets.UTF_8))
+        verifier.verify(sigBytes)
+    }.getOrDefault(false)
+
+    fun checkWindowsAuthenticodeValid(
+        file: File,
+        expectedPublisher: String? = EXPECTED_AUTHENTICODE_PUBLISHER
+    ): Boolean {
+        if (!System.getProperty("os.name").orEmpty().lowercase(Locale.US).contains("win")) return false
+        if (!file.isFile) return false
+        return runCatching {
+            val proc = ProcessBuilder(
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "\$s = Get-AuthenticodeSignature -LiteralPath \$env:KOTATSU_UPDATER_FILE; \"\$(\$s.Status)|\$(\$s.SignerCertificate.Subject)\""
+            ).apply {
+                environment()["KOTATSU_UPDATER_FILE"] = file.absolutePath
+                redirectErrorStream(true)
+            }.start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            proc.waitFor(10, TimeUnit.SECONDS)
+            if (proc.isAlive) proc.destroyForcibly()
+            val parts = out.split("|", limit = 2)
+            val status = parts.getOrNull(0)?.trim().orEmpty()
+            val subject = parts.getOrNull(1)?.trim().orEmpty()
+            if (!status.equals("Valid", ignoreCase = true) || subject.isBlank()) return@runCatching false
+            if (!expectedPublisher.isNullOrBlank()) {
+                val normPub = expectedPublisher.trim()
+                val matchesExact = subject.equals(normPub, ignoreCase = true)
+                val matchesCn = subject.split(",")
+                    .map { it.trim() }
+                    .any { it.equals("CN=$normPub", ignoreCase = true) || it.equals(normPub, ignoreCase = true) }
+                if (!matchesExact && !matchesCn) return@runCatching false
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Strictly verifies an installer before any execution:
+     * 1. Rejects empty/missing files.
+     * 2. If [expectedSha256] is provided, requires exact SHA-256 match.
+     * 3. If [publicKeyDerBase64] is configured, requires a valid cryptographic signature.
+     * 4. Checks Windows Authenticode signature (and signer identity) when running on Windows.
+     * 5. Never trusts an unsigned checksum alone: deletes [installerFile] and throws [SecurityException]
+     *    unless either a valid Authenticode signature OR a cryptographically signed checksum succeeds.
+     */
+    fun verifyInstallerBeforeExecution(
+        installerFile: File,
+        expectedSha256: String? = null,
+        signatureBase64: String? = null,
+        publicKeyDerBase64: String? = EMBEDDED_RELEASE_PUBLIC_KEY_DER_BASE64,
+        expectedPublisher: String? = EXPECTED_AUTHENTICODE_PUBLISHER,
+        authenticodeChecker: (File) -> Boolean = { f -> checkWindowsAuthenticodeValid(f, expectedPublisher) }
+    ): String {
+        if (!installerFile.isFile || installerFile.length() <= 0L) {
+            runCatching { installerFile.delete() }
+            throw SecurityException("Downloaded installer is missing or empty.")
+        }
+
+        val actualSha = computeFileSha256(installerFile)
+
+        if (!expectedSha256.isNullOrBlank()) {
+            val normExpected = expectedSha256.trim().lowercase(Locale.US)
+            if (!MessageDigest.isEqual(
+                    actualSha.toByteArray(Charsets.UTF_8),
+                    normExpected.toByteArray(Charsets.UTF_8)
+                )
+            ) {
+                runCatching { installerFile.delete() }
+                throw SecurityException(
+                    "Installer SHA-256 verification failed (expected ${normExpected.take(12)}..., got ${actualSha.take(12)}...). Execution blocked."
+                )
+            }
+        }
+
+        var signatureVerified = false
+        if (!publicKeyDerBase64.isNullOrBlank()) {
+            if (signatureBase64.isNullOrBlank()) {
+                runCatching { installerFile.delete() }
+                throw SecurityException("Installer cryptographic signature is missing. Execution blocked.")
+            }
+            signatureVerified = verifyEcdsaSignatureOverSha256(actualSha, signatureBase64, publicKeyDerBase64)
+            if (!signatureVerified) {
+                runCatching { installerFile.delete() }
+                throw SecurityException("Installer cryptographic signature is invalid. Execution blocked.")
+            }
+        }
+
+        val authenticodeValid = authenticodeChecker(installerFile)
+        val trustedByChecksumAndKey = !expectedSha256.isNullOrBlank() &&
+            !publicKeyDerBase64.isNullOrBlank() &&
+            signatureVerified
+
+        if (!authenticodeValid && !trustedByChecksumAndKey) {
+            runCatching { installerFile.delete() }
+            throw SecurityException(
+                "Installer verification failed: binary is not Authenticode-signed and no trusted checksum/release signature is configured. " +
+                    "Install manually from the official GitHub Releases page after verifying SHA-256 ($actualSha)."
+            )
+        }
+        return actualSha
+    }
+
     suspend fun downloadAndInstallUpdate(
         release: AppReleaseInfo,
         onProgress: (Float, String) -> Unit
@@ -141,18 +310,25 @@ object AppUpdateChecker {
 
             val (downloadUrl, fileName) = when {
                 os.contains("win") && release.msiDownloadUrl != null ->
-                    release.msiDownloadUrl to "Kotatsu-Redo-Fork-${release.versionTag}.msi"
+                    release.msiDownloadUrl to "Kotatsu-Redo-Fork-${release.versionTag.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.msi"
                 os.contains("linux") && isFlatpak && release.flatpakDownloadUrl != null ->
-                    release.flatpakDownloadUrl to "KotatsuDesktop-${release.versionTag}.flatpak"
+                    release.flatpakDownloadUrl to "KotatsuDesktop-${release.versionTag.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.flatpak"
                 os.contains("linux") && release.debDownloadUrl != null ->
-                    release.debDownloadUrl to "kotatsu-desktop-${release.versionTag}.deb"
+                    release.debDownloadUrl to "kotatsu-desktop-${release.versionTag.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.deb"
                 os.contains("linux") && release.flatpakDownloadUrl != null ->
-                    release.flatpakDownloadUrl to "KotatsuDesktop-${release.versionTag}.flatpak"
+                    release.flatpakDownloadUrl to "KotatsuDesktop-${release.versionTag.replace(Regex("[^a-zA-Z0-9._-]"), "_")}.flatpak"
                 else -> error("No direct auto-installer asset found for this OS. Please use the Release Page.")
+            }
+
+            if (!isTrustedDownloadUrl(downloadUrl)) {
+                throw SecurityException("Blocked untrusted update download URL.")
             }
 
             val tempDir = File(System.getProperty("java.io.tmpdir"), "kotatsu-update").apply { mkdirs() }
             val targetFile = File(tempDir, fileName)
+            val partFile = File(tempDir, "$fileName.part")
+            partFile.delete()
+            targetFile.delete()
 
             onProgress(0.02f, "Connecting to release server...")
             val dlClient = client.newBuilder()
@@ -164,48 +340,66 @@ object AppUpdateChecker {
                 .header("User-Agent", "Kotatsu-Redo-Fork/$CURRENT_VERSION")
                 .build()
 
-            dlClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
-                val body = resp.body ?: error("Empty download response")
-                val totalBytes = body.contentLength()
-                body.byteStream().use { input ->
-                    targetFile.outputStream().buffered().use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        var downloaded = 0L
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            output.write(buf, 0, read)
-                            downloaded += read
-                            if (totalBytes > 0) {
-                                val pct = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                                val mbDone = String.format("%.1f", downloaded / (1024.0 * 1024.0))
-                                val mbTotal = String.format("%.1f", totalBytes / (1024.0 * 1024.0))
-                                onProgress(pct, "Downloading $mbDone / $mbTotal MB...")
-                            } else {
-                                onProgress(0.5f, "Downloading update...")
+            try {
+                dlClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
+                    val body = resp.body ?: error("Empty download response")
+                    val totalBytes = body.contentLength()
+                    var downloaded = 0L
+                    body.byteStream().use { input ->
+                        partFile.outputStream().buffered().use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read < 0) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                if (totalBytes > 0) {
+                                    val pct = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.96f)
+                                    val mbDone = String.format("%.1f", downloaded / (1024.0 * 1024.0))
+                                    val mbTotal = String.format("%.1f", totalBytes / (1024.0 * 1024.0))
+                                    onProgress(pct, "Downloading $mbDone / $mbTotal MB...")
+                                } else {
+                                    onProgress(0.5f, "Downloading update...")
+                                }
                             }
                         }
                     }
+                    if (totalBytes > 0L && downloaded != totalBytes) {
+                        error("Interrupted update download ($downloaded / $totalBytes bytes)")
+                    }
                 }
+                Files.move(partFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } catch (e: Throwable) {
+                runCatching { partFile.delete() }
+                runCatching { targetFile.delete() }
+                throw e
             }
 
-            onProgress(1f, "Launching installer...")
+            onProgress(0.98f, "Verifying installer integrity...")
+            verifyInstallerBeforeExecution(
+                installerFile = targetFile,
+                expectedSha256 = release.expectedSha256,
+                signatureBase64 = release.signatureBase64
+            )
+
+            onProgress(1f, "Launching verified installer...")
 
             if (os.contains("win")) {
                 val localAppData = System.getenv("LOCALAPPDATA") ?: "${System.getProperty("user.home")}\\AppData\\Local"
                 val programFiles = System.getenv("ProgramFiles") ?: "C:\\Program Files"
                 val exeCandidates = listOf(
+                    "$programFiles\\KotatsuRedoFork\\KotatsuDesktop.exe",
                     "$programFiles\\KotatsuDesktop\\KotatsuDesktop.exe",
                     "$programFiles\\Kotatsu-Redo (Fork)\\KotatsuDesktop.exe",
-                    "$programFiles\\Kotatsu Desktop\\Kotatsu Desktop.exe",
-                    "$localAppData\\KotatsuDesktop\\KotatsuDesktop.exe",
-                    "$localAppData\\Kotatsu-Redo (Fork)\\KotatsuDesktop.exe",
-                    "$localAppData\\Kotatsu Desktop\\Kotatsu Desktop.exe"
+                    "$localAppData\\KotatsuRedoFork\\KotatsuDesktop.exe",
+                    "$localAppData\\KotatsuDesktop\\KotatsuDesktop.exe"
                 )
                 val exePath = exeCandidates.firstOrNull { File(it).exists() }
-                    ?: "$programFiles\\KotatsuDesktop\\KotatsuDesktop.exe"
+                    ?: "$programFiles\\KotatsuRedoFork\\KotatsuDesktop.exe"
 
+                val safeMsiPath = targetFile.absolutePath.replace("\"", "")
+                val safeExePath = exePath.replace("\"", "")
                 val scriptFile = File(tempDir, "apply_update.bat")
                 scriptFile.writeText(
                     """
@@ -213,8 +407,8 @@ object AppUpdateChecker {
                     timeout /t 2 /nobreak > nul
                     taskkill /F /IM KotatsuDesktop.exe > nul 2>&1
                     timeout /t 1 /nobreak > nul
-                    msiexec /i "${targetFile.absolutePath}" /passive /norestart
-                    if exist "$exePath" start "" "$exePath"
+                    msiexec /i "$safeMsiPath" /passive /norestart
+                    if exist "$safeExePath" start "" "$safeExePath"
                     """.trimIndent()
                 )
                 ProcessBuilder("cmd.exe", "/c", "start", "/min", "", scriptFile.absolutePath).start()

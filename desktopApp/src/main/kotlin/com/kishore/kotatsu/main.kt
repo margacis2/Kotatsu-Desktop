@@ -540,7 +540,7 @@ fun main(args: Array<String>) = application {
                                                     kotlin.system.exitProcess(0)
                                                 }.onFailure {
                                                     isInstallingUpdate = false
-                                                    openUrlCrossPlatform(AppUpdateChecker.getBestDownloadUrl(update))
+                                                    openUrlCrossPlatform(update.releasePageUrl)
                                                 }
                                             }
                                         }
@@ -740,8 +740,8 @@ fun main(args: Array<String>) = application {
                                                 exitApplication()
                                                 kotlin.system.exitProcess(0)
                                             }.onFailure {
-                                            isInstallingUpdate = false
-                                                openUrlCrossPlatform(AppUpdateChecker.getBestDownloadUrl(update))
+                                                isInstallingUpdate = false
+                                                openUrlCrossPlatform(update.releasePageUrl)
                                                 showAppUpdateDialog = false
                                             }
                                         }

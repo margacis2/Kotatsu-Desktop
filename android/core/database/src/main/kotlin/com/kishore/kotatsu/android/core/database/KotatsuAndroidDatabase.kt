@@ -1348,8 +1348,18 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
             ZipInputStream(bytes.inputStream()).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    if (!entry.isDirectory && entry.name.endsWith(".json", ignoreCase = true)) {
-                        extracted = zis.bufferedReader(Charsets.UTF_8).readText()
+                    if (!entry.isDirectory && !entry.name.contains("..") && entry.name.endsWith(".json", ignoreCase = true)) {
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val n = zis.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            require(total <= 64L * 1024L * 1024L) { "Backup JSON exceeds 64 MB limit" }
+                            out.write(buf, 0, n)
+                        }
+                        extracted = out.toString(Charsets.UTF_8.name())
                         break
                     }
                     entry = zis.nextEntry

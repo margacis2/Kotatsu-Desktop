@@ -159,4 +159,103 @@ class PcTranslationServerTest {
             srv.stop()
         }
     }
+
+    @Test
+    fun lanMode_autoGeneratesToken_rejectsEmptyOrInvalid_andSupportsRegenerationAndRevocation() {
+        val srv = PcTranslationServer()
+        // Starting in LAN mode with empty token must auto-generate a secure token
+        val st = srv.start(PcTranslationServerConfig(bindLan = true, port = 0, authToken = "")).getOrThrow()
+        try {
+            assertTrue(st.authRequired, "LAN mode must always require authentication")
+            val autoToken = srv.currentActiveToken()
+            assertTrue(autoToken.length >= 32, "Auto-generated LAN token must be high-entropy")
+
+            val base = "http://127.0.0.1:${st.port}"
+            // Missing token -> 401
+            http.newCall(Request.Builder().url("$base/api/v1/translate/capabilities").get().build()).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+            // Empty Bearer token -> 401
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Authorization", "Bearer ").get().build()
+            ).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+            // Wrong token -> 401
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Authorization", "Bearer wrong-token").get().build()
+            ).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+            // Valid auto-generated token -> 200
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Authorization", "Bearer $autoToken").get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+            }
+            // AI capabilities must not leak the active token in JSON
+            http.newCall(
+                Request.Builder().url("$base/api/v1/ai/capabilities")
+                    .header("Authorization", "Bearer $autoToken").get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                assertFalse(r.body.string().contains(autoToken), "Token must not be echoed in capabilities response")
+            }
+
+            // Regenerating token invalidates previous token immediately
+            val rotatedToken = srv.regenerateToken()
+            assertNotEquals(autoToken, rotatedToken)
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Authorization", "Bearer $autoToken").get().build()
+            ).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Authorization", "Bearer $rotatedToken").get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+            }
+
+            // Revoking token in LAN mode rotates/blocks old token without disabling auth
+            srv.revokeToken()
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Authorization", "Bearer $rotatedToken").get().build()
+            ).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+        } finally {
+            srv.stop()
+        }
+    }
+
+    @Test
+    fun textBatch_rejectsOversizedJsonPayload() {
+        val srv = PcTranslationServer()
+        val st = srv.start(PcTranslationServerConfig(bindLan = false, port = 0)).getOrThrow()
+        try {
+            val base = "http://127.0.0.1:${st.port}"
+            val oversized = "x".repeat(PcTranslationServer.MAX_JSON_REQUEST_BYTES + 128)
+            val outcome = runCatching {
+                http.newCall(
+                    Request.Builder().url("$base/api/v1/translate/text")
+                        .post(oversized.toRequestBody(mediaJson))
+                        .build()
+                ).execute().use { it.code }
+            }
+            // Server either returns HTTP 413 immediately or closes the connection mid-stream
+            if (outcome.isSuccess) {
+                assertEquals(413, outcome.getOrThrow())
+            } else {
+                assertTrue(outcome.exceptionOrNull() is java.io.IOException)
+            }
+        } finally {
+            srv.stop()
+        }
+    }
 }

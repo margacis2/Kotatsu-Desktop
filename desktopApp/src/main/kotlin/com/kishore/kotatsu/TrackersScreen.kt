@@ -294,7 +294,7 @@ internal fun TrackersScreen(
                             Text("Stop")
                         }
                     } else {
-                        Button(onClick = { srv.start() }, shape = RoundedCornerShape(8.dp)) {
+                        Button(onClick = { srv.start(bindLan = true) }, shape = RoundedCornerShape(8.dp)) {
                             Text("Start LAN Sync")
                         }
                     }

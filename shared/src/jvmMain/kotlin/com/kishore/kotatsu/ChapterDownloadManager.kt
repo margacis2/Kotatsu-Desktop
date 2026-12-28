@@ -255,8 +255,9 @@ class ChapterDownloadManager(
                         .filter { !it.isDirectory && CompanionCbzArchive.isImageEntryName(it.name) }
                         .sortedBy { it.name }
                         .forEachIndexed { idx, entry ->
-                            val ext = entry.name.substringAfterLast('.', "jpg")
-                            val out = File(extractDir, String.format("%04d.%s", idx, ext))
+                            val ext = entry.name.substringAfterLast('.', "jpg").lowercase(java.util.Locale.US)
+                                .takeIf { it.all(Char::isLetterOrDigit) } ?: "jpg"
+                            val out = CompanionCbzArchive.resolveSafeDestFile(extractDir, String.format("%04d.%s", idx, ext))
                             zip.getInputStream(entry).use { input -> out.writeBytes(input.readBytes()) }
                         }
                 }
@@ -1040,7 +1041,10 @@ class ChapterDownloadManager(
                         }
                 } else if (item.isFile && item.name.endsWith(".cbz", ignoreCase = true)) {
                     ZipFile(item).use { inner ->
-                        inner.entries().asSequence().filter { !it.isDirectory }.sortedBy { it.name }.forEach { e ->
+                        inner.entries().asSequence()
+                            .filter { !it.isDirectory && CompanionCbzArchive.isSafeArchiveEntryName(it.name) }
+                            .sortedBy { it.name }
+                            .forEach { e ->
                             zos.putNextEntry(ZipEntry("${item.nameWithoutExtension}/${e.name}"))
                             inner.getInputStream(e).use { zos.write(it.readBytes()) }
                             zos.closeEntry()

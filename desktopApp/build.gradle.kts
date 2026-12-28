@@ -28,6 +28,7 @@ dependencies {
     implementation("org.jsoup:jsoup:1.24.1")
     implementation("org.json:json:20261213")
     compileOnly("com.microsoft.onnxruntime:onnxruntime:1.32.0")
+    testImplementation(kotlin("test"))
 
 }
 

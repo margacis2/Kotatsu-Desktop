@@ -885,6 +885,20 @@ class UserDataStore(
         )
     }
 
+    private fun readBoundedZipEntryBytes(zis: ZipInputStream, maxBytes: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = zis.read(buf)
+            if (n <= 0) break
+            total += n
+            require(total <= maxBytes.toLong()) { "ZIP entry exceeds ${maxBytes / (1024 * 1024)} MB safety limit" }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     /**
      * Imports favorites and reading history from an official Android Kotatsu `.bk.zip` backup file,
      * merging them safely with existing desktop data.
@@ -896,14 +910,14 @@ class UserDataStore(
         ZipInputStream(zipFile.inputStream().buffered()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                if (!entry.isDirectory) {
+                if (!entry.isDirectory && !entry.name.contains("..")) {
                     val entryName = entry.name.substringAfterLast('/').substringBefore('.')
                     when (entryName.lowercase()) {
                         "favourites", "favorites" -> {
-                            favouritesJsonText = zis.readBytes().toString(Charsets.UTF_8)
+                            favouritesJsonText = readBoundedZipEntryBytes(zis, 64 * 1024 * 1024).toString(Charsets.UTF_8)
                         }
                         "history" -> {
-                            historyJsonText = zis.readBytes().toString(Charsets.UTF_8)
+                            historyJsonText = readBoundedZipEntryBytes(zis, 64 * 1024 * 1024).toString(Charsets.UTF_8)
                         }
                     }
                 }

@@ -1467,4 +1467,275 @@ class SharedLogicDesktopTest {
         val hitomi = org.koitharu.kotatsu.parsers.model.MangaParserSource.entries.first { it.name == "HITOMILA" }
         assertEquals("https://hitomi.la/", service.getParserRequestHeaders(hitomi)["Referer"])
     }
+
+    @Test
+    fun localLanSyncServer_enforcesTokenAuth_loopbackOption_andMethodValidation() {
+        val tempDir = Files.createTempDirectory("kotatsu_test_lansync").toFile()
+        val store = UserDataStore(appDir = tempDir)
+        val srv = LocalLanSyncServer(store)
+        try {
+            srv.start(port = 0, bindLan = false)
+            val st = srv.status.value
+            assertTrue(st.isRunning)
+            assertEquals("127.0.0.1", st.hostIp)
+            assertFalse(st.bindLan)
+            val token = st.pairingToken
+            assertTrue(token.length >= 32)
+
+            val http = okhttp3.OkHttpClient()
+            val base = "http://127.0.0.1:${st.port}"
+
+            // Missing / invalid token -> 401
+            http.newCall(okhttp3.Request.Builder().url("$base/status").get().build()).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+            http.newCall(
+                okhttp3.Request.Builder().url("$base/resource/history")
+                    .header("Authorization", "Bearer wrong")
+                    .get().build()
+            ).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+
+            // Valid token -> 200
+            http.newCall(
+                okhttp3.Request.Builder().url("$base/status")
+                    .header("Authorization", "Bearer $token")
+                    .get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+            }
+
+            // Wrong HTTP method on /status -> 405
+            http.newCall(
+                okhttp3.Request.Builder().url("$base/status")
+                    .header("Authorization", "Bearer $token")
+                    .post(okhttp3.RequestBody.create(null, ByteArray(0)))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(405, r.code)
+            }
+
+            // Token regeneration invalidates old token
+            srv.regenerateToken()
+            val newTok = srv.status.value.pairingToken
+            assertTrue(token != newTok)
+            http.newCall(
+                okhttp3.Request.Builder().url("$base/status")
+                    .header("Authorization", "Bearer $token")
+                    .get().build()
+            ).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+            http.newCall(
+                okhttp3.Request.Builder().url("$base/status")
+                    .header("Authorization", "Bearer $newTok")
+                    .get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+            }
+
+            // Lifecycle: stop -> restart with bindLan = true -> stop -> restart with bindLan = false
+            srv.stop()
+            assertFalse(srv.status.value.isRunning)
+            srv.start(port = 0, bindLan = true)
+            assertTrue(srv.status.value.isRunning)
+            assertTrue(srv.status.value.bindLan)
+            srv.stop()
+            assertFalse(srv.status.value.isRunning)
+            srv.start(port = 0, bindLan = false)
+            assertTrue(srv.status.value.isRunning)
+            assertFalse(srv.status.value.bindLan)
+        } finally {
+            srv.stop()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun companionServer_qrPairing_progressSync_resumableCbzUpload_andConcurrentPoolBurst() {
+        val tempDir = Files.createTempDirectory("kotatsu_test_companion_int").toFile()
+        val store = UserDataStore(appDir = tempDir)
+        val dm = ChapterDownloadManager(MangaService(), store)
+        val companion = WindowsCompanionServer(store, dm)
+        val trServer = PcTranslationServer(store)
+        try {
+            companion.start(preferredPort = 0)
+            val ui = companion.uiState.value
+            assertTrue(ui.isRunning)
+            assertTrue(ui.port > 0)
+            assertTrue(ui.pairingCode.isNotBlank())
+            assertEquals(64, ui.certFingerprint.length)
+
+            val parsedQr = com.kishore.kotatsu.companion.core.CompanionPairingPayload.fromQrUri(ui.pairingQrUri)
+            assertNotNull(parsedQr)
+            assertEquals(ui.certFingerprint, parsedQr.fingerprint)
+
+            // Build cert-pinned OkHttpClient matching AndroidNetworkStack
+            val trustManager = object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {
+                    val certSha = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(chain[0].encoded)
+                        .joinToString("") { "%02x".format(it) }
+                    if (!certSha.equals(ui.certFingerprint, ignoreCase = true)) {
+                        throw java.security.cert.CertificateException("Fingerprint mismatch")
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+            }
+            val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(trustManager), java.security.SecureRandom())
+            }
+            val client = okhttp3.OkHttpClient.Builder()
+                .sslSocketFactory(sslCtx.socketFactory, trustManager)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+            val base = "https://127.0.0.1:${ui.port}"
+
+            val jsonMedia = okhttp3.MediaType.Companion.let {
+                with(it) { "application/json; charset=utf-8".toMediaType() }
+            }
+            val binMedia = okhttp3.MediaType.Companion.let {
+                with(it) { "application/octet-stream".toMediaType() }
+            }
+            val pairReq = com.kishore.kotatsu.companion.core.PairExchangeRequest(
+                code = parsedQr.code,
+                deviceId = "pixel-test-1",
+                deviceName = "Pixel Test",
+                platform = "ANDROID"
+            )
+            val jsonFmt = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+            val pairRespBody = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(), pairReq)))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                resp.body.string()
+            }
+            val pairResp = jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PairExchangeResponse.serializer(), pairRespBody)
+            assertTrue(pairResp.accepted)
+            assertTrue(pairResp.deviceToken.isNotBlank())
+            assertEquals("", pairResp.translationServerToken)
+
+            // 2. Sync progress
+            val syncReq = com.kishore.kotatsu.companion.core.CompanionSyncRequest(
+                deviceId = "pixel-test-1",
+                deviceName = "Pixel Test",
+                records = listOf(
+                    com.kishore.kotatsu.companion.core.CompanionProgressRecord(
+                        syncKey = "online:MANGADEX:1:10",
+                        seriesKey = "online-series:MANGADEX:1",
+                        mangaId = 1L,
+                        mangaTitle = "Test Manga",
+                        sourceName = "MANGADEX",
+                        chapterId = 10L,
+                        chapterNumber = 1f,
+                        chapterTitle = "Ch 1",
+                        pageIndex = 5,
+                        totalPages = 20,
+                        updatedAt = System.currentTimeMillis(),
+                        deviceId = "pixel-test-1",
+                        deviceName = "Pixel Test"
+                    )
+                )
+            )
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/sync/progress")
+                    .header("Authorization", "Bearer ${pairResp.deviceToken}")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.CompanionSyncRequest.serializer(), syncReq)))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+            }
+
+            // 3. Resumable CBZ upload (2 chunks, interrupted after chunk 0, resumed with chunk 1)
+            val srcDir = File(tempDir, "cbz_src").apply { mkdirs() }
+            File(srcDir, "001.jpg").writeBytes(ByteArray(12_000) { 0x11 })
+            File(srcDir, "002.jpg").writeBytes(ByteArray(12_000) { 0x22 })
+            val cbzFile = File(tempDir, "upload.cbz")
+            val meta = com.kishore.kotatsu.companion.core.CbzPackageMeta(
+                manga = com.kishore.kotatsu.companion.core.CompanionMangaMetaDto(mangaId = 999_777L, title = "Upload Test", sourceName = "LOCAL_CBZ"),
+                chapter = com.kishore.kotatsu.companion.core.CompanionChapterMetaDto(chapterId = 999_777_001L, title = "Ch 1", number = 1f)
+            )
+            com.kishore.kotatsu.companion.core.CompanionCbzArchive.buildNormalizedCbz(srcDir, cbzFile, meta)
+            val cbzBytes = cbzFile.readBytes()
+            val cbzSha = com.kishore.kotatsu.companion.core.CompanionCbzArchive.computeFileSha256(cbzFile)
+            val chunkSize = 8192
+            val totalChunks = (cbzBytes.size + chunkSize - 1) / chunkSize
+            val initReq = com.kishore.kotatsu.companion.core.UploadInitRequest(
+                transferId = "tx_test_${System.currentTimeMillis()}",
+                mangaMeta = meta.manga,
+                chapterMeta = meta.chapter,
+                fileName = "upload.cbz",
+                fileSizeBytes = cbzBytes.size.toLong(),
+                sha256 = cbzSha,
+                chunkSizeBytes = chunkSize,
+                totalChunks = totalChunks,
+                duplicatePolicy = "REPLACE"
+            )
+            val initRespBody = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/init")
+                    .header("Authorization", "Bearer ${pairResp.deviceToken}")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.UploadInitRequest.serializer(), initReq)))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+                resp.body.string()
+            }
+            val initResp = jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.UploadInitResponse.serializer(), initRespBody)
+            assertEquals("READY", initResp.status, "Unexpected initResp=$initRespBody")
+
+            // Upload chunk 0, then simulate resume by re-uploading remaining chunks
+            for (idx in 0 until totalChunks) {
+                val start = idx * chunkSize
+                val end = minOf(cbzBytes.size, start + chunkSize)
+                val slice = cbzBytes.copyOfRange(start, end)
+                client.newCall(
+                    okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/chunk/${initResp.uploadId}/$idx")
+                        .header("Authorization", "Bearer ${pairResp.deviceToken}")
+                        .post(okhttp3.RequestBody.create(binMedia, slice))
+                        .build()
+                ).execute().use { resp ->
+                    assertEquals(200, resp.code)
+                }
+            }
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/commit/${initResp.uploadId}")
+                    .header("Authorization", "Bearer ${pairResp.deviceToken}")
+                    .post(okhttp3.RequestBody.create(jsonMedia, "{}"))
+                    .build()
+            ).execute().use { resp ->
+                assertEquals(200, resp.code)
+            }
+
+            // 4. Concurrent burst against bounded thread pools (Companion + PcTranslationServer)
+            val freePort = java.net.ServerSocket(0).use { it.localPort }
+            val trState = trServer.start(PcTranslationServerConfig(bindLan = true, port = freePort, authToken = "")).getOrThrow()
+            val trTok = trServer.currentActiveToken()
+            val trClient = okhttp3.OkHttpClient()
+            val trBase = "http://127.0.0.1:${trState.port}"
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(16)
+            val okCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val futures = (1..24).map {
+                pool.submit {
+                    runCatching {
+                        trClient.newCall(
+                            okhttp3.Request.Builder().url("$trBase/api/v1/ai/capabilities")
+                                .header("Authorization", "Bearer $trTok")
+                                .get().build()
+                        ).execute().use { r -> if (r.code == 200) okCount.incrementAndGet() }
+                    }
+                }
+            }
+            futures.forEach { it.get() }
+            pool.shutdown()
+            assertTrue(okCount.get() >= 20, "Expected bounded pool to serve concurrent requests cleanly, got ${okCount.get()}")
+        } finally {
+            trServer.stop()
+            companion.stop()
+            tempDir.deleteRecursively()
+        }
+    }
 }

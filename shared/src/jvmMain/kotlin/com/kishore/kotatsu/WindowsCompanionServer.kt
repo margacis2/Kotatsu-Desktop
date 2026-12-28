@@ -15,9 +15,11 @@ import kotlinx.serialization.json.*
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.*
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 
@@ -138,7 +140,14 @@ class WindowsCompanionServer(
             val sslContext = identity.buildServerSslContext()
 
             val backend = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 64)
-            backend.executor = Executors.newCachedThreadPool()
+            backend.executor = ThreadPoolExecutor(
+                4,
+                32,
+                60L,
+                TimeUnit.SECONDS,
+                ArrayBlockingQueue(64),
+                ThreadPoolExecutor.AbortPolicy()
+            )
             registerContexts(backend, pcName, identity)
             backend.start()
             val backendPort = backend.address.port
@@ -172,7 +181,14 @@ class WindowsCompanionServer(
                 srvSocket.enabledProtocols = preferredProtocols
             }
 
-            val executor = Executors.newCachedThreadPool()
+            val executor = ThreadPoolExecutor(
+                4,
+                64,
+                60L,
+                TimeUnit.SECONDS,
+                ArrayBlockingQueue(64),
+                ThreadPoolExecutor.AbortPolicy()
+            )
             httpBackend = backend
             tlsServerSocket = srvSocket
             bridgeExecutor = executor
@@ -409,7 +425,7 @@ class WindowsCompanionServer(
                     return@createContext
                 }
 
-                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val reqBody = readBoundedBody(ex, 4 * 1024 * 1024) ?: return@createContext
                 val req = json.decodeFromString<PairExchangeRequest>(reqBody)
                 val normProvided = CompanionCrypto.normalizePairingCode(req.code)
                 val normExpected = CompanionCrypto.normalizePairingCode(currentPairingCode)
@@ -466,7 +482,7 @@ class WindowsCompanionServer(
                     serverCertSha256 = identity.sha256Fingerprint,
                     translationServerRunning = trSt?.isRunning == true,
                     translationServerPort = trSt?.port ?: userStore.getSettings().translationServerPort,
-                    translationServerToken = userStore.getSettings().translationServerToken,
+                    translationServerToken = "",
                     pcAiColorizeReady = aiCaps?.colorizationReady == true,
                     pcAiTranslateReady = aiCaps?.translationReady == true
                 )
@@ -493,7 +509,7 @@ class WindowsCompanionServer(
                 theme = resolveCurrentThemeDto(),
                 translationServerRunning = trSt?.isRunning == true,
                 translationServerPort = trSt?.port ?: userStore.getSettings().translationServerPort,
-                translationServerToken = userStore.getSettings().translationServerToken,
+                translationServerToken = "",
                 translationServerLanIps = trSt?.lanIps ?: detectLanIpv4Addresses(),
                 pcAiColorizeReady = aiCaps?.colorizationReady == true,
                 pcAiTranslateReady = aiCaps?.translationReady == true
@@ -711,9 +727,11 @@ class WindowsCompanionServer(
         srv.createContext("/api/v1/cbz/upload/init") { ex ->
             val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             runCatching {
-                val req = json.decodeFromString<UploadInitRequest>(
-                    ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
-                )
+                val reqBody = readBoundedBody(ex, 4 * 1024 * 1024) ?: return@createContext
+                val req = json.decodeFromString<UploadInitRequest>(reqBody)
+                require(req.chunkSizeBytes in 4096..(16 * 1024 * 1024)) { "Invalid chunkSizeBytes" }
+                require(req.totalChunks in 1..200_000) { "Invalid totalChunks" }
+                require(req.fileSizeBytes in 1L..(2L * 1024L * 1024L * 1024L)) { "Invalid fileSizeBytes" }
                 val freeBytes = downloadManager.defaultDownloadsDir.usableSpace
                 if (freeBytes < req.fileSizeBytes + 20L * 1024L * 1024L) {
                     val out = UploadInitResponse(
@@ -821,6 +839,7 @@ class WindowsCompanionServer(
                     return@createContext
                 }
 
+                val maxChunkRead = session.initReq.chunkSizeBytes.toLong() + 4096L
                 val offset = chunkIdx.toLong() * session.initReq.chunkSizeBytes.toLong()
                 var bytesWritten = 0L
                 synchronized(session.partFile) {
@@ -831,8 +850,11 @@ class WindowsCompanionServer(
                             while (true) {
                                 val n = input.read(buf)
                                 if (n <= 0) break
-                                raf.write(buf, 0, n)
                                 bytesWritten += n
+                                if (bytesWritten > maxChunkRead) {
+                                    error("Chunk exceeds declared chunkSizeBytes")
+                                }
+                                raf.write(buf, 0, n)
                             }
                         }
                     }
@@ -922,11 +944,11 @@ class WindowsCompanionServer(
 
         // 9. Exact Reading Progress & Conflict Sync
         srv.createContext("/api/v1/sync/progress") { ex ->
-            requireAuthenticatedDevice(ex) ?: return@createContext
+            val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             runCatching {
-                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val reqBody = readBoundedBody(ex, 8 * 1024 * 1024) ?: return@createContext
                 val req = if (reqBody.isBlank()) {
-                    CompanionSyncRequest(deviceId = "android", deviceName = "Android")
+                    CompanionSyncRequest(deviceId = dev.deviceId, deviceName = dev.deviceName)
                 } else {
                     json.decodeFromString<CompanionSyncRequest>(reqBody)
                 }
@@ -951,7 +973,7 @@ class WindowsCompanionServer(
                     val bundle = userStore.exportEncryptedSyncBundle(secret)
                     sendJson(ex, 200, json.encodeToString(CompanionEncryptedPullResponse(available = true, bundle = bundle)))
                 } else if (ex.requestMethod.equals("POST", ignoreCase = true)) {
-                    val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                    val reqBody = readBoundedBody(ex, 24 * 1024 * 1024) ?: return@createContext
                     val bundle = json.decodeFromString<CompanionEncryptedBundleDto>(reqBody)
                     val importedCount = userStore.importEncryptedSyncBundle(bundle, secret).getOrThrow()
                     refreshUiState(lastSyncAtOverride = System.currentTimeMillis())
@@ -976,7 +998,7 @@ class WindowsCompanionServer(
                 pcName = userStore.ensureCompanionDeviceIdentity().second,
                 translationServerRunning = trSt?.isRunning == true,
                 translationServerPort = trSt?.port ?: userStore.getSettings().translationServerPort,
-                translationServerToken = userStore.getSettings().translationServerToken,
+                translationServerToken = "",
                 lanIps = detectLanIpv4Addresses()
             )
             sendJson(ex, 200, json.encodeToString(merged))
@@ -994,7 +1016,7 @@ class WindowsCompanionServer(
                 return@createContext
             }
             runCatching {
-                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val reqBody = readBoundedBody(ex, 24 * 1024 * 1024) ?: return@createContext
                 val req = json.decodeFromString<PcColorizePageRequest>(reqBody)
                 val resp = runBlocking { handler.colorizePage(req) }
                 sendJson(ex, if (resp.success) 200 else 500, json.encodeToString(resp))
@@ -1030,7 +1052,7 @@ class WindowsCompanionServer(
                 return@createContext
             }
             runCatching {
-                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val reqBody = readBoundedBody(ex, 24 * 1024 * 1024) ?: return@createContext
                 val req = json.decodeFromString<PcTranslatePageRequest>(reqBody)
                 val resp = runBlocking { handler.translatePage(req) }
                 sendJson(ex, if (resp.success) 200 else 500, json.encodeToString(resp))
@@ -1169,6 +1191,30 @@ class WindowsCompanionServer(
             runCatching { client.close() }
             runCatching { upFuture?.cancel(true) }
         }
+    }
+
+    private fun readBoundedBody(ex: HttpExchange, maxBytes: Int): String? {
+        val len = ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull()
+        if (len != null && len > maxBytes.toLong()) {
+            sendJson(ex, 413, """{"error":"Payload too large"}""")
+            return null
+        }
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        ex.requestBody.use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes.toLong()) {
+                    sendJson(ex, 413, """{"error":"Payload too large"}""")
+                    return null
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     private fun requireAuthenticatedDevice(ex: HttpExchange): PairedDeviceInfo? {

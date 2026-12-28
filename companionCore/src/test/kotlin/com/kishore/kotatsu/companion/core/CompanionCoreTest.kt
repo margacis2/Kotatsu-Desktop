@@ -172,6 +172,19 @@ class CompanionCoreTest {
             assertFails {
                 CompanionCbzArchive.extractImagesSafely(evilZip, File(dir, "evil_out"))
             }
+
+            // Verify drive-letter, absolute, NUL, and separator checks
+            assertFalse(CompanionCbzArchive.isSafeArchiveEntryName("C:evil.png"))
+            assertFalse(CompanionCbzArchive.isSafeArchiveEntryName("C:\\evil.png"))
+            assertFalse(CompanionCbzArchive.isSafeArchiveEntryName("/etc/passwd"))
+            assertFalse(CompanionCbzArchive.isSafeArchiveEntryName("a\\..\\evil.png"))
+            assertFalse(CompanionCbzArchive.isSafeArchiveEntryName("good.png\u0000.jpg"))
+            assertTrue(CompanionCbzArchive.isSafeArchiveEntryName("chapter_01/001.jpg"))
+
+            val resolved = CompanionCbzArchive.resolveSafeDestFile(outDir, "0003.jpg")
+            assertEquals(outDir.canonicalFile, resolved.parentFile.canonicalFile)
+            assertFails { CompanionCbzArchive.resolveSafeDestFile(outDir, "../escape.jpg") }
+            assertFails { CompanionCbzArchive.resolveSafeDestFile(outDir, "C:drive.jpg") }
         } finally {
             dir.deleteRecursively()
         }
