@@ -604,4 +604,71 @@ object AppIcons {
             }
         }
     }
+
+    val Translate: ImageVector by lazy {
+        vec("Translate") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(4f, 5f); lineTo(11f, 5f)
+                moveTo(7.5f, 3f); lineTo(7.5f, 5f)
+                moveTo(9.5f, 5f); curveTo(9.2f, 9.2f, 6.8f, 12.2f, 4f, 14f)
+                moveTo(5.5f, 8.5f); curveTo(6.6f, 10.6f, 8.4f, 12.5f, 10.5f, 13.5f)
+                moveTo(12.5f, 20f); lineTo(16.5f, 10f); lineTo(20.5f, 20f)
+                moveTo(14f, 16.5f); lineTo(19f, 16.5f)
+            }
+        }
+    }
+
+    val Visibility: ImageVector by lazy {
+        vec("Visibility") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 4.5f)
+                curveTo(7f, 4.5f, 2.73f, 7.61f, 1f, 12f)
+                curveTo(2.73f, 16.39f, 7f, 19.5f, 12f, 19.5f)
+                curveTo(17f, 19.5f, 21.27f, 16.39f, 23f, 12f)
+                curveTo(21.27f, 7.61f, 17f, 4.5f, 12f, 4.5f); close()
+                moveTo(12f, 17f)
+                curveTo(9.24f, 17f, 7f, 14.76f, 7f, 12f)
+                curveTo(7f, 9.24f, 9.24f, 7f, 12f, 7f)
+                curveTo(14.76f, 7f, 17f, 9.24f, 17f, 12f)
+                curveTo(17f, 14.76f, 14.76f, 17f, 12f, 17f); close()
+                moveTo(12f, 9f)
+                curveTo(10.34f, 9f, 9f, 10.34f, 9f, 12f)
+                curveTo(9f, 13.66f, 10.34f, 15f, 12f, 15f)
+                curveTo(13.66f, 15f, 15f, 13.66f, 15f, 12f)
+                curveTo(15f, 10.34f, 13.66f, 9f, 12f, 9f); close()
+            }
+        }
+    }
+
+    val VisibilityOff: ImageVector by lazy {
+        vec("VisibilityOff") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(17.94f, 17.94f)
+                curveTo(16.23f, 19.24f, 14.17f, 20f, 12f, 20f)
+                curveTo(5.6f, 20f, 2f, 12f, 2f, 12f)
+                curveTo(3.2f, 9.6f, 5.1f, 7.6f, 7.3f, 6.2f)
+                moveTo(10.6f, 5.1f)
+                curveTo(11.06f, 5.03f, 11.53f, 5f, 12f, 5f)
+                curveTo(18.4f, 5f, 22f, 12f, 22f, 12f)
+                curveTo(21.4f, 13.2f, 20.6f, 14.4f, 19.7f, 15.4f)
+                moveTo(9.9f, 9.9f)
+                curveTo(9.35f, 10.45f, 9f, 11.19f, 9f, 12f)
+                curveTo(9f, 13.66f, 10.34f, 15f, 12f, 15f)
+                curveTo(12.81f, 15f, 13.55f, 14.65f, 14.1f, 14.1f)
+                moveTo(2f, 2f); lineTo(22f, 22f)
+            }
+        }
+    }
 }

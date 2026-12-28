@@ -8,8 +8,10 @@ import android.os.Build
 import com.kishore.kotatsu.android.core.common.*
 import com.kishore.kotatsu.companion.core.CompanionBookmarkDto
 import com.kishore.kotatsu.companion.core.CompanionCrypto
+import com.kishore.kotatsu.companion.core.CompanionEncryptedBundleDto
 import com.kishore.kotatsu.companion.core.CompanionProgressRecord
 import com.kishore.kotatsu.companion.core.CompanionSyncMerger
+import com.kishore.kotatsu.companion.core.CompanionSyncRequest
 import com.kishore.kotatsu.companion.core.SyncConflictRecord
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +19,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -93,6 +100,9 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     private val _colorizedPages = MutableStateFlow<Map<String, List<AndroidColorizedPageRecord>>>(emptyMap())
     val colorizedPages: StateFlow<Map<String, List<AndroidColorizedPageRecord>>> = _colorizedPages.asStateFlow()
+
+    private val _translatedPages = MutableStateFlow<Map<String, AndroidTranslatedPageRecord>>(emptyMap())
+    val translatedPages: StateFlow<Map<String, AndroidTranslatedPageRecord>> = _translatedPages.asStateFlow()
 
     init {
         ensureDeviceIdentityAndLoad()
@@ -236,6 +246,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         db.execSQL("CREATE INDEX idx_color_page ON colorized_pages(page_key)")
 
         createV2Tables(db)
+        createV4Tables(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -308,6 +319,44 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun createV4Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS translated_pages (
+                id TEXT PRIMARY KEY,
+                page_key TEXT NOT NULL,
+                manga_id INTEGER NOT NULL,
+                chapter_id INTEGER NOT NULL,
+                page_index INTEGER NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                detected_language TEXT NOT NULL,
+                target_language TEXT NOT NULL,
+                ocr_model_id TEXT NOT NULL,
+                translation_provider_id TEXT NOT NULL,
+                inpaint_model_id TEXT NOT NULL,
+                inpainting_applied INTEGER NOT NULL DEFAULT 0,
+                translated_path TEXT NOT NULL,
+                inpainted_path TEXT NOT NULL DEFAULT '',
+                metadata_json_path TEXT NOT NULL DEFAULT '',
+                block_count INTEGER NOT NULL DEFAULT 0,
+                processing_ms INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_trans_page_key ON translated_pages(page_key)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_trans_chapter ON translated_pages(chapter_id)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS translation_secrets (
+                secret_key TEXT PRIMARY KEY,
+                encrypted_val TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             // Preserve all existing v1 companion data while upgrading schema seamlessly
@@ -359,6 +408,9 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 3) {
             runCatching { db.execSQL("ALTER TABLE chapters ADD COLUMN has_colorized_layer INTEGER NOT NULL DEFAULT 0") }
+        }
+        if (oldVersion < 4) {
+            createV4Tables(db)
         }
     }
 
@@ -534,6 +586,17 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.insertWithOnConflict("categories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         _categories.value = readCategoriesLocked()
         return cat
+    }
+
+    @Synchronized
+    fun upsertCategory(cat: FavoriteCategoryEntity) {
+        val cv = ContentValues().apply {
+            put("id", cat.id)
+            put("name", cat.name)
+            put("sort_order", cat.sortOrder)
+        }
+        writableDatabase.insertWithOnConflict("categories", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        _categories.value = readCategoriesLocked()
     }
 
     @Synchronized
@@ -1145,6 +1208,80 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
+    fun saveTranslatedPageRecord(record: AndroidTranslatedPageRecord) {
+        val cv = ContentValues().apply {
+            put("id", record.id)
+            put("page_key", record.pageKey)
+            put("manga_id", record.mangaId)
+            put("chapter_id", record.chapterId)
+            put("page_index", record.pageIndex)
+            put("content_sha256", record.contentSha256)
+            put("detected_language", record.detectedLanguage)
+            put("target_language", record.targetLanguage)
+            put("ocr_model_id", record.ocrModelId)
+            put("translation_provider_id", record.translationProviderId)
+            put("inpaint_model_id", record.inpaintModelId)
+            put("inpainting_applied", if (record.inpaintingApplied) 1 else 0)
+            put("translated_path", record.translatedPath)
+            put("inpainted_path", record.inpaintedPath)
+            put("metadata_json_path", record.metadataJsonPath)
+            put("block_count", record.blockCount)
+            put("processing_ms", record.processingMs)
+            put("created_at", record.createdAt)
+        }
+        writableDatabase.insertWithOnConflict("translated_pages", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        _translatedPages.value = readTranslatedPagesLocked()
+    }
+
+    @Synchronized
+    fun deleteTranslatedChapterRecords(chapterId: Long) {
+        val matches = _translatedPages.value.values.filter { it.chapterId == chapterId }
+        matches.forEach { rec ->
+            if (rec.translatedPath.isNotBlank()) runCatching { File(rec.translatedPath).delete() }
+            if (rec.inpaintedPath.isNotBlank()) runCatching { File(rec.inpaintedPath).delete() }
+            if (rec.metadataJsonPath.isNotBlank()) runCatching { File(rec.metadataJsonPath).delete() }
+        }
+        writableDatabase.delete("translated_pages", "chapter_id = ?", arrayOf(chapterId.toString()))
+        _translatedPages.value = readTranslatedPagesLocked()
+    }
+
+    @Synchronized
+    fun clearTranslatedPageRecords() {
+        _translatedPages.value.values.forEach { rec ->
+            if (rec.translatedPath.isNotBlank()) runCatching { File(rec.translatedPath).delete() }
+            if (rec.inpaintedPath.isNotBlank()) runCatching { File(rec.inpaintedPath).delete() }
+            if (rec.metadataJsonPath.isNotBlank()) runCatching { File(rec.metadataJsonPath).delete() }
+        }
+        writableDatabase.delete("translated_pages", null, null)
+        _translatedPages.value = emptyMap()
+    }
+
+    @Synchronized
+    fun saveTranslationSecret(secretKey: String, plainValue: String) {
+        if (plainValue.isBlank()) {
+            writableDatabase.delete("translation_secrets", "secret_key = ?", arrayOf(secretKey))
+            return
+        }
+        val cv = ContentValues().apply {
+            put("secret_key", secretKey)
+            put("encrypted_val", SecureTokenVault.encrypt(plainValue))
+            put("updated_at", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("translation_secrets", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    @Synchronized
+    fun loadTranslationSecret(secretKey: String): String {
+        readableDatabase.rawQuery(
+            "SELECT encrypted_val FROM translation_secrets WHERE secret_key = ?",
+            arrayOf(secretKey)
+        ).use { c ->
+            if (c.moveToFirst()) return SecureTokenVault.decrypt(c.getString(0))
+        }
+        return ""
+    }
+
+    @Synchronized
     fun saveHostCookies(host: String, cookies: List<StoredCookieRecord>, userAgent: String = "") {
         val cv = ContentValues().apply {
             put("host", host.lowercase())
@@ -1265,6 +1402,69 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         parsed.manga.size
     }
 
+    @Synchronized
+    fun exportEncryptedSyncBundle(secret: String, includeCloudAuth: Boolean = true): CompanionEncryptedBundleDto {
+        val s = _settings.value
+        val syncReq = CompanionSyncRequest(
+            deviceId = s.deviceId,
+            deviceName = s.deviceName,
+            records = _progressBySeriesKey.value.values.toList(),
+            bookmarks = _bookmarks.value
+        )
+        val cloudToken = if (includeCloudAuth) loadTranslationSecret(SECRET_CLOUD_SYNC_TOKEN) else ""
+        val payloadObj = buildJsonObject {
+            put("sync", json.parseToJsonElement(json.encodeToString(syncReq)))
+            put("backupJson", exportBackupJson())
+            if (cloudToken.isNotBlank()) {
+                put("cloudServerUrl", s.cloudSyncServerUrl)
+                put("cloudEmail", s.cloudSyncEmail)
+                put("cloudToken", cloudToken)
+            }
+        }.toString()
+        val encrypted = CompanionCrypto.encryptAesGcm(payloadObj.toByteArray(Charsets.UTF_8), secret)
+        return CompanionEncryptedBundleDto(
+            senderDeviceId = s.deviceId,
+            senderDeviceName = s.deviceName,
+            accountEmail = if (includeCloudAuth) s.cloudSyncEmail else "",
+            syncServerUrl = if (includeCloudAuth) s.cloudSyncServerUrl else "",
+            encryptedPayloadBase64 = android.util.Base64.encodeToString(encrypted, android.util.Base64.NO_WRAP)
+        )
+    }
+
+    @Synchronized
+    fun importEncryptedSyncBundle(bundle: CompanionEncryptedBundleDto, secret: String): Result<Int> = runCatching {
+        val raw = android.util.Base64.decode(bundle.encryptedPayloadBase64, android.util.Base64.DEFAULT)
+        val plain = CompanionCrypto.decryptAesGcm(raw, secret).toString(Charsets.UTF_8)
+        val root = json.parseToJsonElement(plain).jsonObject
+        var count = 0
+        root["backupJson"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { bkJson ->
+            importBackupRaw(bkJson.toByteArray(Charsets.UTF_8)).getOrNull()?.let { count += it }
+        }
+        root["sync"]?.let { syncEl ->
+            val syncReq = json.decodeFromString<CompanionSyncRequest>(syncEl.toString())
+            applyMergedSyncResults(
+                mergedRecords = syncReq.records,
+                remoteBookmarks = syncReq.bookmarks,
+                remoteConflicts = emptyList()
+            )
+            count = maxOf(count, syncReq.records.size)
+        }
+        val cloudToken = root["cloudToken"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val cloudUrl = root["cloudServerUrl"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val cloudEmail = root["cloudEmail"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (cloudToken.isNotBlank() && loadTranslationSecret(SECRET_CLOUD_SYNC_TOKEN).isBlank()) {
+            saveTranslationSecret(SECRET_CLOUD_SYNC_TOKEN, cloudToken)
+            updateSettings(
+                _settings.value.copy(
+                    cloudSyncEnabled = true,
+                    cloudSyncServerUrl = cloudUrl.ifBlank { _settings.value.cloudSyncServerUrl },
+                    cloudSyncEmail = cloudEmail.ifBlank { _settings.value.cloudSyncEmail }
+                )
+            )
+        }
+        count
+    }
+
     private fun reloadAllFlowsLocked() {
         _pairedPcs.value = readPairedPcsLocked()
         _mangaList.value = readMangaListLocked()
@@ -1279,6 +1479,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         _transfers.value = readTransfersLocked()
         _conflicts.value = readConflictsLocked()
         _colorizedPages.value = readColorizedPagesLocked()
+        _translatedPages.value = readTranslatedPagesLocked()
     }
 
     private fun writeMangaRowLocked(manga: AndroidMangaEntity) {
@@ -1604,6 +1805,45 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         return map
     }
 
+    private fun readTranslatedPagesLocked(): Map<String, AndroidTranslatedPageRecord> {
+        val map = LinkedHashMap<String, AndroidTranslatedPageRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, page_key, manga_id, chapter_id, page_index, content_sha256,
+                   detected_language, target_language, ocr_model_id, translation_provider_id,
+                   inpaint_model_id, inpainting_applied, translated_path, inpainted_path,
+                   metadata_json_path, block_count, processing_ms, created_at
+            FROM translated_pages ORDER BY created_at DESC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val rec = AndroidTranslatedPageRecord(
+                    id = c.getString(0),
+                    pageKey = c.getString(1),
+                    mangaId = c.getLong(2),
+                    chapterId = c.getLong(3),
+                    pageIndex = c.getInt(4),
+                    contentSha256 = c.getString(5),
+                    detectedLanguage = c.getString(6),
+                    targetLanguage = c.getString(7),
+                    ocrModelId = c.getString(8),
+                    translationProviderId = c.getString(9),
+                    inpaintModelId = c.getString(10),
+                    inpaintingApplied = c.getInt(11) == 1,
+                    translatedPath = c.getString(12),
+                    inpaintedPath = c.getString(13),
+                    metadataJsonPath = c.getString(14),
+                    blockCount = c.getInt(15),
+                    processingMs = c.getLong(16),
+                    createdAt = c.getLong(17)
+                )
+                map[rec.pageKey] = rec
+            }
+        }
+        return map
+    }
+
     private fun findLocalMangaMatchLocked(rec: CompanionProgressRecord): AndroidMangaEntity? {
         val allManga = readMangaListLocked()
         if (rec.archiveSha256.isNotBlank()) {
@@ -1631,7 +1871,11 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "kotatsu_companion.db"
-        const val DB_VERSION = 3
+        const val DB_VERSION = 4
+
+        const val SECRET_ONLINE_API_KEY = "online_translate_api_key"
+        const val SECRET_PC_SERVER_TOKEN = "pc_translate_auth_token"
+        const val SECRET_CLOUD_SYNC_TOKEN = "kotatsu_cloud_sync_token"
 
         @Volatile
         private var instance: KotatsuAndroidDatabase? = null

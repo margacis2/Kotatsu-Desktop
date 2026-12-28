@@ -26,7 +26,7 @@ data class AppReleaseInfo(
 )
 
 object AppUpdateChecker {
-    const val CURRENT_VERSION = "0.5.0"
+    const val CURRENT_VERSION = "1.0.0"
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)

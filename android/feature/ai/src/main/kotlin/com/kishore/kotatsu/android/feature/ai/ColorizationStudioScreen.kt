@@ -5,6 +5,7 @@ import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -55,9 +56,14 @@ fun ColorizationStudioScreen(
     mangaRepo: AndroidMangaRepository,
     colorManager: AndroidColorizationManager,
     panelDetector: AndroidPanelDetector,
+    translationManager: MangaTranslationManager? = null,
+    initialTab: Int = 0,
     onBack: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val resolvedTranslationManager = remember(translationManager) {
+        translationManager ?: MangaTranslationManager.getInstance(context)
+    }
     val scope = rememberCoroutineScope()
     val settings by db.settings.collectAsState()
     val modelStates by colorManager.modelStates.collectAsState()
@@ -69,14 +75,38 @@ fun ColorizationStudioScreen(
     val chaptersMap by db.chaptersByManga.collectAsState()
 
     val hw = remember { colorManager.inspectDeviceHardware() }
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = Studio Compare, 1 = Models (13 + Panel AI)
+    var activeTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
+    val visibleChapters = remember(chaptersMap, settings.hiddenStudioChapterIds) {
+        chaptersMap.values.flatten().filter { it.chapterId !in settings.hiddenStudioChapterIds }.take(25)
+    }
     var selectedChapterId by remember {
-        val offlineCh = chaptersMap.values.flatten().firstOrNull { it.isLocallyAvailable }
-        mutableLongStateOf(offlineCh?.chapterId ?: chaptersMap.values.flatten().firstOrNull()?.chapterId ?: 0L)
+        val offlineCh = visibleChapters.firstOrNull { it.isLocallyAvailable }
+        mutableLongStateOf(offlineCh?.chapterId ?: visibleChapters.firstOrNull()?.chapterId ?: 0L)
     }
     var pageIndex by remember { mutableIntStateOf(0) }
+    LaunchedEffect(visibleChapters) {
+        if (visibleChapters.none { it.chapterId == selectedChapterId }) {
+            selectedChapterId = visibleChapters.firstOrNull { it.isLocallyAvailable }?.chapterId
+                ?: visibleChapters.firstOrNull()?.chapterId ?: 0L
+            pageIndex = 0
+        }
+    }
+    fun removeChapterFromStudio(chapterId: Long) {
+        val nextHidden = settings.hiddenStudioChapterIds + chapterId
+        val nextVisible = chaptersMap.values.flatten().filter { it.chapterId !in nextHidden }.take(25)
+        db.updateSettings(settings.copy(hiddenStudioChapterIds = nextHidden))
+        if (selectedChapterId == chapterId) {
+            selectedChapterId = nextVisible.firstOrNull { it.isLocallyAvailable }?.chapterId
+                ?: nextVisible.firstOrNull()?.chapterId ?: 0L
+            pageIndex = 0
+        }
+    }
+    fun restoreHiddenStudioChapters() {
+        db.updateSettings(settings.copy(hiddenStudioChapterIds = emptySet()))
+    }
     var compareMode by remember { mutableStateOf(StudioCompareMode.SIDE_BY_SIDE) }
     var sliderSplit by remember { mutableFloatStateOf(0.5f) }
+    var colorizeTranslatedVariant by remember { mutableStateOf(false) }
 
     var origBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var colorBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -139,16 +169,46 @@ fun ColorizationStudioScreen(
 
     val completionEpoch by colorManager.completionEpoch.collectAsState()
 
-    LaunchedEffect(activePageSource, pageIndex, settings.activeColorModelId, settings.colorPresetName, settings.colorStyleName, settings.aiPerformanceProfileName, completionEpoch) {
+    val trCompletionEpoch by resolvedTranslationManager.completionEpoch.collectAsState()
+
+    LaunchedEffect(activePageSource, pageIndex, colorizeTranslatedVariant, settings.activeColorModelId, settings.colorPresetName, settings.colorStyleName, settings.aiPerformanceProfileName, completionEpoch, trCompletionEpoch) {
         val src = activePageSource ?: return@LaunchedEffect
         if (pageIndex !in 0 until src.pageCount) return@LaunchedEffect
-        origBitmap = src.loadPageBitmap(pageIndex, colorizedOverrideFile = null, maxDimension = 1400)
         val key = src.pageStableKey(pageIndex)
-        val sha = src.getOrComputePageContentSha256(pageIndex)
-        val id = colorManager.buildTaskIdentity(src.chapter.mangaId, src.chapter, pageIndex, sha, settings)
-        val cached = colorManager.resolveBestColorizedFile(src.chapter, pageIndex, key, identity = id)
-        currentColorFile = cached
-        colorBitmap = cached?.let { BitmapFactory.decodeFile(it.absolutePath) }
+        if (colorizeTranslatedVariant) {
+            val transFile = resolvedTranslationManager.resolveBestTranslatedFile(key)
+            origBitmap = transFile?.let { BitmapFactory.decodeFile(it.absolutePath) }
+                ?: src.loadPageBitmap(pageIndex, colorizedOverrideFile = null, maxDimension = 1400)
+            val trSrc = resolvedTranslationManager.resolveTranslatedColorizeSource(key)
+            if (trSrc != null) {
+                val (baseFile, isTextFree) = trSrc
+                val baseSha = resolvedTranslationManager.cachedFileSha256Hex(baseFile)
+                val id = colorManager.buildTaskIdentity(
+                    src.chapter.mangaId, src.chapter, pageIndex, baseSha, settings,
+                    sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED
+                )
+                val cachedComp = if (isTextFree) resolvedTranslationManager.resolveCachedTranslatedColorizedFile(key, id.configDirKey()) else null
+                val cachedBase = colorManager.resolveBestColorizedFile(src.chapter, pageIndex, key, identity = id)
+                val resolved = cachedComp ?: if (cachedBase != null && isTextFree) {
+                    resolvedTranslationManager.compositeTranslatedTextOntoColorizedFile(key, cachedBase, id.configDirKey(), settings).getOrNull()
+                } else cachedBase
+                currentColorFile = resolved
+                colorBitmap = resolved?.let { BitmapFactory.decodeFile(it.absolutePath) }
+            } else {
+                currentColorFile = null
+                colorBitmap = null
+            }
+        } else {
+            origBitmap = src.loadPageBitmap(pageIndex, colorizedOverrideFile = null, maxDimension = 1400)
+            val sha = src.getOrComputePageContentSha256(pageIndex)
+            val id = colorManager.buildTaskIdentity(
+                src.chapter.mangaId, src.chapter, pageIndex, sha, settings,
+                sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL
+            )
+            val cached = colorManager.resolveBestColorizedFile(src.chapter, pageIndex, key, identity = id)
+            currentColorFile = cached
+            colorBitmap = cached?.let { BitmapFactory.decodeFile(it.absolutePath) }
+        }
     }
 
     Scaffold(
@@ -163,11 +223,28 @@ fun ColorizationStudioScreen(
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             TabRow(selectedTabIndex = activeTab) {
-                Tab(selected = activeTab == 0, onClick = { activeTab = 0 }, text = { Text("Compare & Colorize") })
-                Tab(selected = activeTab == 1, onClick = { activeTab = 1 }, text = { Text("Models (${colorManager.availableModels.size} + Panel AI)") })
+                Tab(selected = activeTab == 0, onClick = { activeTab = 0 }, text = { Text("Color Studio", maxLines = 1) })
+                Tab(selected = activeTab == 1, onClick = { activeTab = 1 }, text = { Text("Color Models", maxLines = 1) })
+                Tab(selected = activeTab == 2, onClick = { activeTab = 2 }, text = { Text("Translator", maxLines = 1) })
             }
 
-            if (activeTab == 0) {
+            if (activeTab == 2) {
+                TranslationStudioTab(
+                    db = db,
+                    translationManager = resolvedTranslationManager,
+                    activePageSource = activePageSource,
+                    selectedPair = selectedPair,
+                    pageIndex = pageIndex,
+                    pageCount = pageCount,
+                    onPageIndexChange = { pageIndex = it },
+                    visibleChapters = visibleChapters,
+                    selectedChapterId = selectedChapterId,
+                    onSelectChapter = { chId -> selectedChapterId = chId; pageIndex = 0 },
+                    onRemoveChapter = ::removeChapterFromStudio,
+                    hiddenCount = settings.hiddenStudioChapterIds.size,
+                    onRestoreHidden = ::restoreHiddenStudioChapters
+                )
+            } else if (activeTab == 0) {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
@@ -187,22 +264,60 @@ fun ColorizationStudioScreen(
                     item {
                         EditorialCard {
                             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(
-                                    selectedPair?.let { "${it.first.title} — ${it.second.title}" }
-                                        ?: "Download or import a chapter first to preview AI colorization",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val allChapters = remember(chaptersMap) { chaptersMap.values.flatten().take(25) }
-                                if (allChapters.isNotEmpty()) {
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        items(allChapters, key = { it.chapterId }) { ch ->
-                                            FilterChip(
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        selectedPair?.let { "${it.first.title} — ${it.second.title}" }
+                                            ?: "Download, import, or restore a chapter to preview AI colorization",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (selectedPair != null) {
+                                        IconButton(
+                                            onClick = {
+                                                removeChapterFromStudio(selectedPair.second.chapterId)
+                                                statusBanner = "Removed '${selectedPair.first.title}' from AI Studio (library kept intact)."
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(AppIcons.Close, contentDescription = "Remove from Studio", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                                if (visibleChapters.isNotEmpty() || settings.hiddenStudioChapterIds.isNotEmpty()) {
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        items(visibleChapters, key = { it.chapterId }) { ch ->
+                                            InputChip(
                                                 selected = ch.chapterId == selectedChapterId,
                                                 onClick = { selectedChapterId = ch.chapterId; pageIndex = 0 },
-                                                label = { Text(ch.title.take(18)) }
+                                                label = { Text(ch.title.take(18)) },
+                                                trailingIcon = {
+                                                    Icon(
+                                                        AppIcons.Close,
+                                                        contentDescription = "Remove chapter from Studio",
+                                                        modifier = Modifier.size(16.dp).clickable {
+                                                            removeChapterFromStudio(ch.chapterId)
+                                                            statusBanner = "Removed '${ch.title}' from AI Studio."
+                                                        }
+                                                    )
+                                                }
                                             )
+                                        }
+                                        if (settings.hiddenStudioChapterIds.isNotEmpty()) {
+                                            item {
+                                                AssistChip(
+                                                    onClick = {
+                                                        restoreHiddenStudioChapters()
+                                                        statusBanner = "Restored hidden studio chapters."
+                                                    },
+                                                    label = { Text("Restore (${settings.hiddenStudioChapterIds.size})") }
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -224,6 +339,22 @@ fun ColorizationStudioScreen(
                     item {
                         EditorialCard {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    item {
+                                        FilterChip(
+                                            selected = !colorizeTranslatedVariant,
+                                            onClick = { colorizeTranslatedVariant = false },
+                                            label = { Text("Source: Original") }
+                                        )
+                                    }
+                                    item {
+                                        FilterChip(
+                                            selected = colorizeTranslatedVariant,
+                                            onClick = { colorizeTranslatedVariant = true },
+                                            label = { Text("Source: Translated") }
+                                        )
+                                    }
+                                }
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     items(StudioCompareMode.entries) { mode ->
                                         FilterChip(
@@ -318,21 +449,54 @@ fun ColorizationStudioScreen(
                                             scope.launch {
                                                 runningPageAi = true
                                                 statusBanner = null
-                                                val (bytes, sha) = src.loadPageBytesWithHash(pageIndex)
-                                                val id = colorManager.buildTaskIdentity(src.chapter.mangaId, src.chapter, pageIndex, sha, settings)
-                                                colorManager.colorizePage(src.pageStableKey(pageIndex), bytes, forceReprocess = true, identity = id)
-                                                    .onSuccess { out ->
-                                                        currentColorFile = out
-                                                        colorBitmap = BitmapFactory.decodeFile(out.absolutePath)
-                                                        statusBanner = "Colorized page ${pageIndex + 1} with ${SharedColorizationCatalog.getSpec(settings.activeColorModelId).name}."
-                                                    }
-                                                    .onFailure { statusBanner = it.message }
+                                                resolvedTranslationManager.releaseIdleMemory()
+                                                val key = src.pageStableKey(pageIndex)
+                                                val trSrc = if (colorizeTranslatedVariant) resolvedTranslationManager.resolveTranslatedColorizeSource(key) else null
+                                                if (colorizeTranslatedVariant && trSrc == null) {
+                                                    statusBanner = "Translate this page first in Translator tab before colorizing its translated variant."
+                                                    runningPageAi = false
+                                                    return@launch
+                                                }
+                                                if (trSrc != null) {
+                                                    val (baseFile, isTextFree) = trSrc
+                                                    val bytes = baseFile.readBytes()
+                                                    val sha = resolvedTranslationManager.cachedFileSha256Hex(baseFile)
+                                                    val id = colorManager.buildTaskIdentity(
+                                                        src.chapter.mangaId, src.chapter, pageIndex, sha, settings,
+                                                        sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED
+                                                    )
+                                                    colorManager.colorizePage(key, bytes, forceReprocess = true, identity = id)
+                                                        .onSuccess { coloredBase ->
+                                                            val finalFile = if (isTextFree) {
+                                                                resolvedTranslationManager.compositeTranslatedTextOntoColorizedFile(
+                                                                    key, coloredBase, id.configDirKey(), settings
+                                                                ).getOrElse { coloredBase }
+                                                            } else coloredBase
+                                                            currentColorFile = finalFile
+                                                            colorBitmap = BitmapFactory.decodeFile(finalFile.absolutePath)
+                                                            statusBanner = "Colorized translated page ${pageIndex + 1} (English text preserved)."
+                                                        }
+                                                        .onFailure { statusBanner = it.message }
+                                                } else {
+                                                    val (bytes, sha) = src.loadPageBytesWithHash(pageIndex)
+                                                    val id = colorManager.buildTaskIdentity(
+                                                        src.chapter.mangaId, src.chapter, pageIndex, sha, settings,
+                                                        sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL
+                                                    )
+                                                    colorManager.colorizePage(key, bytes, forceReprocess = true, identity = id)
+                                                        .onSuccess { out ->
+                                                            currentColorFile = out
+                                                            colorBitmap = BitmapFactory.decodeFile(out.absolutePath)
+                                                            statusBanner = "Colorized original page ${pageIndex + 1} with ${SharedColorizationCatalog.getSpec(settings.activeColorModelId).name}."
+                                                        }
+                                                        .onFailure { statusBanner = it.message }
+                                                }
                                                 runningPageAi = false
                                             }
                                         },
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Text(if (runningPageAi) "Colorizing..." else "Colorize This Page")
+                                        Text(if (runningPageAi) "Colorizing..." else if (colorizeTranslatedVariant) "Colorize Translated" else "Colorize This Page")
                                     }
                                     val chProgress = chapterProgressMap[selectedChapterId]
                                     OutlinedButton(

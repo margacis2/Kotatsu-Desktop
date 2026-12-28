@@ -108,9 +108,20 @@ class DesktopMangaContext : MangaLoaderContext() {
     override fun getDefaultUserAgent(): String = defaultUserAgent
 
     // 4. Default configuration provider for each manga source
+    // Apply verified domain migration overrides only where upstream default is blocked/stale.
+    private val domainOverrides = mapOf(
+        "TOPCOMICPORNO" to "topcomicporno.com"
+    )
+
     override fun getConfig(source: MangaSource): MangaSourceConfig {
         return object : MangaSourceConfig {
-            override fun <T> get(key: ConfigKey<T>): T = key.defaultValue
+            @Suppress("UNCHECKED_CAST")
+            override fun <T> get(key: ConfigKey<T>): T {
+                if (key is ConfigKey.Domain) {
+                    domainOverrides[source.name]?.let { return it as T }
+                }
+                return key.defaultValue
+            }
         }
     }
 

@@ -5,30 +5,48 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode
+import com.kishore.kotatsu.android.core.common.AndroidSyncTargetMode
 import com.kishore.kotatsu.android.core.common.AndroidThemeMode
 import com.kishore.kotatsu.android.core.common.FormatUtils
+import com.kishore.kotatsu.android.core.common.PairedPcEntity
 import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.kishore.kotatsu.android.core.design.*
+import com.kishore.kotatsu.android.core.sync.AndroidCloudSyncClient
 import com.kishore.kotatsu.android.core.sync.CompanionConnectionState
 import com.kishore.kotatsu.android.core.sync.TransferManager
 import com.kishore.kotatsu.companion.core.CompanionDiscoveryBeacon
+import com.kishore.kotatsu.companion.core.CompanionEncryptedBundleDto
 import com.kishore.kotatsu.companion.core.CompanionPairingPayload
 import com.kishore.kotatsu.companion.core.CompanionReleaseLinks
 import com.kishore.kotatsu.companion.core.DEFAULT_COMPANION_HTTPS_PORT
+import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
 import com.kishore.kotatsu.companion.core.QrPayloadValidation
 import com.kishore.kotatsu.companion.core.ReleaseDownloadLinks
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -59,6 +77,90 @@ fun DevicesScreen(
     var verifyPayloadDialog by remember { mutableStateOf<CompanionPairingPayload?>(null) }
     var multipleQrChoices by remember { mutableStateOf<List<String>?>(null) }
     var releaseLinks by remember { mutableStateOf<ReleaseDownloadLinks?>(null) }
+    var syncPromptTargetPc by remember { mutableStateOf<PairedPcEntity?>(null) }
+    var pcAiStatusText by remember { mutableStateOf<String?>(null) }
+    var livePcCap by remember { mutableStateOf<PcAiCapabilitiesDto?>(null) }
+    LaunchedEffect(pcs) {
+        val activePc = pcs.firstOrNull { it.isActive }
+        if (activePc == null) {
+            livePcCap = null
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            transferManager.api.fetchPcAiCapabilities(activePc).onSuccess { cap ->
+                livePcCap = cap
+            }
+            delay(3000)
+        }
+    }
+    val cloudSyncClient = remember(db) { AndroidCloudSyncClient(db) }
+    var cloudUrlDraft by remember(settings.cloudSyncServerUrl) { mutableStateOf(settings.cloudSyncServerUrl) }
+    var cloudEmailDraft by remember(settings.cloudSyncEmail) { mutableStateOf(settings.cloudSyncEmail) }
+    var cloudPasswordDraft by remember { mutableStateOf("") }
+    var isCloudSignedIn by remember { mutableStateOf(cloudSyncClient.isSignedIn()) }
+    var encryptedSharePassphrase by remember { mutableStateOf("") }
+    var showEncryptedShareDialog by remember { mutableStateOf<String?>(null) } // "EXPORT" or "IMPORT"
+    var pendingEncryptedImportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    val syncJson = remember { Json { ignoreUnknownKeys = true; encodeDefaults = true } }
+
+    val exportEncryptedLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val pass = encryptedSharePassphrase.trim()
+        if (pass.isBlank()) {
+            statusText = "Enter an encryption passphrase first."
+            return@rememberLauncherForActivityResult
+        }
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val bundle = db.exportEncryptedSyncBundle(pass, includeCloudAuth = settings.cloudSyncDeviceEncryptedShare)
+                    val raw = syncJson.encodeToString(bundle).toByteArray(Charsets.UTF_8)
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(raw) }
+                        ?: error("Unable to open output stream")
+                }
+            }.onSuccess {
+                statusText = "Exported AES-256 encrypted sync file (.ktsync)."
+            }.onFailure { err ->
+                statusText = "Encrypted export failed: ${err.message}"
+            }
+        }
+    }
+
+    val importEncryptedLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }
+            if (bytes != null) {
+                pendingEncryptedImportBytes = bytes
+                showEncryptedShareDialog = "IMPORT"
+            }
+        }
+    }
+
+    fun executeSyncWithPc(pc: PairedPcEntity) {
+        scope.launch {
+            busy = true
+            transferManager.api.syncProgressWithPc(pc)
+                .onSuccess { resp ->
+                    var extra = ""
+                    if (settings.cloudSyncDeviceEncryptedShare) {
+                        transferManager.api.pushEncryptedBundleToPc(pc).onSuccess {
+                            extra = " • Encrypted bundle shared"
+                        }
+                    }
+                    statusText = "Synced ${resp.mergedRecords.size} reading record(s) with ${pc.pcName}$extra."
+                }
+                .onFailure { err -> statusText = "Sync error: ${err.message}" }
+            transferManager.pollPendingFromPc(pc)
+            busy = false
+        }
+    }
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
@@ -138,6 +240,258 @@ fun DevicesScreen(
                             if (statusText != null) {
                                 Text(statusText.orEmpty(), style = MaterialTheme.typography.bodySmall)
                             }
+                        }
+                    }
+                }
+            }
+
+            item {
+                EditorialCard {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("PC Hardware AI Offload (Wi-Fi / Hotspot)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Run AI Colorization & Manga Translation on your paired Windows PC automatically when connected over Wi-Fi or Hotspot — no manual token or port setup needed.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(AndroidPcAiOffloadMode.entries) { mode ->
+                                FilterChip(
+                                    selected = settings.pcAiOffloadMode == mode,
+                                    onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = mode.name)) },
+                                    label = { Text(mode.label, maxLines = 1) }
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedButton(
+                                enabled = !busy && pcs.any { it.isActive },
+                                onClick = {
+                                    val activePc = pcs.firstOrNull { it.isActive } ?: return@OutlinedButton
+                                    scope.launch {
+                                        busy = true
+                                        transferManager.api.fetchPcAiCapabilities(activePc)
+                                            .onSuccess { cap ->
+                                                livePcCap = cap
+                                                pcAiStatusText = "${cap.pcName}: Colorizer=${if (cap.colorizationReady) "Ready (${cap.installedColorModels.size} models)" else "No model"} • Translator=${if (cap.translationReady) "Ready" else "Setup needed"} • ${cap.hardwareSummary}"
+                                            }
+                                            .onFailure { err ->
+                                                pcAiStatusText = "PC AI unreachable: ${err.message}"
+                                            }
+                                        busy = false
+                                    }
+                                }
+                            ) { Text("Test PC AI Hardware") }
+                        }
+                        livePcCap?.let { cap ->
+                            val pcRamFrac = if (cap.totalRamMb > 0L) (cap.usedRamMb.toFloat() / cap.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+                            val pcCpuAnim by animateFloatAsState(
+                                targetValue = (cap.cpuLoadPercent / 100f).coerceIn(0f, 1f),
+                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                                label = "dev_pc_cpu"
+                            )
+                            val pcRamAnim by animateFloatAsState(
+                                targetValue = pcRamFrac,
+                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                                label = "dev_pc_ram"
+                            )
+                            HorizontalDivider()
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (cap.cpuName.isNotBlank()) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            "PC CPU: ${cap.cpuName} (${cap.cpuCores}T)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text("${cap.cpuLoadPercent}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { pcCpuAnim },
+                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                                    )
+                                }
+                                if (cap.totalRamMb > 0L) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            "PC RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                        Text("${(pcRamFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { pcRamAnim },
+                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                                    )
+                                }
+                                if (cap.gpuName.isNotBlank()) {
+                                    val vramText = if (cap.gpuVramMb > 0L) " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)" else ""
+                                    val gpuStatus = if (cap.gpuLoadPercent >= 0) " • ${cap.gpuLoadPercent}% load" else if (cap.directMlAvailable) " • DirectML" else ""
+                                    Text(
+                                        "PC GPU: ${cap.gpuName}$vramText$gpuStatus",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                                val totalPcModels = cap.installedColorModels.size +
+                                    cap.installedTranslationModels.size +
+                                    cap.installedPanelModels.size +
+                                    cap.installedEnhancementModels.size
+                                Text(
+                                    "PC Models Installed: $totalPcModels (Color: ${cap.installedColorModels.size}, Translate: ${cap.installedTranslationModels.size}, Panel: ${cap.installedPanelModels.size}, Upscale: ${cap.installedEnhancementModels.size})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (cap.activeColorModelId.isNotBlank()) {
+                                    Text(
+                                        "Active Colorizer: ${cap.activeColorModelId}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                        pcAiStatusText?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+            }
+
+            item {
+                EditorialCard {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Cloud Sync & Encrypted Cross-Device Share", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Sign in to Kotatsu Sync on mobile, choose where changes sync (${pcs.firstOrNull { it.isActive }?.pcName ?: "PC"} vs this phone only), and encrypt synced bundles for seamless pairing handoff.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Auto-Sync Automatically", modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = settings.autoSyncEnabled,
+                                onCheckedChange = { db.updateSettings(settings.copy(autoSyncEnabled = it)) }
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Encrypt & Share on Pairing / Sync", modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = settings.cloudSyncDeviceEncryptedShare,
+                                onCheckedChange = { db.updateSettings(settings.copy(cloudSyncDeviceEncryptedShare = it)) }
+                            )
+                        }
+                        Text("Default Sync Target", style = MaterialTheme.typography.labelLarge)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(AndroidSyncTargetMode.entries) { mode ->
+                                val label = when (mode) {
+                                    AndroidSyncTargetMode.PEER_DEVICE -> "Sync to ${pcs.firstOrNull { it.isActive }?.pcName ?: "Paired PC"}"
+                                    AndroidSyncTargetMode.LOCAL_ONLY -> "This Phone Only"
+                                    AndroidSyncTargetMode.ASK -> "Ask Each Time"
+                                }
+                                FilterChip(
+                                    selected = settings.syncTargetMode == mode,
+                                    onClick = { db.updateSettings(settings.copy(syncTargetModeName = mode.name)) },
+                                    label = { Text(label, maxLines = 1) }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider()
+
+                        if (!isCloudSignedIn) {
+                            OutlinedTextField(
+                                value = cloudUrlDraft,
+                                onValueChange = { cloudUrlDraft = it },
+                                label = { Text("Kotatsu Cloud Sync Server") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = cloudEmailDraft,
+                                onValueChange = { cloudEmailDraft = it },
+                                label = { Text("Email") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = cloudPasswordDraft,
+                                onValueChange = { cloudPasswordDraft = it },
+                                label = { Text("Password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                enabled = !busy && cloudEmailDraft.isNotBlank() && cloudPasswordDraft.isNotBlank(),
+                                onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        cloudSyncClient.authenticate(cloudUrlDraft, cloudEmailDraft, cloudPasswordDraft)
+                                            .onSuccess {
+                                                isCloudSignedIn = true
+                                                cloudPasswordDraft = ""
+                                                val activePc = pcs.firstOrNull { it.isActive }
+                                                if (activePc != null && settings.cloudSyncDeviceEncryptedShare) {
+                                                    transferManager.api.pushEncryptedBundleToPc(activePc)
+                                                }
+                                                cloudSyncClient.syncAll(transferManager.api).onSuccess { sum ->
+                                                    statusText = "Signed in & synced (${sum.favoritesPulled} favorites, ${sum.historyMerged} history)${if (activePc != null && settings.cloudSyncDeviceEncryptedShare) " + encrypted share sent to ${activePc.pcName}" else ""}."
+                                                }.onFailure { err ->
+                                                    statusText = "Signed in, initial cloud sync failed: ${err.message}"
+                                                }
+                                            }
+                                            .onFailure { err -> statusText = err.message }
+                                        busy = false
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Sign In & Sync Encrypted")
+                            }
+                        } else {
+                            Text(
+                                "Signed in as ${settings.cloudSyncEmail.ifBlank { "Account" }} • ${settings.cloudSyncServerUrl}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            cloudSyncClient.syncAll(transferManager.api)
+                                                .onSuccess { sum ->
+                                                    statusText = "Cloud synced: ${sum.favoritesPulled} favorites, ${sum.categoriesPulled} categories, ${sum.historyMerged} history."
+                                                }
+                                                .onFailure { err -> statusText = "Cloud sync error: ${err.message}" }
+                                            busy = false
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Sync Cloud Now") }
+                                OutlinedButton(
+                                    onClick = {
+                                        cloudSyncClient.signOut()
+                                        isCloudSignedIn = false
+                                        statusText = "Signed out of Kotatsu Cloud Sync."
+                                    }
+                                ) { Text("Sign Out") }
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { showEncryptedShareDialog = "EXPORT" },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Export Encrypted (.ktsync)", maxLines = 1) }
+                            OutlinedButton(
+                                onClick = { importEncryptedLauncher.launch(arrayOf("*/*")) },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Import .ktsync", maxLines = 1) }
                         }
                     }
                 }
@@ -295,13 +649,16 @@ fun DevicesScreen(
                                 Button(
                                     enabled = !busy,
                                     onClick = {
-                                        scope.launch {
-                                            busy = true
-                                            transferManager.api.syncProgressWithPc(pc)
-                                                .onSuccess { resp -> statusText = "Synced ${resp.mergedRecords.size} reading record(s)." }
-                                                .onFailure { err -> statusText = "Sync error: ${err.message}" }
-                                            transferManager.pollPendingFromPc(pc)
-                                            busy = false
+                                        when (settings.syncTargetMode) {
+                                            AndroidSyncTargetMode.LOCAL_ONLY -> {
+                                                statusText = "Saved locally on this device only (Sync Target: Local Only)."
+                                            }
+                                            AndroidSyncTargetMode.PEER_DEVICE -> {
+                                                executeSyncWithPc(pc)
+                                            }
+                                            AndroidSyncTargetMode.ASK -> {
+                                                syncPromptTargetPc = pc
+                                            }
                                         }
                                     },
                                     modifier = Modifier.weight(1f)
@@ -393,6 +750,258 @@ fun DevicesScreen(
                                 OutlinedButton(onClick = { db.resolveConflict(conflict.conflictId, useRemote = false) }) { Text("Keep Phone") }
                                 Button(onClick = { db.resolveConflict(conflict.conflictId, useRemote = true) }) { Text("Keep PC") }
                             }
+                        }
+                    }
+                }
+            }
+
+            item {
+                EditorialCard {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("PC Hardware AI Offload (Wi-Fi / Hotspot)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Run AI Colorization & Manga Translation on your paired Windows PC automatically when connected over Wi-Fi or Hotspot — no manual token or port setup needed.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(AndroidPcAiOffloadMode.entries) { mode ->
+                                FilterChip(
+                                    selected = settings.pcAiOffloadMode == mode,
+                                    onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = mode.name)) },
+                                    label = { Text(mode.label, maxLines = 1) }
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedButton(
+                                enabled = !busy && pcs.any { it.isActive },
+                                onClick = {
+                                    val activePc = pcs.firstOrNull { it.isActive } ?: return@OutlinedButton
+                                    scope.launch {
+                                        busy = true
+                                        transferManager.api.fetchPcAiCapabilities(activePc)
+                                            .onSuccess { cap ->
+                                                livePcCap = cap
+                                                pcAiStatusText = "${cap.pcName}: Colorizer=${if (cap.colorizationReady) "Ready (${cap.installedColorModels.size} models)" else "No model"} • Translator=${if (cap.translationReady) "Ready" else "Setup needed"} • ${cap.hardwareSummary}"
+                                            }
+                                            .onFailure { err ->
+                                                pcAiStatusText = "PC AI unreachable: ${err.message}"
+                                            }
+                                        busy = false
+                                    }
+                                }
+                            ) { Text("Test PC AI Hardware") }
+                        }
+                        livePcCap?.let { cap ->
+                            val pcRamFrac = if (cap.totalRamMb > 0L) (cap.usedRamMb.toFloat() / cap.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+                            val pcCpuAnim by animateFloatAsState(
+                                targetValue = (cap.cpuLoadPercent / 100f).coerceIn(0f, 1f),
+                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                                label = "dev_pc_cpu"
+                            )
+                            val pcRamAnim by animateFloatAsState(
+                                targetValue = pcRamFrac,
+                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                                label = "dev_pc_ram"
+                            )
+                            HorizontalDivider()
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (cap.cpuName.isNotBlank()) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            "PC CPU: ${cap.cpuName} (${cap.cpuCores}T)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text("${cap.cpuLoadPercent}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { pcCpuAnim },
+                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                                    )
+                                }
+                                if (cap.totalRamMb > 0L) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                        Text(
+                                            "PC RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                        Text("${(pcRamFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { pcRamAnim },
+                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                                    )
+                                }
+                                if (cap.gpuName.isNotBlank()) {
+                                    val vramText = if (cap.gpuVramMb > 0L) " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)" else ""
+                                    val gpuStatus = if (cap.gpuLoadPercent >= 0) " • ${cap.gpuLoadPercent}% load" else if (cap.directMlAvailable) " • DirectML" else ""
+                                    Text(
+                                        "PC GPU: ${cap.gpuName}$vramText$gpuStatus",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                                val totalPcModels = cap.installedColorModels.size +
+                                    cap.installedTranslationModels.size +
+                                    cap.installedPanelModels.size +
+                                    cap.installedEnhancementModels.size
+                                Text(
+                                    "PC Models Installed: $totalPcModels (Color: ${cap.installedColorModels.size}, Translate: ${cap.installedTranslationModels.size}, Panel: ${cap.installedPanelModels.size}, Upscale: ${cap.installedEnhancementModels.size})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (cap.activeColorModelId.isNotBlank()) {
+                                    Text(
+                                        "Active Colorizer: ${cap.activeColorModelId}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                        pcAiStatusText?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+            }
+
+            item {
+                EditorialCard {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("Cloud Sync & Encrypted Cross-Device Share", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Sign in to Kotatsu Sync on mobile, choose where changes sync (${pcs.firstOrNull { it.isActive }?.pcName ?: "PC"} vs this phone only), and encrypt synced bundles for seamless pairing handoff.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Auto-Sync Automatically", modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = settings.autoSyncEnabled,
+                                onCheckedChange = { db.updateSettings(settings.copy(autoSyncEnabled = it)) }
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("Encrypt & Share on Pairing / Sync", modifier = Modifier.weight(1f))
+                            Switch(
+                                checked = settings.cloudSyncDeviceEncryptedShare,
+                                onCheckedChange = { db.updateSettings(settings.copy(cloudSyncDeviceEncryptedShare = it)) }
+                            )
+                        }
+                        Text("Default Sync Target", style = MaterialTheme.typography.labelLarge)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(AndroidSyncTargetMode.entries) { mode ->
+                                val label = when (mode) {
+                                    AndroidSyncTargetMode.PEER_DEVICE -> "Sync to ${pcs.firstOrNull { it.isActive }?.pcName ?: "Paired PC"}"
+                                    AndroidSyncTargetMode.LOCAL_ONLY -> "This Phone Only"
+                                    AndroidSyncTargetMode.ASK -> "Ask Each Time"
+                                }
+                                FilterChip(
+                                    selected = settings.syncTargetMode == mode,
+                                    onClick = { db.updateSettings(settings.copy(syncTargetModeName = mode.name)) },
+                                    label = { Text(label, maxLines = 1) }
+                                )
+                            }
+                        }
+
+                        HorizontalDivider()
+
+                        if (!isCloudSignedIn) {
+                            OutlinedTextField(
+                                value = cloudUrlDraft,
+                                onValueChange = { cloudUrlDraft = it },
+                                label = { Text("Kotatsu Cloud Sync Server") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = cloudEmailDraft,
+                                onValueChange = { cloudEmailDraft = it },
+                                label = { Text("Email") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = cloudPasswordDraft,
+                                onValueChange = { cloudPasswordDraft = it },
+                                label = { Text("Password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Button(
+                                enabled = !busy && cloudEmailDraft.isNotBlank() && cloudPasswordDraft.isNotBlank(),
+                                onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        cloudSyncClient.authenticate(cloudUrlDraft, cloudEmailDraft, cloudPasswordDraft)
+                                            .onSuccess {
+                                                isCloudSignedIn = true
+                                                cloudPasswordDraft = ""
+                                                val activePc = pcs.firstOrNull { it.isActive }
+                                                if (activePc != null && settings.cloudSyncDeviceEncryptedShare) {
+                                                    transferManager.api.pushEncryptedBundleToPc(activePc)
+                                                }
+                                                cloudSyncClient.syncAll(transferManager.api).onSuccess { sum ->
+                                                    statusText = "Signed in & synced (${sum.favoritesPulled} favorites, ${sum.historyMerged} history)${if (activePc != null && settings.cloudSyncDeviceEncryptedShare) " + encrypted share sent to ${activePc.pcName}" else ""}."
+                                                }.onFailure { err ->
+                                                    statusText = "Signed in, initial cloud sync failed: ${err.message}"
+                                                }
+                                            }
+                                            .onFailure { err -> statusText = err.message }
+                                        busy = false
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Sign In & Sync Encrypted")
+                            }
+                        } else {
+                            Text(
+                                "Signed in as ${settings.cloudSyncEmail.ifBlank { "Account" }} • ${settings.cloudSyncServerUrl}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = !busy,
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            cloudSyncClient.syncAll(transferManager.api)
+                                                .onSuccess { sum ->
+                                                    statusText = "Cloud synced: ${sum.favoritesPulled} favorites, ${sum.categoriesPulled} categories, ${sum.historyMerged} history."
+                                                }
+                                                .onFailure { err -> statusText = "Cloud sync error: ${err.message}" }
+                                            busy = false
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Sync Cloud Now") }
+                                OutlinedButton(
+                                    onClick = {
+                                        cloudSyncClient.signOut()
+                                        isCloudSignedIn = false
+                                        statusText = "Signed out of Kotatsu Cloud Sync."
+                                    }
+                                ) { Text("Sign Out") }
+                            }
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { showEncryptedShareDialog = "EXPORT" },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Export Encrypted (.ktsync)", maxLines = 1) }
+                            OutlinedButton(
+                                onClick = { importEncryptedLauncher.launch(arrayOf("*/*")) },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Import .ktsync", maxLines = 1) }
                         }
                     }
                 }
@@ -512,6 +1121,108 @@ fun DevicesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { verifyPayloadDialog = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    syncPromptTargetPc?.let { targetPc ->
+        var rememberChoice by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { syncPromptTargetPc = null },
+            title = { Text("Choose Sync Target") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Sync your reading history, bookmarks, and encrypted sync bundle with \"${targetPc.pcName}\", or keep changes only on \"${settings.deviceName.ifBlank { "this phone" }}\"?"
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = rememberChoice, onCheckedChange = { rememberChoice = it })
+                        Text("Remember this choice in Settings", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (rememberChoice) {
+                        db.updateSettings(settings.copy(syncTargetModeName = AndroidSyncTargetMode.PEER_DEVICE.name))
+                    }
+                    syncPromptTargetPc = null
+                    executeSyncWithPc(targetPc)
+                }) {
+                    Text("Sync to ${targetPc.pcName}")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    if (rememberChoice) {
+                        db.updateSettings(settings.copy(syncTargetModeName = AndroidSyncTargetMode.LOCAL_ONLY.name))
+                    }
+                    syncPromptTargetPc = null
+                    statusText = "Saved locally on ${settings.deviceName.ifBlank { "this phone" }} only."
+                }) {
+                    Text("Save on Phone Only")
+                }
+            }
+        )
+    }
+
+    showEncryptedShareDialog?.let { mode ->
+        AlertDialog(
+            onDismissRequest = {
+                showEncryptedShareDialog = null
+                pendingEncryptedImportBytes = null
+            },
+            title = { Text(if (mode == "EXPORT") "Encrypt Sync Bundle" else "Decrypt Sync Bundle") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (mode == "EXPORT") "Enter a passphrase to AES-256 encrypt your library, progress & cloud session file (.ktsync) for sharing with another device."
+                        else "Enter the passphrase used to encrypt this .ktsync file."
+                    )
+                    OutlinedTextField(
+                        value = encryptedSharePassphrase,
+                        onValueChange = { encryptedSharePassphrase = it },
+                        label = { Text("Passphrase") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = encryptedSharePassphrase.isNotBlank(),
+                    onClick = {
+                        if (mode == "EXPORT") {
+                            showEncryptedShareDialog = null
+                            exportEncryptedLauncher.launch("kotatsu_encrypted_sync.ktsync")
+                        } else {
+                            val rawBytes = pendingEncryptedImportBytes
+                            val pass = encryptedSharePassphrase.trim()
+                            showEncryptedShareDialog = null
+                            pendingEncryptedImportBytes = null
+                            if (rawBytes != null) {
+                                scope.launch {
+                                    runCatching {
+                                        val bundle = syncJson.decodeFromString<CompanionEncryptedBundleDto>(rawBytes.toString(Charsets.UTF_8))
+                                        db.importEncryptedSyncBundle(bundle, pass).getOrThrow()
+                                    }.onSuccess { count ->
+                                        isCloudSignedIn = cloudSyncClient.isSignedIn()
+                                        statusText = "Imported encrypted bundle ($count record(s) merged)."
+                                    }.onFailure { err ->
+                                        statusText = "Decryption failed: ${err.message}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ) { Text(if (mode == "EXPORT") "Choose Save File" else "Decrypt & Merge") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showEncryptedShareDialog = null
+                    pendingEncryptedImportBytes = null
+                }) { Text("Cancel") }
             }
         )
     }

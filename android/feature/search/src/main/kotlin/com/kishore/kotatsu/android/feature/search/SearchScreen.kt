@@ -36,6 +36,7 @@ fun SearchScreen(
 
     var query by remember(initialQuery) { mutableStateOf(initialQuery) }
     var contentFilter by remember { mutableStateOf<ContentType?>(null) }
+    var showNsfwUnlockDialog by remember { mutableStateOf(false) }
     var isSearching by remember { mutableStateOf(false) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var resultsBySource by remember { mutableStateOf<List<SourceSearchResult>>(emptyList()) }
@@ -47,15 +48,21 @@ fun SearchScreen(
         resultsBySource = emptyList()
         isSearching = true
         searchJob = scope.launch {
-            val baseSources = mangaRepo.getFilteredSources()
-            val scoped = if (contentFilter == null) {
-                baseSources
-            } else {
-                baseSources.filter { it.contentType == contentFilter }
+            val effectiveHideNsfw = if (contentFilter == ContentType.HENTAI) settings.hideNsfw else settings.hideNsfw
+            val baseSources = mangaRepo.getFilteredSources(hideNsfw = effectiveHideNsfw)
+            val scoped = when (contentFilter) {
+                null -> baseSources
+                ContentType.HENTAI -> baseSources.filter { mangaRepo.isNsfwSource(it) }
+                else -> baseSources.filter { it.contentType == contentFilter }
             }.take(settings.maxSearchSources.coerceIn(5, 40))
 
             try {
-                mangaRepo.searchAcrossSources(clean, scoped, maxConcurrent = 5).collect { chunk ->
+                mangaRepo.searchAcrossSources(
+                    clean,
+                    scoped,
+                    maxConcurrent = 5,
+                    hideNsfw = effectiveHideNsfw
+                ).collect { chunk ->
                     resultsBySource = (resultsBySource.filterNot { it.source == chunk.source } + chunk)
                         .sortedByDescending { it.results.size }
                 }
@@ -101,12 +108,19 @@ fun SearchScreen(
                 "Manga" to ContentType.MANGA,
                 "Manhwa" to ContentType.MANHWA,
                 "Manhua" to ContentType.MANHUA,
-                "Comics" to ContentType.COMICS
+                "Comics" to ContentType.COMICS,
+                "NSFW / 18+" to ContentType.HENTAI
             )
             items(types) { (label, ct) ->
                 FilterChip(
                     selected = contentFilter == ct,
-                    onClick = { contentFilter = ct },
+                    onClick = {
+                        if (ct == ContentType.HENTAI && settings.hideNsfw) {
+                            showNsfwUnlockDialog = true
+                        } else {
+                            contentFilter = ct
+                        }
+                    },
                     label = { Text(label) }
                 )
             }
@@ -145,8 +159,9 @@ fun SearchScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
+                    val safeResults = remember(bucket.results) { bucket.results.distinctBy { it.id } }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(bucket.results, key = { it.id }) { m ->
+                        items(safeResults, key = { "${bucket.source.name}_${it.id}" }) { m ->
                             Column(
                                 modifier = Modifier.width(114.dp).clickable {
                                     val entity = mangaRepo.toAndroidMangaEntity(
@@ -217,5 +232,28 @@ fun SearchScreen(
                 }
             }
         }
+    }
+
+    if (showNsfwUnlockDialog) {
+        AlertDialog(
+            onDismissRequest = { showNsfwUnlockDialog = false },
+            title = { Text("NSFW / 18+ Sources Hidden") },
+            text = {
+                Text(
+                    "Adult manga, doujinshi, and hentai sources are hidden by default. " +
+                        "Enable NSFW sources to search them? You can re-enable Hide NSFW anytime in Settings."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    db.updateSettings(settings.copy(hideNsfw = false))
+                    contentFilter = ContentType.HENTAI
+                    showNsfwUnlockDialog = false
+                }) { Text("Show NSFW Sources") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNsfwUnlockDialog = false }) { Text("Keep Hidden") }
+            }
+        )
     }
 }

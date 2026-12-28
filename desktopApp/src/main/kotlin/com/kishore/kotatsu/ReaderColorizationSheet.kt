@@ -88,6 +88,9 @@ internal fun ReaderColorizationDialog(
     onExportColorizedCbz: (colorizeMissingPages: Boolean) -> Unit,
     onCancelCbzExport: () -> Unit,
     onUseMangaCover: (() -> Unit)? = null,
+    selectedDisplayMode: String? = null,
+    onSelectDisplayMode: ((String) -> Unit)? = null,
+    hasTranslatedPage: Boolean = false,
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -220,9 +223,22 @@ internal fun ReaderColorizationDialog(
                         }
                     }
 
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        // Persistent Reader Output Selector
-                        if (colorizedImageFile != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // 4-Mode Reader Output Selector
+                        if (onSelectDisplayMode != null && selectedDisplayMode != null) {
+                            listOf(
+                                "ORIGINAL" to "Original",
+                                "ORIGINAL_COLOR" to "Orig + Color",
+                                "TRANSLATED" to "Translated",
+                                "TRANSLATED_COLOR" to "Trans + Color"
+                            ).forEach { (id, label) ->
+                                FilterChip(
+                                    selected = selectedDisplayMode == id,
+                                    onClick = { onSelectDisplayMode(id) },
+                                    label = { Text(label, maxLines = 1) }
+                                )
+                            }
+                        } else if (colorizedImageFile != null) {
                             FilterChip(
                                 selected = !colorizedDisplayEnabled,
                                 onClick = { onSetColorizedDisplayEnabled(false) },
@@ -571,6 +587,8 @@ internal fun ReaderColorizationDialog(
                                     Text(
                                         when {
                                             isColorizingPage -> "Colorizing..."
+                                            (selectedDisplayMode == "TRANSLATED" || selectedDisplayMode == "TRANSLATED_COLOR") && hasTranslatedPage ->
+                                                if (colorizedImageFile == null) "Colorize Trans." else "Re-Color Trans."
                                             colorizedImageFile == null -> "Colorize Page"
                                             else -> "Re-Colorize"
                                         },

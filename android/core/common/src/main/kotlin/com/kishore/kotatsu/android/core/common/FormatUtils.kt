@@ -105,6 +105,7 @@ object FormatUtils {
         "ZXing Core & Jsoup" to "Apache-2.0 / MIT — ZXing Contributors & Jonathan Hedley",
         "Microsoft ONNX Runtime Android" to "MIT License — Microsoft Corporation",
         "SQLite, junrar, Apache Commons Compress & XZ" to "Public Domain / Apache-2.0 / Junrar License",
-        "Open-Source ONNX AI Models" to "Mini-UNet (Unlicense), Manga-Colorization-v2 (MIT — qweasdd), ColorUNet-Manga (MIT), DDColor (Apache-2.0), Manga Light Colorizer v6 (CC-BY-NC-SA-4.0 — sharky172), Sana Manga Coloring (Apache-2.0), Fast YOLO Panel Detector"
+        "Open-Source ONNX AI Models" to "Mini-UNet (Unlicense), Manga-Colorization-v2 (MIT — qweasdd), ColorUNet-Manga (MIT), DDColor (Apache-2.0), Manga Light Colorizer v6 (CC-BY-NC-SA-4.0 — sharky172), Sana Manga Coloring (Apache-2.0), Fast YOLO Panel Detector",
+        "AI Manga Translation ONNX Models" to "Comic Text & Bubble Detector (Apache-2.0 — ogkalu), PaddleOCR PP-OCRv3/v5 (Apache-2.0 — PaddlePaddle/monkt), Manga-OCR KV-Cache (Apache-2.0 — kha-white/salasebas), OPUS-MT JA/KO/ZH->EN (Apache-2.0 / CC-BY-4.0 — Helsinki-NLP/Xenova), LaMa Manga Inpainting (Apache-2.0 — Liiesl/g-ronimo)"
     )
 }

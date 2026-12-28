@@ -158,7 +158,7 @@ data class PairExchangeRequest(
     val deviceId: String,
     val deviceName: String,
     val platform: String = "ANDROID",
-    val appVersion: String = "0.5.0"
+    val appVersion: String = "1.0.0"
 )
 
 @Serializable
@@ -169,7 +169,12 @@ data class PairExchangeResponse(
     val deviceToken: String = "",
     val pcName: String = "",
     val serverCertSha256: String = "",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val translationServerRunning: Boolean = false,
+    val translationServerPort: Int = 8780,
+    val translationServerToken: String = "",
+    val pcAiColorizeReady: Boolean = false,
+    val pcAiTranslateReady: Boolean = false
 )
 
 @Serializable
@@ -207,7 +212,74 @@ data class CompanionServerStatusDto(
     val historyCount: Int = 0,
     val downloadedMangaCount: Int = 0,
     val pendingOutgoingCount: Int = 0,
-    val theme: CompanionThemeDto? = null
+    val theme: CompanionThemeDto? = null,
+    val translationServerRunning: Boolean = false,
+    val translationServerPort: Int = 8780,
+    val translationServerToken: String = "",
+    val translationServerLanIps: List<String> = emptyList(),
+    val pcAiColorizeReady: Boolean = false,
+    val pcAiTranslateReady: Boolean = false
+)
+
+@Serializable
+data class PcAiCapabilitiesDto(
+    val pcName: String = "Windows PC",
+    val colorizationReady: Boolean = false,
+    val installedColorModels: List<String> = emptyList(),
+    val activeColorModelId: String = "",
+    val translationReady: Boolean = false,
+    val hardwareSummary: String = "PC CPU / DirectML",
+    val translationServerRunning: Boolean = false,
+    val translationServerPort: Int = 8780,
+    val translationServerToken: String = "",
+    val lanIps: List<String> = emptyList(),
+    val cpuName: String = "",
+    val cpuCores: Int = 0,
+    val cpuLoadPercent: Int = 0,
+    val totalRamMb: Long = 0L,
+    val usedRamMb: Long = 0L,
+    val jvmUsedMb: Long = 0L,
+    val jvmMaxMb: Long = 0L,
+    val gpuName: String = "",
+    val gpuVramMb: Long = 0L,
+    val gpuLoadPercent: Int = -1,
+    val directMlAvailable: Boolean = false,
+    val installedTranslationModels: List<String> = emptyList(),
+    val activeTranslationModels: List<String> = emptyList(),
+    val installedPanelModels: List<String> = emptyList(),
+    val activePanelModelId: String = "",
+    val installedEnhancementModels: List<String> = emptyList(),
+    val activeEnhancementModelId: String = ""
+)
+
+@Serializable
+data class PcColorizePageRequest(
+    val mangaId: Long = 0L,
+    val chapterId: Long = 0L,
+    val pageIndex: Int = 0,
+    val pageSha256: String = "",
+    val modelId: String = "",
+    val presetName: String = "AUTO",
+    val styleName: String = "NATURAL_ANIME",
+    val longSideResolution: Int = 512,
+    val preserveLineArt: Boolean = true,
+    val descreenBeforeColorize: Boolean = false,
+    val sourceVariant: String = "ORIGINAL",
+    val imageWidth: Int = 0,
+    val imageHeight: Int = 0,
+    val imageBase64: String
+)
+
+@Serializable
+data class PcColorizePageResponse(
+    val success: Boolean,
+    val modelUsed: String = "",
+    val executionProvider: String = "",
+    val processingMs: Long = 0L,
+    val imageWidth: Int = 0,
+    val imageHeight: Int = 0,
+    val colorizedImageBase64: String = "",
+    val errorMessage: String? = null
 )
 
 @Serializable
@@ -422,4 +494,21 @@ data class CompanionSyncResponse(
     val mergedRecords: List<CompanionProgressRecord> = emptyList(),
     val bookmarks: List<CompanionBookmarkDto> = emptyList(),
     val conflicts: List<SyncConflictRecord> = emptyList()
+)
+
+@Serializable
+data class CompanionEncryptedBundleDto(
+    val version: Int = COMPANION_PROTOCOL_VERSION,
+    val senderDeviceId: String = "",
+    val senderDeviceName: String = "",
+    val accountEmail: String = "",
+    val syncServerUrl: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val encryptedPayloadBase64: String = ""
+)
+
+@Serializable
+data class CompanionEncryptedPullResponse(
+    val available: Boolean = false,
+    val bundle: CompanionEncryptedBundleDto? = null
 )

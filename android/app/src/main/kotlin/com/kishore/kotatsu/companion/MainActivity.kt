@@ -18,7 +18,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kishore.kotatsu.android.core.common.AndroidChapterEntity
 import com.kishore.kotatsu.android.core.common.AndroidMangaEntity
@@ -57,7 +60,7 @@ sealed interface AppRoute {
     data object Categories : AppRoute
     data object Devices : AppRoute
     data object QrScanner : AppRoute
-    data object AiStudio : AppRoute
+    data class AiStudio(val initialTab: Int = 0) : AppRoute
     data object About : AppRoute
 }
 
@@ -104,7 +107,9 @@ private fun KotatsuAndroidRoot(
     onBindReaderVolumeKeyHandler: (((Int) -> Boolean)?) -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    var lastCrashReport by remember { mutableStateOf(app.readLastCrashReport()) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
         onResult = { }
@@ -119,6 +124,28 @@ private fun KotatsuAndroidRoot(
     val settings by app.database.settings.collectAsState()
     val downloadTasks by app.database.downloadTasks.collectAsState()
     val transfers by app.database.transfers.collectAsState()
+
+    LaunchedEffect(settings.autoSyncEnabled, settings.syncTargetModeName, settings.cloudSyncEnabled) {
+        if (settings.autoSyncEnabled && settings.syncTargetMode != com.kishore.kotatsu.android.core.common.AndroidSyncTargetMode.LOCAL_ONLY) {
+            val activePc = app.database.pairedPcs.value.firstOrNull { it.isActive }
+            if (activePc != null) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { app.transferManager.api.syncProgressWithPc(activePc) }
+                    if (settings.cloudSyncDeviceEncryptedShare) {
+                        runCatching { app.transferManager.api.pullEncryptedBundleFromPc(activePc) }
+                    }
+                }
+            }
+            if (settings.cloudSyncEnabled) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        com.kishore.kotatsu.android.core.sync.AndroidCloudSyncClient(app.database)
+                            .syncAll(app.transferManager.api)
+                    }
+                }
+            }
+        }
+    }
 
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.Home) }
     val currentRoute = backStack.lastOrNull() ?: AppRoute.Home
@@ -190,8 +217,8 @@ private fun KotatsuAndroidRoot(
                             label = { Text("Library") }
                         )
                         NavigationBarItem(
-                            selected = currentRoute == AppRoute.AiStudio,
-                            onClick = { navigateTo(AppRoute.AiStudio) },
+                            selected = currentRoute is AppRoute.AiStudio,
+                            onClick = { navigateTo(AppRoute.AiStudio()) },
                             icon = { Icon(AppIcons.Palette, "AI Studio") },
                             label = { Text("AI", maxLines = 1, softWrap = false) }
                         )
@@ -243,8 +270,8 @@ private fun KotatsuAndroidRoot(
                             label = { Text("Queue") }
                         )
                         NavigationRailItem(
-                            selected = currentRoute == AppRoute.AiStudio,
-                            onClick = { navigateTo(AppRoute.AiStudio) },
+                            selected = currentRoute is AppRoute.AiStudio,
+                            onClick = { navigateTo(AppRoute.AiStudio()) },
                             icon = { Icon(AppIcons.Palette, "AI") },
                             label = { Text("AI") }
                         )
@@ -264,6 +291,52 @@ private fun KotatsuAndroidRoot(
                 }
 
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        lastCrashReport?.let { crashText ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        "Recovered from an unexpected error",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Text(
+                                        crashText.lineSequence().firstOrNull { it.startsWith("Error:") } ?: crashText.take(140),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(onClick = {
+                                            app.database.updateSettings(
+                                                app.database.settings.value.copy(
+                                                    selectedBrowseLanguages = emptySet(),
+                                                    recentSourceNames = emptyList()
+                                                )
+                                            )
+                                            app.clearLastCrashReport()
+                                            lastCrashReport = null
+                                        }) { Text("Reset Browse Filters") }
+                                        TextButton(onClick = {
+                                            clipboard.setText(AnnotatedString(crashText))
+                                        }) { Text("Copy Log") }
+                                        TextButton(onClick = {
+                                            app.clearLastCrashReport()
+                                            lastCrashReport = null
+                                        }) { Text("Dismiss") }
+                                    }
+                                }
+                            }
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     Crossfade(
                         targetState = currentRoute,
                         animationSpec = tween(durationMillis = animDuration),
@@ -339,6 +412,8 @@ private fun KotatsuAndroidRoot(
                                 mangaRepo = app.mangaRepo,
                                 colorManager = app.colorManager,
                                 panelDetector = app.panelDetector,
+                                translationManager = app.translationManager,
+                                onOpenTranslationModels = { navigateTo(AppRoute.AiStudio(initialTab = 2)) },
                                 onRegisterVolumeKeyHandler = onBindReaderVolumeKeyHandler,
                                 onClose = ::popBack
                             )
@@ -379,12 +454,14 @@ private fun KotatsuAndroidRoot(
                                 onClose = ::popBack
                             )
 
-                            AppRoute.AiStudio -> ColorizationStudioScreen(
+                            is AppRoute.AiStudio -> ColorizationStudioScreen(
                                 db = app.database,
                                 networkStack = app.networkStack,
                                 mangaRepo = app.mangaRepo,
                                 colorManager = app.colorManager,
                                 panelDetector = app.panelDetector,
+                                translationManager = app.translationManager,
+                                initialTab = route.initialTab,
                                 onBack = ::popBack
                             )
 
@@ -393,13 +470,17 @@ private fun KotatsuAndroidRoot(
                                 networkStack = app.networkStack,
                                 downloadRepo = app.downloadRepo,
                                 colorManager = app.colorManager,
+                                translationManager = app.translationManager,
                                 transferManager = app.transferManager,
                                 onOpenCategories = { navigateTo(AppRoute.Categories) },
                                 onOpenDevices = { navigateTo(AppRoute.Devices) },
+                                onOpenTranslationModels = { navigateTo(AppRoute.AiStudio(initialTab = 2)) },
                                 onOpenAbout = { navigateTo(AppRoute.About) }
                             )
 
                             AppRoute.About -> AboutScreen(onBack = ::popBack)
+                        }
+                    }
                         }
                     }
                 }

@@ -2,6 +2,7 @@ package com.kishore.kotatsu
 
 import com.kishore.kotatsu.companion.core.CompanionBookmarkDto
 import com.kishore.kotatsu.companion.core.CompanionCrypto
+import com.kishore.kotatsu.companion.core.CompanionEncryptedBundleDto
 import com.kishore.kotatsu.companion.core.CompanionProgressRecord
 import com.kishore.kotatsu.companion.core.CompanionSyncMerger
 import com.kishore.kotatsu.companion.core.CompanionSyncRequest
@@ -346,6 +347,36 @@ data class AppSettings(
     val companionAutoStart: Boolean = true,
     val companionPort: Int = DEFAULT_COMPANION_HTTPS_PORT,
     val companionDuplicatePolicy: String = "ASK",
+    // Desktop Local PC Translation Server (loopback default, opt-in LAN)
+    val translationServerEnabled: Boolean = false,
+    val translationServerBindLan: Boolean = false,
+    val translationServerPort: Int = PcTranslationServerConfig.DEFAULT_PORT,
+    val translationServerToken: String = "",
+    val translationServerBackendUrl: String = "",
+    val translationServerBackendModel: String = "gpt-4o-mini",
+    val translationServerBackendApiKey: String = "",
+    // Desktop Manga Translation (local ONNX + optional OpenAI-compatible / Ollama API)
+    val translationMode: String = "HYBRID",
+    val translationSourceLang: String = "auto",
+    val translationDetectorModelId: String = "rtdetr_bubble_v4_small_int8",
+    val translationJaOcrModelId: String = "manga_ocr_kv_int8",
+    val translationKoOcrModelId: String = "ppocr_v5_korean_mobile",
+    val translationZhOcrModelId: String = "ppocr_v5_cjk_server",
+    val translationJaMtModelId: String = "opus_mt_ja_en_int8",
+    val translationKoMtModelId: String = "opus_mt_ko_en_int8",
+    val translationZhMtModelId: String = "opus_mt_zh_en_int8",
+    val translationInpaintModelId: String = "lama_manga_int8",
+    val translationOnlineEndpoint: String = "",
+    val translationOnlineModel: String = "gpt-4o-mini",
+    val translationOnlineApiKey: String = "",
+    val translationAllowOfflineFallback: Boolean = false,
+    // v1.0.0: Sync target mode, Auto-Sync, Encrypted Share, Browse Incognito Quick-Icon & Free Online OCR Translator
+    val syncTargetMode: String = "ASK", // ASK, PEER_DEVICE, LOCAL_ONLY
+    val autoSyncPairedDevice: Boolean = true,
+    val encryptedCloudShareOnPair: Boolean = true,
+    val showBrowseIncognitoIcon: Boolean = true,
+    val freeOnlineTranslateEnabled: Boolean = false,
+    val freeOnlineTranslateProvider: String = "GOOGLE_FREE"
 )
 
 @Serializable
@@ -2151,6 +2182,91 @@ class UserDataStore(
             rec.chapterNumber > 0f && kotlin.math.abs(it.number - rec.chapterNumber) < 0.001f
         }?.let { return it.id }
         return rec.chapterId
+    }
+
+    @Synchronized
+    fun exportEncryptedSyncBundle(secret: String, includeCloudAuth: Boolean = true): CompanionEncryptedBundleDto {
+        val (pcId, pcName) = ensureCompanionDeviceIdentity()
+        val s = currentData.settings
+        val syncReq = CompanionSyncRequest(
+            deviceId = pcId,
+            deviceName = pcName,
+            records = currentData.history.map { h ->
+                CompanionProgressRecord(
+                    syncKey = "${h.manga.sourceName}:${h.manga.id}",
+                    seriesKey = "${h.manga.sourceName}:${CompanionSyncMerger.normalizeTitleKey(h.manga.title)}",
+                    mangaId = h.manga.id,
+                    mangaTitle = h.manga.title,
+                    sourceName = h.manga.sourceName,
+                    mangaUrl = h.manga.url,
+                    publicUrl = h.manga.publicUrl,
+                    coverUrl = h.manga.coverUrl,
+                    authors = h.manga.authors.toList(),
+                    chapterId = h.lastChapterId,
+                    chapterNumber = h.lastChapterNumber,
+                    chapterTitle = h.lastChapterTitle,
+                    pageIndex = h.lastPageIndex,
+                    updatedAt = h.updatedAt,
+                    deviceId = pcId,
+                    deviceName = pcName
+                )
+            } + currentData.companionProgressByKey.values,
+            bookmarks = currentData.bookmarks.map { b ->
+                CompanionBookmarkDto(
+                    id = b.id,
+                    syncKey = "${b.sourceName}:${b.mangaId}",
+                    mangaId = b.mangaId,
+                    mangaTitle = b.mangaTitle,
+                    sourceName = b.sourceName,
+                    chapterId = b.chapterId,
+                    chapterTitle = b.chapterTitle,
+                    chapterNumber = b.chapterNumber,
+                    pageIndex = b.pageIndex,
+                    note = b.note,
+                    createdAt = b.createdAt
+                )
+            }
+        )
+        val payloadObj = kotlinx.serialization.json.buildJsonObject {
+            put("sync", json.parseToJsonElement(json.encodeToString(syncReq)))
+            if (includeCloudAuth && s.kotatsuSyncToken.isNotBlank()) {
+                put("cloudServerUrl", s.kotatsuSyncServerUrl)
+                put("cloudEmail", s.kotatsuSyncEmail)
+                put("cloudToken", s.kotatsuSyncToken)
+            }
+        }.toString()
+        val encrypted = CompanionCrypto.encryptAesGcm(payloadObj.toByteArray(Charsets.UTF_8), secret)
+        return CompanionEncryptedBundleDto(
+            senderDeviceId = pcId,
+            senderDeviceName = pcName,
+            accountEmail = if (includeCloudAuth) s.kotatsuSyncEmail else "",
+            syncServerUrl = if (includeCloudAuth) s.kotatsuSyncServerUrl else "",
+            encryptedPayloadBase64 = java.util.Base64.getEncoder().encodeToString(encrypted)
+        )
+    }
+
+    @Synchronized
+    fun importEncryptedSyncBundle(bundle: CompanionEncryptedBundleDto, secret: String): Result<Int> = runCatching {
+        val rawBytes = java.util.Base64.getDecoder().decode(bundle.encryptedPayloadBase64)
+        val plain = CompanionCrypto.decryptAesGcm(rawBytes, secret).toString(Charsets.UTF_8)
+        val root = json.parseToJsonElement(plain).jsonObject
+        val syncEl = root["sync"] ?: error("Invalid encrypted sync payload")
+        val syncReq = json.decodeFromString<CompanionSyncRequest>(syncEl.toString())
+        val resp = applyCompanionSync(syncReq)
+        val cloudToken = root["cloudToken"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val cloudUrl = root["cloudServerUrl"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val cloudEmail = root["cloudEmail"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (cloudToken.isNotBlank() && currentData.settings.kotatsuSyncToken.isBlank()) {
+            updateSettings(
+                currentData.settings.copy(
+                    kotatsuSyncEnabled = true,
+                    kotatsuSyncServerUrl = cloudUrl.ifBlank { currentData.settings.kotatsuSyncServerUrl },
+                    kotatsuSyncEmail = cloudEmail.ifBlank { currentData.settings.kotatsuSyncEmail },
+                    kotatsuSyncToken = cloudToken
+                )
+            )
+        }
+        resp.mergedRecords.size
     }
 }
 

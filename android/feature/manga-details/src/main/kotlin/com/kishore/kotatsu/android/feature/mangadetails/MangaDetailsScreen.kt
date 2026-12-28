@@ -1,5 +1,11 @@
 package com.kishore.kotatsu.android.feature.mangadetails
 
+import android.graphics.Typeface
+import android.text.Html
+import android.text.Spanned
+import android.text.style.StrikethroughSpan
+import android.text.style.StyleSpan
+import android.text.style.UnderlineSpan
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -17,7 +23,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -368,19 +379,24 @@ fun MangaDetailsScreen(
 
             if (!manga.description.isNullOrBlank()) {
                 item {
-                    EditorialCard(onClick = { descriptionExpanded = !descriptionExpanded }) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                manga.description.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = if (descriptionExpanded) 25 else 3,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                if (descriptionExpanded) "Show less" else "Read synopsis...",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                    val formattedDescription = remember(manga.description) {
+                        htmlToAnnotatedString(manga.description.orEmpty())
+                    }
+                    if (formattedDescription.text.isNotBlank()) {
+                        EditorialCard(onClick = { descriptionExpanded = !descriptionExpanded }) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = formattedDescription,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = if (descriptionExpanded) 25 else 3,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    if (descriptionExpanded) "Show less" else "Read synopsis...",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
                     }
                 }
@@ -539,8 +555,9 @@ fun MangaDetailsScreen(
                     Text("Related Series", style = MaterialTheme.typography.titleMedium)
                 }
                 item {
+                    val safeRelated = remember(relatedManga) { relatedManga.distinctBy { it.id } }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(relatedManga, key = { it.id }) { rel ->
+                        items(safeRelated, key = { "${it.source.name}_${it.id}" }) { rel ->
                             Column(
                                 modifier = Modifier.width(106.dp).clickable {
                                     val ent = mangaRepo.toAndroidMangaEntity(rel, db.mangaList.value.firstOrNull { it.mangaId == rel.id })
@@ -650,5 +667,91 @@ fun MangaDetailsScreen(
                 Spacer(Modifier.height(14.dp))
             }
         }
+    }
+}
+
+private val unsafeHtmlBlockRegex = Regex("""<(script|style)\b[^>]*>.*?</\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+private val trailingUnclosedTagRegex = Regex("""<[^>]*$""")
+private val excessNewlineRegex = Regex("""\n{3,}""")
+
+private fun htmlToAnnotatedString(raw: String): AnnotatedString {
+    if (raw.isBlank()) return AnnotatedString("")
+    if (!raw.contains('<') && !raw.contains('&')) {
+        return AnnotatedString(raw.trim().replace(excessNewlineRegex, "\n\n"))
+    }
+    return runCatching {
+        val cleaned = raw
+            .replace(unsafeHtmlBlockRegex, "")
+            .replace(trailingUnclosedTagRegex, "")
+        val spanned: Spanned = Html.fromHtml(cleaned, Html.FROM_HTML_MODE_LEGACY)
+        val rawText = spanned.toString()
+        val trimStart = rawText.indexOfFirst { !it.isWhitespace() }.takeIf { it >= 0 } ?: return AnnotatedString("")
+        val trimEnd = rawText.indexOfLast { !it.isWhitespace() } + 1
+        val normalized = buildString {
+            var newlineRun = 0
+            for (i in trimStart until trimEnd) {
+                val ch = rawText[i]
+                if (ch == '\r') continue
+                if (ch == '\n') {
+                    newlineRun++
+                    if (newlineRun <= 2) append(ch)
+                } else {
+                    newlineRun = 0
+                    append(ch)
+                }
+            }
+        }
+        val origToNorm = IntArray(trimEnd - trimStart + 1)
+        run {
+            var normIdx = 0
+            var newlineRun = 0
+            for (i in trimStart until trimEnd) {
+                origToNorm[i - trimStart] = normIdx
+                val ch = rawText[i]
+                if (ch == '\r') continue
+                if (ch == '\n') {
+                    newlineRun++
+                    if (newlineRun <= 2) normIdx++
+                } else {
+                    newlineRun = 0
+                    normIdx++
+                }
+            }
+            origToNorm[trimEnd - trimStart] = normIdx
+        }
+        buildAnnotatedString {
+            append(normalized)
+            fun mapPos(pos: Int): Int {
+                val clamped = pos.coerceIn(trimStart, trimEnd)
+                return origToNorm[clamped - trimStart].coerceIn(0, normalized.length)
+            }
+            spanned.getSpans(trimStart, trimEnd, Any::class.java).forEach { span ->
+                val start = mapPos(spanned.getSpanStart(span))
+                val end = mapPos(spanned.getSpanEnd(span))
+                if (start >= end) return@forEach
+                when (span) {
+                    is StyleSpan -> when (span.style) {
+                        Typeface.BOLD -> addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
+                        Typeface.ITALIC -> addStyle(SpanStyle(fontStyle = FontStyle.Italic), start, end)
+                        Typeface.BOLD_ITALIC -> addStyle(
+                            SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic),
+                            start,
+                            end
+                        )
+                    }
+                    is UnderlineSpan -> addStyle(SpanStyle(textDecoration = TextDecoration.Underline), start, end)
+                    is StrikethroughSpan -> addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, end)
+                }
+            }
+        }
+    }.getOrElse {
+        AnnotatedString(
+            raw.replace(unsafeHtmlBlockRegex, "")
+                .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+                .replace(Regex("</p>", RegexOption.IGNORE_CASE), "\n\n")
+                .replace(Regex("<[^>]+>"), "")
+                .replace(excessNewlineRegex, "\n\n")
+                .trim()
+        )
     }
 }

@@ -19,6 +19,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -255,5 +260,49 @@ object CompanionCrypto {
             buf.forEach { out.write(it.toInt()) }
         }
         return derWrap(0x06, out.toByteArray())
+    }
+
+    private val ENCRYPTED_MAGIC = byteArrayOf(
+        'K'.code.toByte(), 'T'.code.toByte(), 'S'.code.toByte(), 'Y'.code.toByte(),
+        'N'.code.toByte(), 'C'.code.toByte(), '1'.code.toByte(), 0
+    )
+
+    fun encryptAesGcm(plaintext: ByteArray, secret: String): ByteArray {
+        require(secret.isNotBlank()) { "Encryption passphrase/secret cannot be empty." }
+        val salt = ByteArray(16).also { secureRandom.nextBytes(it) }
+        val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
+        val keySpec = deriveAesKey(secret, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
+        val sealed = cipher.doFinal(plaintext)
+        return ByteArrayOutputStream(ENCRYPTED_MAGIC.size + salt.size + iv.size + sealed.size).apply {
+            write(ENCRYPTED_MAGIC)
+            write(salt)
+            write(iv)
+            write(sealed)
+        }.toByteArray()
+    }
+
+    fun decryptAesGcm(ciphertext: ByteArray, secret: String): ByteArray {
+        require(secret.isNotBlank()) { "Decryption passphrase/secret cannot be empty." }
+        val headerSize = ENCRYPTED_MAGIC.size + 16 + 12
+        require(ciphertext.size > headerSize) { "Encrypted payload is invalid or truncated." }
+        for (i in ENCRYPTED_MAGIC.indices) {
+            require(ciphertext[i] == ENCRYPTED_MAGIC[i]) { "Unsupported encrypted sync format." }
+        }
+        val salt = ciphertext.copyOfRange(ENCRYPTED_MAGIC.size, ENCRYPTED_MAGIC.size + 16)
+        val iv = ciphertext.copyOfRange(ENCRYPTED_MAGIC.size + 16, headerSize)
+        val sealed = ciphertext.copyOfRange(headerSize, ciphertext.size)
+        val keySpec = deriveAesKey(secret, salt)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, iv))
+        return cipher.doFinal(sealed)
+    }
+
+    private fun deriveAesKey(secret: String, salt: ByteArray): SecretKeySpec {
+        val spec = PBEKeySpec(secret.toCharArray(), salt, 60_000, 256)
+        val skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val keyBytes = skf.generateSecret(spec).encoded
+        return SecretKeySpec(keyBytes, "AES")
     }
 }

@@ -62,11 +62,12 @@ class ColorizationService(
     private val activeChapterJobs = mutableMapOf<Long, Job>()
     private val activeCbzJobs = mutableMapOf<Long, Job>()
 
-    private fun styleKey(settings: ColorizationSettings): String {
+    private fun styleKey(settings: ColorizationSettings, sourceVariant: String = SOURCE_ORIGINAL): String {
         val refHash = settings.referenceImagePath.takeIf { it.isNotBlank() }?.hashCode() ?: 0
         val preset = settings.resolvedPreset()
         val descrSuffix = if (settings.descreenBeforeColorize) "_descr" else ""
-        return "${settings.activeModelId}_${preset.name}_${settings.style.name}_$refHash$descrSuffix"
+        val variantSuffix = if (sourceVariant == SOURCE_ORIGINAL) "" else "_src$sourceVariant"
+        return "${settings.activeModelId}_${preset.name}_${settings.style.name}_$refHash$descrSuffix$variantSuffix"
     }
 
     private fun pageHash(pageKey: String): String =
@@ -119,13 +120,21 @@ class ColorizationService(
         return targetFile
     }
 
-    fun getCachedColorizedFile(pageUrl: String, settings: ColorizationSettings): File? {
-        val out = cacheFileFor(pageUrl, styleKey(settings))
+    fun getCachedColorizedFile(
+        pageUrl: String,
+        settings: ColorizationSettings,
+        sourceVariant: String = SOURCE_ORIGINAL
+    ): File? {
+        val out = cacheFileFor(pageUrl, styleKey(settings, sourceVariant))
         return out.takeIf { it.exists() && it.length() > 0L }
     }
 
-    fun removeCachedColorizedPage(pageUrl: String, settings: ColorizationSettings) {
-        cacheFileFor(pageUrl, styleKey(settings)).delete()
+    fun removeCachedColorizedPage(
+        pageUrl: String,
+        settings: ColorizationSettings,
+        sourceVariant: String = SOURCE_ORIGINAL
+    ) {
+        cacheFileFor(pageUrl, styleKey(settings, sourceVariant)).delete()
     }
 
     fun clearAllCache() {
@@ -151,11 +160,12 @@ class ColorizationService(
         settings: ColorizationSettings,
         forceReprocess: Boolean = false,
         chapterId: Long = 0L,
-        pageIndex: Int = -1
+        pageIndex: Int = -1,
+        sourceVariant: String = SOURCE_ORIGINAL
     ): Result<ColorizationResult> = withContext(Dispatchers.IO) {
         runCatching {
             val spec = modelManager.getSpec(settings.activeModelId)
-            val cacheDirKey = styleKey(settings)
+            val cacheDirKey = styleKey(settings, sourceVariant)
             val cached = cacheFileFor(pageKey, cacheDirKey)
             val rawImg = OnnxPanelDetector.decodeImage(imageBytes)
                 ?: error("Unable to decode manga page image")
@@ -643,6 +653,8 @@ class ColorizationService(
     )
 
     companion object {
+        const val SOURCE_ORIGINAL = "ORIGINAL"
+        const val SOURCE_TRANSLATED = "TRANSLATED"
         private val indexMutex = Any()
 
         private fun hashKey(pageKey: String): String =

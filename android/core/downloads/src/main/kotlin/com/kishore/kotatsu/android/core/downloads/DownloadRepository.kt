@@ -44,7 +44,8 @@ data class StorageStats(
     val downloadedBytes: Long,
     val cacheBytes: Long,
     val colorizationBytes: Long,
-    val freeDeviceBytes: Long
+    val freeDeviceBytes: Long,
+    val aiModelsBytes: Long = 0L
 )
 
 class DownloadRepository(
@@ -179,12 +180,33 @@ class DownloadRepository(
             else f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
 
         val downloaded = dirSize(libraryCbzRoot)
-        val colorization = dirSize(File(db.appFilesDir, "colorization"))
+        val colorCache = dirSize(File(db.appFilesDir, "colorization/cache"))
+        val transCache = dirSize(File(db.appFilesDir, "translation/cache"))
+        val panelCache = dirSize(File(db.appFilesDir, "panel_cache"))
+        val aiPageCache = colorCache + transCache + panelCache
+        val aiModels = dirSize(File(db.appFilesDir, "colorization/models")) +
+            dirSize(File(db.appFilesDir, "translation/models")) +
+            dirSize(File(db.appFilesDir, "panel_models"))
         val cache = dirSize(context.cacheDir)
         val free = StatFs(libraryCbzRoot.absolutePath).availableBytes
-        return StorageStats(downloaded, cache, colorization, free)
+        return StorageStats(downloaded, cache, aiPageCache, free, aiModels)
     }
 
+    fun clearAllAppAndAiCaches() {
+        db.clearColorizationCacheFiles()
+        listOf("colorization/cache", "translation/cache", "panel_cache").forEach { rel ->
+            val dir = File(db.appFilesDir, rel)
+            if (dir.exists()) {
+                dir.deleteRecursively()
+                dir.mkdirs()
+            }
+        }
+        context.cacheDir.listFiles()?.forEach { child ->
+            runCatching { child.deleteRecursively() }
+        }
+    }
+
+    @OptIn(org.koitharu.kotatsu.parsers.DirectParsersAccess::class)
     suspend fun executeDownloadTask(
         taskId: String,
         onProgress: suspend (DownloadTaskEntity) -> Unit
@@ -277,8 +299,16 @@ class DownloadRepository(
                 }
 
                 val resolvedUrl = mangaRepo.resolvePageUrl(page).getOrThrow()
-                val req = Request.Builder().url(resolvedUrl).get().build()
-                networkStack.okHttpClient.newCall(req).execute().use { resp ->
+                val parserSource = mangaRepo.resolveParserSource(page.source)
+                val reqBuilder = Request.Builder().url(resolvedUrl).get()
+                if (parserSource != null) {
+                    reqBuilder.tag(org.koitharu.kotatsu.parsers.model.MangaParserSource::class.java, parserSource)
+                    val hdrs = mangaRepo.getParserRequestHeaders(parserSource)
+                    for (i in 0 until hdrs.size) {
+                        reqBuilder.header(hdrs.name(i), hdrs.value(i))
+                    }
+                }
+                networkStack.imageHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code} on page ${idx + 1}")
                     val body = resp.body
                     val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)

@@ -80,7 +80,8 @@ internal fun CompanionScreen(
     downloadManager: ChapterDownloadManager,
     userStore: UserDataStore,
     appSettings: AppSettings,
-    onSettingsChanged: (AppSettings) -> Unit
+    onSettingsChanged: (AppSettings) -> Unit,
+    pcTranslationServer: PcTranslationServer? = null
 ) {
     val state by companionServer.uiState.collectAsState()
     val clipboard = LocalClipboardManager.current
@@ -269,7 +270,10 @@ internal fun CompanionScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 OutlinedButton(
                                     enabled = state.isRunning,
                                     onClick = { companionServer.regeneratePairingCode() },
@@ -429,6 +433,44 @@ internal fun CompanionScreen(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
+                    Text("Sync Destination & Auto-Sync", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    val firstMobileName = activePairedDevices.firstOrNull()?.deviceName ?: "Paired Mobile"
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "ASK" to "Ask Each Time",
+                            "PEER_DEVICE" to "Sync to $firstMobileName",
+                            "LOCAL_ONLY" to "Save on PC Only"
+                        ).forEach { (modeKey, modeLabel) ->
+                            FilterChip(
+                                selected = appSettings.syncTargetMode == modeKey,
+                                onClick = { onSettingsChanged(appSettings.copy(syncTargetMode = modeKey)) },
+                                label = { Text(modeLabel) }
+                            )
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Auto-Sync with Paired Device & Cloud", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                            Text("Automatically sync progress and AES-256 encrypted sync bundles when paired or signed in", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = appSettings.autoSyncPairedDevice,
+                            onCheckedChange = { onSettingsChanged(appSettings.copy(autoSyncPairedDevice = it)) }
+                        )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Encrypt & Share Cloud/Library on Pairing", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                            Text("Allows seamless encrypted handoff to your mobile at pairing or sync time", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = appSettings.encryptedCloudShareOnPair,
+                            onCheckedChange = { onSettingsChanged(appSettings.copy(encryptedCloudShareOnPair = it)) }
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
                     Text("Duplicate Transfer Policy", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("ASK" to "Ask", "REPLACE" to "Replace", "SKIP" to "Skip").forEach { (key, label) ->
@@ -458,7 +500,10 @@ internal fun CompanionScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 Button(
                                     onClick = { openUrlCrossPlatform(apkUrl) },
                                     shape = RoundedCornerShape(8.dp)
@@ -786,6 +831,175 @@ internal fun CompanionScreen(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pcTranslationServer != null) {
+            PcTranslationServerCard(
+                server = pcTranslationServer,
+                appSettings = appSettings,
+                onSettingsChanged = onSettingsChanged,
+                onCopy = { txt -> clipboard.setText(AnnotatedString(txt)) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun PcTranslationServerCard(
+    server: PcTranslationServer,
+    appSettings: AppSettings,
+    onSettingsChanged: (AppSettings) -> Unit,
+    onCopy: (String) -> Unit
+) {
+    val st by server.state.collectAsState()
+    var portDraft by remember(appSettings.translationServerPort) { mutableStateOf(appSettings.translationServerPort.toString()) }
+    var tokenDraft by remember(appSettings.translationServerToken) { mutableStateOf(appSettings.translationServerToken) }
+    var backendUrlDraft by remember(appSettings.translationServerBackendUrl) { mutableStateOf(appSettings.translationServerBackendUrl) }
+    var backendModelDraft by remember(appSettings.translationServerBackendModel) { mutableStateOf(appSettings.translationServerBackendModel) }
+    var backendKeyDraft by remember(appSettings.translationServerBackendApiKey) { mutableStateOf(appSettings.translationServerBackendApiKey) }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("PC Hardware AI & Translation Server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (st.isRunning) "Standalone server running on ${st.bindHost}:${st.port} • ${st.requestCount} req(s) • Paired HTTPS offload (Color + Translate) also active!"
+                        else "Paired Android phones automatically use PC Colorization & Translation over Companion HTTPS on Wi-Fi / Hotspot. Start below only if you also want standalone HTTP :${portDraft.ifBlank { "8780" }}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (st.isRunning) Color(0xFF2AA876) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Button(onClick = {
+                    val p = portDraft.toIntOrNull()?.coerceIn(1024, 65000) ?: PcTranslationServerConfig.DEFAULT_PORT
+                    val cfg = PcTranslationServerConfig(
+                        bindLan = appSettings.translationServerBindLan,
+                        port = p,
+                        authToken = tokenDraft.trim(),
+                        backendEndpoint = backendUrlDraft.trim(),
+                        backendModel = backendModelDraft.trim().ifBlank { "gpt-4o-mini" },
+                        backendApiKey = backendKeyDraft.trim()
+                    )
+                    if (st.isRunning) {
+                        server.stop()
+                        onSettingsChanged(appSettings.copy(translationServerEnabled = false))
+                    } else {
+                        onSettingsChanged(
+                            appSettings.copy(
+                                translationServerEnabled = true,
+                                translationServerPort = p,
+                                translationServerToken = cfg.authToken,
+                                translationServerBackendUrl = cfg.backendEndpoint,
+                                translationServerBackendModel = cfg.backendModel,
+                                translationServerBackendApiKey = cfg.backendApiKey
+                            )
+                        )
+                        server.start(cfg)
+                    }
+                }) {
+                    Text(if (st.isRunning) "Stop" else "Start")
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(
+                    selected = !appSettings.translationServerBindLan,
+                    onClick = {
+                        val next = appSettings.copy(translationServerBindLan = false)
+                        onSettingsChanged(next)
+                        server.updateConfigWhileRunning(server.loadConfigFromStore().copy(bindLan = false))
+                    },
+                    label = { Text("Localhost (127.0.0.1)") }
+                )
+                FilterChip(
+                    selected = appSettings.translationServerBindLan,
+                    onClick = {
+                        val next = appSettings.copy(translationServerBindLan = true)
+                        onSettingsChanged(next)
+                        server.updateConfigWhileRunning(server.loadConfigFromStore().copy(bindLan = true))
+                    },
+                    label = { Text("LAN (Wi-Fi / Hotspot)") }
+                )
+                OutlinedTextField(
+                    value = portDraft,
+                    onValueChange = { portDraft = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Port") },
+                    singleLine = true,
+                    modifier = Modifier.width(100.dp)
+                )
+            }
+
+            if (st.lanIps.isNotEmpty()) {
+                val lanUrl = "http://${st.lanIps.first()}:${portDraft.ifBlank { "8780" }}"
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Android URL: $lanUrl", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    TextButton(onClick = { onCopy(lanUrl) }) { Text("Copy") }
+                }
+                Text(
+                    "Note: Windows Firewall is never modified automatically. Allow TCP ${portDraft.ifBlank { "8780" }} on Private networks only if Android cannot connect.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = tokenDraft,
+                    onValueChange = { tokenDraft = it },
+                    label = { Text("Bearer Token (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = { tokenDraft = PcTranslationServer.generateToken() }) { Text("Generate") }
+                if (tokenDraft.isNotBlank()) {
+                    TextButton(onClick = { onCopy(tokenDraft) }) { Text("Copy") }
+                }
+            }
+
+            Text("Optional PC Translation Backend (Ollama / LM Studio / OpenAI-Compatible)", style = MaterialTheme.typography.labelMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = backendUrlDraft,
+                    onValueChange = { backendUrlDraft = it },
+                    label = { Text("Endpoint (e.g. http://127.0.0.1:11434/v1/chat/completions)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = backendModelDraft,
+                    onValueChange = { backendModelDraft = it },
+                    label = { Text("Model") },
+                    singleLine = true,
+                    modifier = Modifier.width(160.dp)
+                )
+            }
+            OutlinedTextField(
+                value = backendKeyDraft,
+                onValueChange = { backendKeyDraft = it },
+                label = { Text("Backend API Key (optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            st.lastError?.let { err ->
+                Text("Error: $err", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+            }
+            if (st.activeJobs.isNotEmpty()) {
+                Text("Jobs (${st.activeJobs.size})", style = MaterialTheme.typography.labelMedium)
+                st.activeJobs.take(5).forEach { job ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("${job.jobId} • ${job.state} (${job.completedPages}/${job.totalPages})", style = MaterialTheme.typography.bodySmall)
+                        if (job.state == "RUNNING" || job.state == "QUEUED") {
+                            TextButton(onClick = { server.cancelJob(job.jobId) }) { Text("Cancel") }
                         }
                     }
                 }

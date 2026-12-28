@@ -474,16 +474,30 @@ class ChapterDownloadManager(
             val outFile = File(chapterDir, "%04d.%s".format(index + 1, ext))
 
 
-            val request = okhttp3.Request.Builder()
+            val parserHeaders = service.getParserRequestHeaders(source)
+            val reqBuilder = okhttp3.Request.Builder()
                 .url(imageUrl)
-                .header("Referer", baseReferer)
-                .header(
+                .tag(MangaParserSource::class.java, source)
+            var hasReferer = false
+            var hasUa = false
+            for (i in 0 until parserHeaders.size) {
+                val name = parserHeaders.name(i)
+                if (name.equals("Referer", ignoreCase = true)) hasReferer = true
+                if (name.equals("User-Agent", ignoreCase = true)) hasUa = true
+                reqBuilder.header(name, parserHeaders.value(i))
+            }
+            if (!hasReferer && baseReferer.startsWith("http", ignoreCase = true)) {
+                reqBuilder.header("Referer", baseReferer)
+            }
+            if (!hasUa) {
+                reqBuilder.header(
                     "User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 )
-                .build()
+            }
+            val request = reqBuilder.build()
 
-            service.httpClient.newCall(request).execute().use { response ->
+            service.imageHttpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     throw IllegalStateException("HTTP ${response.code}")
                 }

@@ -94,6 +94,7 @@ class ReaderPageSource private constructor(
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
+    @OptIn(org.koitharu.kotatsu.parsers.DirectParsersAccess::class)
     suspend fun loadPageBytes(pageIndex: Int): ByteArray = withContext(Dispatchers.IO) {
         if (pageIndex !in 0 until pageCount) return@withContext ByteArray(0)
 
@@ -121,8 +122,16 @@ class ReaderPageSource private constructor(
             val repo = mangaRepo ?: return@withLock ByteArray(0)
             val stack = networkStack ?: return@withLock ByteArray(0)
             val resolvedUrl = repo.resolvePageUrl(page).getOrThrow()
-            val req = Request.Builder().url(resolvedUrl).get().build()
-            stack.okHttpClient.newCall(req).execute().use { resp ->
+            val parserSource = repo.resolveParserSource(page.source)
+            val reqBuilder = Request.Builder().url(resolvedUrl).get()
+            if (parserSource != null) {
+                reqBuilder.tag(org.koitharu.kotatsu.parsers.model.MangaParserSource::class.java, parserSource)
+                val hdrs = repo.getParserRequestHeaders(parserSource)
+                for (i in 0 until hdrs.size) {
+                    reqBuilder.header(hdrs.name(i), hdrs.value(i))
+                }
+            }
+            stack.imageHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) error("Page ${pageIndex + 1} failed: HTTP ${resp.code}")
                 val bytes = resp.body.bytes()
                 if (bytes.size > 64) {
@@ -133,6 +142,19 @@ class ReaderPageSource private constructor(
                 bytes
             }
         }
+    }
+
+    fun peekCachedBitmap(
+        pageIndex: Int,
+        colorizedOverrideFile: File? = null,
+        cropBorders: Boolean = false,
+        maxDimension: Int = 2048
+    ): Bitmap? {
+        if (pageIndex !in 0 until pageCount) return null
+        val colorFile = colorizedOverrideFile?.takeIf { it.exists() && it.length() > 128L }
+        val colorTag = if (colorFile != null) "${colorFile.name}:${colorFile.lastModified()}:${colorFile.length()}" else "orig"
+        val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$maxDimension"
+        return memoryCache.get(cacheKey)?.takeIf { !it.isRecycled }
     }
 
     suspend fun loadPageBitmap(

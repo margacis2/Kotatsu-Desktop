@@ -17,6 +17,7 @@ import androidx.work.WorkerParameters
 import coil3.ImageLoader
 import com.kishore.kotatsu.android.core.ai.AndroidColorizationManager
 import com.kishore.kotatsu.android.core.ai.AndroidPanelDetector
+import com.kishore.kotatsu.android.core.ai.MangaTranslationManager
 import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.kishore.kotatsu.android.core.downloads.DownloadRepository
 import com.kishore.kotatsu.android.core.network.AndroidNetworkStack
@@ -24,6 +25,8 @@ import com.kishore.kotatsu.android.core.parser.AndroidMangaRepository
 import com.kishore.kotatsu.android.core.reader.ReaderPageSource
 import com.kishore.kotatsu.android.core.sync.CompanionBackgroundSyncWorker
 import com.kishore.kotatsu.android.core.sync.TransferManager
+import java.io.File
+import java.util.Date
 import java.util.concurrent.TimeUnit
 
 class KotatsuAndroidApp : Application() {
@@ -41,11 +44,14 @@ class KotatsuAndroidApp : Application() {
         private set
     lateinit var panelDetector: AndroidPanelDetector
         private set
+    lateinit var translationManager: MangaTranslationManager
+        private set
     lateinit var imageLoader: ImageLoader
         private set
 
     override fun onCreate() {
         super.onCreate()
+        installCrashRecorder()
         database = KotatsuAndroidDatabase.getInstance(this)
         networkStack = AndroidNetworkStack.getInstance(this, database)
         mangaRepo = AndroidMangaRepository.getInstance(this, database, networkStack)
@@ -53,8 +59,7 @@ class KotatsuAndroidApp : Application() {
         downloadRepo.ensureNotificationChannel()
         transferManager = TransferManager.getInstance(this)
         transferManager.ensureNotificationChannel()
-        colorManager = AndroidColorizationManager.getInstance(this)
-        colorManager.setChapterAccessorFactory { ch ->
+        val accessorFactory: suspend (com.kishore.kotatsu.android.core.common.AndroidChapterEntity) -> Result<AndroidColorizationManager.ChapterPageAccessor> = { ch ->
             ReaderPageSource.open(this@KotatsuAndroidApp, ch, networkStack, mangaRepo).map { src ->
                 object : AndroidColorizationManager.ChapterPageAccessor {
                     override val pageCount: Int get() = src.pageCount
@@ -65,11 +70,45 @@ class KotatsuAndroidApp : Application() {
                 }
             }
         }
+        colorManager = AndroidColorizationManager.getInstance(this)
+        colorManager.setChapterAccessorFactory(accessorFactory)
+        translationManager = MangaTranslationManager.getInstance(this)
+        translationManager.setChapterAccessorFactory(accessorFactory)
         panelDetector = AndroidPanelDetector(database)
         imageLoader = networkStack.buildCoilImageLoader()
 
-        scheduleBackgroundSync()
-        scheduleFavoriteUpdatesCheck()
+        runCatching { scheduleBackgroundSync() }
+        runCatching { scheduleFavoriteUpdatesCheck() }
+    }
+
+    private fun crashLogFile(): File = File(filesDir, "last_crash.txt")
+
+    private fun installCrashRecorder() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val frames = throwable.stackTrace.take(24).joinToString("\n") { "  at $it" }
+                val cause = throwable.cause?.let { "\nCaused by: ${it.javaClass.name}: ${it.message.orEmpty()}" }.orEmpty()
+                val text = buildString {
+                    appendLine("Time: ${Date()}")
+                    appendLine("Thread: ${thread.name}")
+                    appendLine("Error: ${throwable.javaClass.name}: ${throwable.message.orEmpty()}")
+                    append(frames)
+                    if (cause.isNotBlank()) appendLine(cause)
+                }
+                crashLogFile().writeText(text)
+            }
+            prev?.uncaughtException(thread, throwable)
+        }
+    }
+
+    fun readLastCrashReport(): String? = runCatching {
+        val f = crashLogFile()
+        if (f.exists() && f.length() > 0L) f.readText().take(4000) else null
+    }.getOrNull()
+
+    fun clearLastCrashReport() {
+        runCatching { crashLogFile().delete() }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -78,6 +117,7 @@ class KotatsuAndroidApp : Application() {
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
             runCatching { colorManager.releaseIdleMemory() }
+            runCatching { translationManager.releaseIdleMemory() }
             runCatching { panelDetector.closeSession() }
         }
     }

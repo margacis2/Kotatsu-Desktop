@@ -28,9 +28,12 @@ import com.kishore.kotatsu.android.core.common.AndroidChapterEntity
 import com.kishore.kotatsu.android.core.common.AndroidColorizedPageRecord
 import com.kishore.kotatsu.android.core.common.AndroidExecutionPreference
 import com.kishore.kotatsu.android.core.common.AndroidMangaEntity
+import com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode
 import com.kishore.kotatsu.android.core.common.AndroidSettings
 import com.kishore.kotatsu.android.core.common.FormatUtils
 import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
+import com.kishore.kotatsu.android.core.network.AndroidNetworkStack
+import com.kishore.kotatsu.android.core.sync.CompanionApiClient
 import com.kishore.kotatsu.companion.core.*
 import com.kishore.kotatsu.companion.core.colorization.*
 import kotlinx.coroutines.CancellationException
@@ -75,15 +78,27 @@ data class ColorizationTaskIdentity(
     val styleName: String,
     val qualityScale: Float,
     val preserveLineArt: Boolean,
-    val descreen: Boolean
+    val descreen: Boolean,
+    val sourceVariant: String = SOURCE_ORIGINAL
 ) {
-    fun configDirKey(): String =
-        "${modelId}_${modelVersion}_${presetName}_${styleName}_q${(qualityScale * 100).toInt()}_ink${preserveLineArt}_ds$descreen"
+    fun configDirKey(): String {
+        val base = "${modelId}_${modelVersion}_${presetName}_${styleName}_q${(qualityScale * 100).toInt()}_ink${preserveLineArt}_ds$descreen"
+        return if (sourceVariant == SOURCE_ORIGINAL) base else "${base}_src$sourceVariant"
+    }
 
     fun pageBindingSeed(): String =
-        "$mangaId:$chapterId:$archiveSha256:$pageIndex:${pageContentSha256.take(32)}"
+        if (sourceVariant == SOURCE_ORIGINAL) {
+            "$mangaId:$chapterId:$archiveSha256:$pageIndex:${pageContentSha256.take(32)}"
+        } else {
+            "$sourceVariant:$mangaId:$chapterId:$archiveSha256:$pageIndex:${pageContentSha256.take(32)}"
+        }
 
     fun taskKey(): String = "${configDirKey()}|${pageBindingSeed()}"
+
+    companion object {
+        const val SOURCE_ORIGINAL = "ORIGINAL"
+        const val SOURCE_TRANSLATED = "TRANSLATED"
+    }
 }
 
 data class AutoColorQueueState(
@@ -154,6 +169,9 @@ class AndroidColorizationManager(
     private val modelsDir = File(db.appFilesDir, "colorization/models").apply { mkdirs() }
     private val cacheDir = File(db.appFilesDir, "colorization/cache").apply { mkdirs() }
     private val pcSyncedCacheDir = File(cacheDir, "pc_synced").apply { mkdirs() }
+    private val companionApi by lazy {
+        CompanionApiClient(context.applicationContext, db, AndroidNetworkStack(context.applicationContext, db))
+    }
 
     interface ChapterPageAccessor : java.io.Closeable {
         val pageCount: Int
@@ -638,7 +656,8 @@ class AndroidColorizationManager(
         chapter: AndroidChapterEntity,
         pageIndex: Int,
         pageContentSha256: String,
-        s: AndroidSettings = db.settings.value
+        s: AndroidSettings = db.settings.value,
+        sourceVariant: String = ColorizationTaskIdentity.SOURCE_ORIGINAL
     ): ColorizationTaskIdentity {
         val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
         return ColorizationTaskIdentity(
@@ -653,7 +672,8 @@ class AndroidColorizationManager(
             styleName = s.colorStyleName,
             qualityScale = s.colorizeQualityScale,
             preserveLineArt = s.colorPreserveLineArt,
-            descreen = s.descreenBeforeColorize
+            descreen = s.descreenBeforeColorize,
+            sourceVariant = sourceVariant
         )
     }
 
@@ -669,6 +689,8 @@ class AndroidColorizationManager(
             val strictName = "${sha256Short(identity.pageBindingSeed())}.png"
             val strictFile = File(strictDir, strictName)
             if (strictFile.exists() && strictFile.length() > 256L) return strictFile
+            // Never fall back to original legacy cache for a non-ORIGINAL sourceVariant!
+            if (identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) return null
         }
         val legacyDirKey = "${modelId}_${presetName}_$styleName"
         val hash = sha256Short(pageKey)
@@ -720,11 +742,14 @@ class AndroidColorizationManager(
         identity: ColorizationTaskIdentity? = null,
         fallbackToAnyModel: Boolean = false
     ): File? {
-        // 1. Exact current model/style/preset output takes top priority
+        // 1. Exact current model/style/preset/sourceVariant output takes top priority
         getCachedColorizedFile(pageKey, identity = identity)?.let { return it }
-        // 2. Check PC-synced colorized chapter page bundle for this chapter
+        if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
+            return null
+        }
+        // 2. Check PC-synced colorized chapter page bundle for this chapter (ORIGINAL variant only)
         val pcFile = File(pcSyncedDirForChapter(chapter.chapterId), "p_${pageIndex.toString().padStart(4, '0')}.png")
-        if (pcFile.exists() && pcFile.length() > 128L) return pcFile
+        if (pcFile.exists() && pcFile.length() > 256L) return pcFile
         // 3. Optional fallback for chapter-wide CBZ export/sharing across models
         if (fallbackToAnyModel) {
             val rec = db.colorizedPages.value[pageKey]?.firstOrNull { File(it.outputPath).let { f -> f.exists() && f.length() > 128L } }
@@ -757,7 +782,8 @@ class AndroidColorizationManager(
             currentCoroutineContext().ensureActive()
             val s = db.settings.value
             val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
-            if (!isSpecReadyOnDisk(spec)) error("${spec.name} is not downloaded yet. Download it in AI Studio.")
+            val offloadMode = s.pcAiOffloadMode
+            val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
 
             val preset = runCatching { SharedContentPreset.valueOf(s.colorPresetName) }.getOrDefault(SharedContentPreset.AUTO)
             val resolvedPreset = if (preset == SharedContentPreset.AUTO) SharedContentPreset.MANGA else preset
@@ -842,10 +868,15 @@ class AndroidColorizationManager(
                     FileOutputStream(tmp).use { sourceBitmap.compress(Bitmap.CompressFormat.PNG, 95, it) }
                     if (outFile.exists()) outFile.delete()
                     tmp.renameTo(outFile)
+                    val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
+                        "$pageKey|${identity.sourceVariant}"
+                    } else {
+                        pageKey
+                    }
                     db.saveColorizedPageRecord(
                         AndroidColorizedPageRecord(
                             id = sha256Short("${outFile.absolutePath}|$contentSha"),
-                            pageKey = pageKey,
+                            pageKey = recordKey,
                             modelId = spec.id,
                             presetName = s.colorPresetName,
                             styleName = s.colorStyleName,
@@ -859,6 +890,89 @@ class AndroidColorizationManager(
                 }
 
                 _lastProviderNote.value = budget.statusNote
+
+                // Seamless LAN / Hotspot PC Hardware Offloading when paired PC is reachable
+                if (offloadMode != AndroidPcAiOffloadMode.PHONE_ONLY && activePc != null) {
+                    val reqDto = PcColorizePageRequest(
+                        mangaId = identity?.mangaId ?: 0L,
+                        chapterId = identity?.chapterId ?: 0L,
+                        pageIndex = identity?.pageIndex ?: 0,
+                        pageSha256 = contentSha,
+                        modelId = s.activeColorModelId,
+                        presetName = s.colorPresetName,
+                        styleName = s.colorStyleName,
+                        longSideResolution = budget.longSide.coerceIn(384, 768),
+                        preserveLineArt = s.colorPreserveLineArt,
+                        descreenBeforeColorize = s.descreenBeforeColorize,
+                        sourceVariant = identity?.sourceVariant ?: ColorizationTaskIdentity.SOURCE_ORIGINAL,
+                        imageWidth = origW,
+                        imageHeight = origH,
+                        imageBase64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+                    )
+                    val pcRes = companionApi.remoteColorizePage(activePc, reqDto)
+                    if (pcRes.isSuccess) {
+                        val resp = pcRes.getOrThrow()
+                        val coloredBytes = android.util.Base64.decode(resp.colorizedImageBase64, android.util.Base64.DEFAULT)
+                        val coloredBmp = BitmapFactory.decodeByteArray(coloredBytes, 0, coloredBytes.size)
+                        if (coloredBmp != null) {
+                            val genPixels = IntArray(coloredBmp.width * coloredBmp.height)
+                            coloredBmp.getPixels(genPixels, 0, coloredBmp.width, 0, 0, coloredBmp.width, coloredBmp.height)
+                            val scaledGen = if (coloredBmp.width != origW || coloredBmp.height != origH) {
+                                ColorizationPixelCore.resizeBilinearArgb(genPixels, coloredBmp.width, coloredBmp.height, origW, origH)
+                            } else genPixels
+                            outFile.parentFile?.mkdirs()
+                            val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
+                            FileOutputStream(tmp).use { coloredBmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+                            coloredBmp.recycle()
+                            if (outFile.exists()) outFile.delete()
+                            tmp.renameTo(outFile)
+
+                            val diag = ColorizationPixelCore.computeDiagnostics(
+                                origArgb = rawOrigPixels,
+                                genArgb = scaledGen,
+                                w = origW,
+                                h = origH,
+                                modelName = resp.modelUsed.ifBlank { spec.name },
+                                styleName = style.label,
+                                presetName = resolvedPreset.label,
+                                executionProvider = "PC Hardware (${activePc.pcName} • ${resp.executionProvider})",
+                                processedW = origW,
+                                processedH = origH,
+                                inputShape = longArrayOf(1, 3, origH.toLong(), origW.toLong()),
+                                outputShape = longArrayOf(1, 3, origH.toLong(), origW.toLong()),
+                                inferenceMs = resp.processingMs
+                            )
+                            _lastDiagnostics.value = diag
+                            _lastProviderNote.value = "Colorized on ${activePc.pcName} (${resp.executionProvider})"
+                            val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
+                                "$pageKey|${identity.sourceVariant}"
+                            } else {
+                                pageKey
+                            }
+                            db.saveColorizedPageRecord(
+                                AndroidColorizedPageRecord(
+                                    id = sha256Short("${outFile.absolutePath}|$contentSha"),
+                                    pageKey = recordKey,
+                                    modelId = resp.modelUsed.ifBlank { spec.id },
+                                    presetName = s.colorPresetName,
+                                    styleName = s.colorStyleName,
+                                    outputPath = outFile.absolutePath,
+                                    createdAt = System.currentTimeMillis()
+                                )
+                            )
+                            _completionEpoch.value = cacheEpochCounter.incrementAndGet()
+                            return@runCatching outFile
+                        }
+                    } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
+                        error("PC Colorization failed (${activePc.pcName}): ${pcRes.exceptionOrNull()?.message ?: "unreachable"}")
+                    }
+                } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
+                    error("No active paired PC connected. Pair on Wi-Fi / Hotspot or switch to Auto / On-Device mode.")
+                }
+
+                if (!isSpecReadyOnDisk(spec)) {
+                    error("${spec.name} is not downloaded yet on this phone (and no paired PC with colorization ready responded).")
+                }
 
                 val prepared = ColorizationPixelCore.prepareInputs(
                     argbPixels = modelInputPixels,
@@ -936,10 +1050,15 @@ class AndroidColorizationManager(
                     if (outFile.exists()) outFile.delete()
                     tmp.renameTo(outFile)
 
+                    val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
+                        "$pageKey|${identity.sourceVariant}"
+                    } else {
+                        pageKey
+                    }
                     db.saveColorizedPageRecord(
                         AndroidColorizedPageRecord(
                             id = sha256Short("${outFile.absolutePath}|$contentSha"),
-                            pageKey = pageKey,
+                            pageKey = recordKey,
                             modelId = spec.id,
                             presetName = s.colorPresetName,
                             styleName = s.colorStyleName,
@@ -1056,7 +1175,8 @@ class AndroidColorizationManager(
         totalPages: Int,
         pageKeyProvider: (Int) -> String,
         pageBytesLoader: suspend (Int) -> ByteArray,
-        identityProvider: (suspend (Int, ByteArray) -> ColorizationTaskIdentity)? = null
+        identityProvider: (suspend (Int, ByteArray) -> ColorizationTaskIdentity)? = null,
+        onPageCompleted: (suspend (Int, File, ColorizationTaskIdentity?) -> Unit)? = null
     ) {
         if (chapterJobs[chapterId]?.isActive == true) return
         val spec = SharedColorizationCatalog.getSpec(db.settings.value.activeColorModelId)
@@ -1079,7 +1199,8 @@ class AndroidColorizationManager(
                 isBackgroundWorker = false,
                 pageKeyProvider = pageKeyProvider,
                 pageBytesLoader = pageBytesLoader,
-                identityProvider = identityProvider
+                identityProvider = identityProvider,
+                onPageCompleted = onPageCompleted
             )
         }
         chapterJobs[chapterId] = job
@@ -1169,7 +1290,8 @@ class AndroidColorizationManager(
         pageKeyProvider: (Int) -> String,
         pageBytesLoader: suspend (Int) -> ByteArray,
         identityProvider: (suspend (Int, ByteArray) -> ColorizationTaskIdentity)?,
-        onProgressCallback: (suspend (Int, Int, String) -> Unit)? = null
+        onProgressCallback: (suspend (Int, Int, String) -> Unit)? = null,
+        onPageCompleted: (suspend (Int, File, ColorizationTaskIdentity?) -> Unit)? = null
     ) {
         var completed = 0
         var failures = 0
@@ -1189,11 +1311,13 @@ class AndroidColorizationManager(
                 val id = if (identityProvider != null) runCatching { identityProvider(i, bytes) }.getOrNull() else null
                 val cached = getCachedColorizedFile(key, identity = id)
                 if (cached != null) {
+                    runCatching { onPageCompleted?.invoke(i, cached, id) }
                     completed++
                 } else {
                     runCatching {
                         colorizePage(key, bytes, identity = id).getOrThrow()
-                    }.onSuccess {
+                    }.onSuccess { outFile ->
+                        runCatching { onPageCompleted?.invoke(i, outFile, id) }
                         completed++
                         lastInf = _lastDiagnostics.value?.inferenceMs ?: lastInf
                     }.onFailure { err ->

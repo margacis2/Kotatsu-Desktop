@@ -97,6 +97,11 @@ import com.kishore.kotatsu.ai.colorization.ColorizationStyle
 import com.kishore.kotatsu.ai.colorization.CustomPaletteConfig
 import com.kishore.kotatsu.ai.enhancement.EnhancementResult
 import com.kishore.kotatsu.ai.enhancement.EnhancementService
+import com.kishore.kotatsu.ai.translation.DesktopReadingDirection
+import com.kishore.kotatsu.ai.translation.DesktopTranslationMode
+import com.kishore.kotatsu.ai.translation.DesktopTranslationResult
+import com.kishore.kotatsu.ai.translation.DesktopTranslationService
+import com.kishore.kotatsu.ai.translation.DesktopTranslationSettings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import kotlinx.coroutines.Dispatchers
@@ -150,6 +155,7 @@ fun MangaReaderScreen(
     onOpenSettings: () -> Unit,
     colorizationService: ColorizationService? = null,
     enhancementService: EnhancementService? = null,
+    translationService: DesktopTranslationService? = null,
     backGuard: DesktopNavigationBackGuard = DesktopNavigationBackGuard()
 )
  {
@@ -273,7 +279,22 @@ fun MangaReaderScreen(
      var showBoundaryOverlay by remember { mutableStateOf(false) }
      var isEditingPanels by remember { mutableStateOf(false) }
      var showColorizationDialog by remember { mutableStateOf(false) }
+     var showTranslationDialog by remember { mutableStateOf(false) }
      var showEnhancementDialog by remember { mutableStateOf(false) }
+     var translatedDisplayEnabled by remember { mutableStateOf(true) }
+     var isTranslatingPage by remember { mutableStateOf(false) }
+     var translateStatusMsg by remember { mutableStateOf<String?>(null) }
+     var translateErrorMsg by remember { mutableStateOf<String?>(null) }
+     var activeChapterTranslateJob by remember { mutableStateOf<Job?>(null) }
+     val translatedResults = remember(currentChapter.id) { mutableStateMapOf<Long, DesktopTranslationResult>() }
+     val translatedColorizedFiles = remember(
+         currentChapter.id,
+         appSettings.colorizationModelId,
+         appSettings.colorizationContentPreset,
+         appSettings.colorizationStyle
+     ) { mutableStateMapOf<Long, File>() }
+     var displayMode by remember(currentChapter.id) { mutableStateOf("ORIGINAL") }
+     val chapterTranslateProgress by (translationService?.chapterProgress?.collectAsState() ?: remember { mutableStateOf(null) })
      var enhancedDisplayEnabled by remember { mutableStateOf(true) }
      var isEnhancingPage by remember { mutableStateOf(false) }
      var enhanceStatusMsg by remember { mutableStateOf<String?>(null) }
@@ -281,6 +302,11 @@ fun MangaReaderScreen(
      val resolvedOriginalImageByPage = remember(currentChapter.id) {
          mutableStateMapOf<Long, Any>()
      }
+     val resolvedPageUrls = remember(currentChapter.id) {
+         mutableStateMapOf<Long, String>()
+     }
+     var lastHudMoveTickMs by remember { mutableStateOf(0L) }
+     var deferredModeScopePrompt by remember { mutableStateOf<PerMangaReaderSettings?>(null) }
      val colorizedFiles = remember(
          currentChapter.id,
          appSettings.colorizationModelId,
@@ -299,10 +325,17 @@ fun MangaReaderScreen(
          mutableStateMapOf<Long, File>()
      }
      var colorizedDisplayEnabled by remember { mutableStateOf(true) }
-     fun effectiveOverrideForPage(page: MangaPage): File? = when {
-         colorizedDisplayEnabled && colorizedFiles[page.id] != null -> colorizedFiles[page.id]
-         enhancedDisplayEnabled && enhancedFiles[page.id] != null -> enhancedFiles[page.id]
-         else -> null
+     fun effectiveOverrideForPage(page: MangaPage): File? = when (displayMode) {
+         "ORIGINAL" -> if (enhancedDisplayEnabled) enhancedFiles[page.id] else null
+         "ORIGINAL_COLOR" -> colorizedFiles[page.id] ?: if (enhancedDisplayEnabled) enhancedFiles[page.id] else null
+         "TRANSLATED" -> translatedResults[page.id]?.translatedFile
+         "TRANSLATED_COLOR" -> translatedColorizedFiles[page.id] ?: translatedResults[page.id]?.translatedFile
+         else -> when {
+             translatedDisplayEnabled && translatedResults[page.id] != null -> translatedResults[page.id]?.translatedFile
+             colorizedDisplayEnabled && colorizedFiles[page.id] != null -> colorizedFiles[page.id]
+             enhancedDisplayEnabled && enhancedFiles[page.id] != null -> enhancedFiles[page.id]
+             else -> null
+         }
      }
      var isColorizingPage by remember { mutableStateOf(false) }
      var colorizeStatusMsg by remember { mutableStateOf<String?>(null) }
@@ -373,6 +406,108 @@ fun MangaReaderScreen(
              service.httpClient.newCall(req).execute().use { resp ->
                  if (!resp.isSuccessful) error("HTTP ${resp.code}")
                  resp.body.bytes()
+             }
+         }
+     }
+
+     fun transColorCacheFile(ts: com.kishore.kotatsu.ai.translation.DesktopTranslationService, pageKey: String): File {
+         val refHash = colorizationSettings.referenceImagePath.takeIf { it.isNotBlank() }?.hashCode() ?: 0
+         val preset = colorizationSettings.resolvedPreset().name
+         val tag = "${colorizationSettings.activeModelId}_${preset}_${colorizationSettings.style.name}_${refHash}_${colorizationSettings.descreenBeforeColorize}"
+         return File(ts.pageDir(pageKey), "trans_color_$tag.png")
+     }
+
+     LaunchedEffect(pages, currentChapter.id, translationService, colorizationSettings) {
+         val ts = translationService ?: return@LaunchedEffect
+         withContext(Dispatchers.IO) {
+             for (p in pages) {
+                 val key = "${manga.id}_${currentChapter.id}_${p.id}"
+                 ts.getCachedResult(key)?.let { res ->
+                     translatedResults[p.id] = res
+                     val compFile = transColorCacheFile(ts, key)
+                     if (compFile.exists() && compFile.length() > 128L) {
+                         translatedColorizedFiles[p.id] = compFile
+                     } else {
+                         translatedColorizedFiles.remove(p.id)
+                     }
+                 }
+             }
+         }
+     }
+
+     suspend fun ensureTranslatedColorizedForPage(p: MangaPage, force: Boolean): Result<File> {
+         val cs = colorizationService ?: return Result.failure(IllegalStateException("Colorization service unavailable"))
+         val ts = translationService ?: return Result.failure(IllegalStateException("Translation service unavailable"))
+         val tr = translatedResults[p.id] ?: return Result.failure(IllegalStateException("Page is not translated yet"))
+         val key = "${manga.id}_${currentChapter.id}_${p.id}"
+         val compOut = transColorCacheFile(ts, key)
+         if (!force && compOut.exists() && compOut.length() > 128L) {
+             return Result.success(compOut)
+         }
+         val baseFile = tr.inpaintedFile?.takeIf { it.exists() } ?: tr.translatedFile
+         return runCatching {
+             val bytes = withContext(Dispatchers.IO) { baseFile.readBytes() }
+             val colored = cs.colorizePage(
+                 pageKey = pageCacheKey(p),
+                 imageBytes = bytes,
+                 settings = colorizationSettings,
+                 forceReprocess = force,
+                 chapterId = currentChapter.id,
+                 pageIndex = pages.indexOfFirst { it.id == p.id },
+                 sourceVariant = ColorizationService.SOURCE_TRANSLATED
+             ).getOrThrow()
+             if (tr.meta.regions.isNotEmpty()) {
+                 ts.compositeTextOntoColorized(key, colored.outputFile, compOut).getOrThrow()
+             } else {
+                 colored.outputFile
+             }
+         }
+     }
+
+     fun applyDesktopDisplayMode(mode: String, targetPage: MangaPage?) {
+         displayMode = mode
+         when (mode) {
+             "ORIGINAL" -> {
+                 colorizedDisplayEnabled = false
+                 translatedDisplayEnabled = false
+             }
+             "ORIGINAL_COLOR" -> {
+                 colorizedDisplayEnabled = true
+                 translatedDisplayEnabled = false
+             }
+             "TRANSLATED" -> {
+                 colorizedDisplayEnabled = false
+                 translatedDisplayEnabled = true
+                 if (targetPage != null && translatedResults[targetPage.id] == null) {
+                     translateStatusMsg = "Page not translated yet — click Translate Page in AI Translate."
+                 }
+             }
+             "TRANSLATED_COLOR" -> {
+                 colorizedDisplayEnabled = true
+                 translatedDisplayEnabled = true
+                 val tr = targetPage?.let { translatedResults[it.id] }
+                 if (targetPage != null && tr == null) {
+                     translateStatusMsg = "Translate this page first to use Translated + Color."
+                     colorizeStatusMsg = "Translate this page first in AI Translate to use Translated + Color."
+                 } else if (targetPage != null && translatedColorizedFiles[targetPage.id] == null && colorizationService != null && translationService != null && !isColorizingPage) {
+                     scope.launch {
+                         isColorizingPage = true
+                         colorizeStatusMsg = "Colorizing translated page..."
+                         translateStatusMsg = "Colorizing translated page..."
+                         ensureTranslatedColorizedForPage(targetPage, force = false)
+                             .onSuccess { finalFile ->
+                                 translatedColorizedFiles[targetPage.id] = finalFile
+                                 cachedVariantsTick++
+                                 colorizeStatusMsg = "Translated + Color ready."
+                                 translateStatusMsg = "Translated + Color ready."
+                             }.onFailure { err ->
+                                 val m = "Translated + Color failed: ${err.message ?: "error"}"
+                                 colorizeStatusMsg = m
+                                 translateErrorMsg = m
+                             }
+                         isColorizingPage = false
+                     }
+                 }
              }
          }
      }
@@ -633,8 +768,21 @@ fun MangaReaderScreen(
      }
 
 
-    LaunchedEffect(showControls, readerMode) {
-        runCatching { focusRequester.requestFocus() }
+    LaunchedEffect(currentChapter.id, readerMode) {
+        if (
+            !showColorizationDialog &&
+            !showTranslationDialog &&
+            !showEnhancementDialog &&
+            !showChapterListDialog &&
+            !showChapterDetailsDialog &&
+            !showColorCorrectionDialog &&
+            !showReaderOptionsSheet &&
+            !showPanelOnboardingDialog &&
+            !showPanelModelDownloadDialog &&
+            pendingReaderScopePrompt == null
+        ) {
+            runCatching { focusRequester.requestFocus() }
+        }
     }
     // Chapter-scoped parallel preloader: never cancels mid-download when flipping pages rapidly!
     // Chapter-scoped preloader: yields to active visible page first, then gently buffers ahead
@@ -664,6 +812,20 @@ fun MangaReaderScreen(
 
         val imageLoader = SingletonImageLoader.get(platformContext)
         val baseReferer = runCatching { service.getSourceBaseUrl(source) }.getOrDefault(manga.publicUrl)
+        val parserHeaders = runCatching { service.getParserRequestHeaders(source) }.getOrNull()
+        val prefetchHdrBuilder = NetworkHeaders.Builder()
+        var prefetchHasReferer = false
+        if (parserHeaders != null) {
+            for (i in 0 until parserHeaders.size) {
+                val name = parserHeaders.name(i)
+                if (name.equals("Referer", ignoreCase = true)) prefetchHasReferer = true
+                prefetchHdrBuilder.set(name, parserHeaders.value(i))
+            }
+        }
+        if (!prefetchHasReferer && baseReferer.startsWith("http", ignoreCase = true)) {
+            prefetchHdrBuilder.set("Referer", baseReferer)
+        }
+        val prefetchHeaders = prefetchHdrBuilder.build()
         val offscreenSize = if (appSettings.dataSaverEnabled) {
             Size(1080, 1920)
         } else {
@@ -682,7 +844,7 @@ fun MangaReaderScreen(
                             val prefetchRequest = ImageRequest.Builder(platformContext)
                                 .data(resolvedUrl)
                                 .size(offscreenSize)
-                                .httpHeaders(NetworkHeaders.Builder().set("Referer", baseReferer).build())
+                                .httpHeaders(prefetchHeaders)
                                 .build()
                             imageLoader.execute(prefetchRequest)
                         } catch (e: CancellationException) {
@@ -838,6 +1000,7 @@ fun MangaReaderScreen(
         showPanelModelDownloadDialog -> { showPanelModelDownloadDialog = false; true }
         showEnhancementDialog -> { showEnhancementDialog = false; true }
         showColorizationDialog -> { showColorizationDialog = false; true }
+        showTranslationDialog -> { showTranslationDialog = false; true }
         showColorCorrectionDialog -> { showColorCorrectionDialog = false; true }
         showChapterDetailsDialog -> { showChapterDetailsDialog = false; true }
         showChapterListDialog -> { showChapterListDialog = false; true }
@@ -846,6 +1009,7 @@ fun MangaReaderScreen(
     }
     LaunchedEffect(
         showColorizationDialog,
+        showTranslationDialog,
         showEnhancementDialog,
         showChapterListDialog,
         showChapterDetailsDialog,
@@ -857,6 +1021,7 @@ fun MangaReaderScreen(
     ) {
         if (
             !showColorizationDialog &&
+            !showTranslationDialog &&
             !showEnhancementDialog &&
             !showChapterListDialog &&
             !showChapterDetailsDialog &&
@@ -1069,8 +1234,12 @@ fun MangaReaderScreen(
             }.onPointerEvent(PointerEventType.Move) { event ->
                 val y = event.changes.firstOrNull()?.position?.y ?: return@onPointerEvent
                 if (y < 60f || y > size.height - 90f) {
-                    showControls = true
-                    hudInteractionTick++
+                    val now = System.currentTimeMillis()
+                    if (!showControls || now - lastHudMoveTickMs >= 450L) {
+                        lastHudMoveTickMs = now
+                        showControls = true
+                        hudInteractionTick++
+                    }
                 }
             }.onPointerEvent(PointerEventType.Press) { event ->
                 if (readerMode != ReaderMode.WEBTOON && pages.isNotEmpty()) {
@@ -1168,7 +1337,7 @@ fun MangaReaderScreen(
                             translationY = if (zoomScale > 1f) panOffset.y else 0f
                         }
                     ) {
-                        items(pages) { page ->
+                        items(pages, key = { it.id }) { page ->
                             MangaPageImage(
                                 page = page,
                                 source = source,
@@ -1183,6 +1352,8 @@ fun MangaReaderScreen(
                                 magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
                                 magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
                                 aspectCacheKey = "${source.name}:${page.id}:${page.url}",
+                                initialResolvedUrl = resolvedPageUrls[page.id],
+                                onResolvedUrlReady = { resolvedPageUrls[page.id] = it },
                                 onResolvedImageReady = { resolvedOriginalImageByPage[page.id] = it },
                                 onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                                 modifier = Modifier.fillMaxWidth(effectiveWebtoonWidth)
@@ -1257,7 +1428,7 @@ fun MangaReaderScreen(
                         translationY = panOffset.y
                     }
                 ) {
-                    items(pages) { page ->
+                    items(pages, key = { it.id }) { page ->
                         MangaPageImage(
                             page = page,
                             source = source,
@@ -1272,6 +1443,8 @@ fun MangaReaderScreen(
                             magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
                             magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
                             aspectCacheKey = "${source.name}:${page.id}:${page.url}",
+                            initialResolvedUrl = resolvedPageUrls[page.id],
+                            onResolvedUrlReady = { resolvedPageUrls[page.id] = it },
                             onResolvedImageReady = { resolvedOriginalImageByPage[page.id] = it },
                             onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                             modifier = Modifier.fillParentMaxHeight().widthIn(min = 500.dp)
@@ -1382,6 +1555,8 @@ fun MangaReaderScreen(
                                 magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled && !isPanelModeActive,
                                 magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
                                 aspectCacheKey = "${source.name}:${activePage.id}:${activePage.url}",
+                                initialResolvedUrl = resolvedPageUrls[activePage.id],
+                                onResolvedUrlReady = { resolvedPageUrls[activePage.id] = it },
                                 onResolvedImageReady = { resolvedOriginalImageByPage[activePage.id] = it },
                                 onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                                 onImageDimensionsMeasured = { w, h ->
@@ -1483,6 +1658,8 @@ fun MangaReaderScreen(
                                     magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
                                     magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
                                     aspectCacheKey = "${source.name}:${soloPage.id}:${soloPage.url}",
+                                    initialResolvedUrl = resolvedPageUrls[soloPage.id],
+                                    onResolvedUrlReady = { resolvedPageUrls[soloPage.id] = it },
                                     onResolvedImageReady = { resolvedOriginalImageByPage[soloPage.id] = it },
                                     onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                                     onImageDimensionsMeasured = { w, h ->
@@ -1534,6 +1711,8 @@ fun MangaReaderScreen(
                                         magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
                                         magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
                                         aspectCacheKey = "${source.name}:${leftPage.id}:${leftPage.url}",
+                                        initialResolvedUrl = resolvedPageUrls[leftPage.id],
+                                        onResolvedUrlReady = { resolvedPageUrls[leftPage.id] = it },
                                         onResolvedImageReady = { resolvedOriginalImageByPage[leftPage.id] = it },
                                         onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                                         onImageDimensionsMeasured = { w, h ->
@@ -1562,6 +1741,8 @@ fun MangaReaderScreen(
                                         magnifyingGlassEnabled = appSettings.magnifyingGlassEnabled,
                                         magnifyingGlassZoom = appSettings.magnifyingGlassZoom,
                                         aspectCacheKey = "${source.name}:${rightPage.id}:${rightPage.url}",
+                                        initialResolvedUrl = resolvedPageUrls[rightPage.id],
+                                        onResolvedUrlReady = { resolvedPageUrls[rightPage.id] = it },
                                         onResolvedImageReady = { resolvedOriginalImageByPage[rightPage.id] = it },
                                         onSmartBackgroundSampled = if (bgOption == ReaderBackgroundOption.SMART) { c -> smartSampledBg = c } else null,
                                         onImageDimensionsMeasured = { w, h ->
@@ -1756,18 +1937,42 @@ fun MangaReaderScreen(
                     }
                 )
 
-                if (colorizedFiles.isNotEmpty()) {
+                val activeHudPageForMode = currentHudPage
+                if (colorizationService != null || translationService != null) {
+                    listOf(
+                        "ORIGINAL" to "Original",
+                        "ORIGINAL_COLOR" to "Orig+Color",
+                        "TRANSLATED" to "Translated",
+                        "TRANSLATED_COLOR" to "Trans+Color"
+                    ).forEach { (id, label) ->
+                        FilterChip(
+                            selected = displayMode == id,
+                            onClick = {
+                                hudInteractionTick++
+                                applyDesktopDisplayMode(id, activeHudPageForMode)
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+
+                if (translationService != null) {
+                    val currentHasTrans = currentHudPage != null && translatedResults[currentHudPage.id] != null
                     FilterChip(
-                        selected = colorizedDisplayEnabled,
+                        selected = translatedResults.isNotEmpty() && translatedDisplayEnabled,
                         onClick = {
                             hudInteractionTick++
-                            colorizedDisplayEnabled = !colorizedDisplayEnabled
+                            showTranslationDialog = true
                         },
                         label = {
-                            val txt = if (!colorizedDisplayEnabled) "Original"
-                            else if (currentHasColor) "Original | AI Colorized"
-                            else "AI Color (No page color)"
-                            Text(txt)
+                            val label = when {
+                                isTranslatingPage -> "Translating..."
+                                chapterTranslateProgress != null && chapterTranslateProgress?.currentStage !in listOf("DONE", "CANCELLED") ->
+                                    "Trans ${chapterTranslateProgress!!.completed}/${chapterTranslateProgress!!.total}"
+                                currentHasTrans && translatedDisplayEnabled -> "AI Translate (EN)"
+                                else -> "AI Translate"
+                            }
+                            Text(label)
                         }
                     )
                 }
@@ -1953,6 +2158,8 @@ fun MangaReaderScreen(
                         val overrideFile = effectiveOverrideForPage(targetPage)
                         val safeTitle = manga.title.replace(Regex("[^a-zA-Z0-9._-]"), "_")
                         val suffix = when {
+                            displayMode == "TRANSLATED_COLOR" && translatedColorizedFiles[targetPage.id] != null -> "trans_colorized"
+                            displayMode == "TRANSLATED" && translatedResults[targetPage.id] != null -> "translated"
                             colorizedDisplayEnabled && colorizedFiles[targetPage.id] != null -> "colorized"
                             overrideFile != null -> "enhanced"
                             else -> "page"
@@ -2114,6 +2321,171 @@ fun MangaReaderScreen(
              )
          }
 
+         if (showTranslationDialog && translationService != null) {
+             val activePage = pages.getOrNull(
+                 when (readerMode) {
+                     ReaderMode.WEBTOON -> webtoonCurrentIndex
+                     ReaderMode.HORIZONTAL_STRIP -> horizontalCurrentIndex
+                     else -> currentPageIndex
+                 }
+             )
+             val transSettings = remember(
+                 appSettings.translationMode,
+                 appSettings.translationSourceLang,
+                 appSettings.translationDetectorModelId,
+                 appSettings.translationJaOcrModelId,
+                 appSettings.translationKoOcrModelId,
+                 appSettings.translationZhOcrModelId,
+                 appSettings.translationJaMtModelId,
+                 appSettings.translationKoMtModelId,
+                 appSettings.translationZhMtModelId,
+                 appSettings.translationInpaintModelId,
+                 appSettings.translationOnlineEndpoint,
+                 appSettings.translationOnlineModel,
+                 appSettings.translationOnlineApiKey,
+                 appSettings.translationAllowOfflineFallback,
+                 appSettings.freeOnlineTranslateEnabled,
+                 appSettings.freeOnlineTranslateProvider,
+                 isRightToLeft
+             ) {
+                 DesktopTranslationSettings(
+                     mode = runCatching { DesktopTranslationMode.valueOf(appSettings.translationMode) }.getOrDefault(DesktopTranslationMode.HYBRID),
+                     sourceLanguageHint = appSettings.translationSourceLang,
+                     detectorModelId = appSettings.translationDetectorModelId,
+                     jaOcrModelId = appSettings.translationJaOcrModelId,
+                     koOcrModelId = appSettings.translationKoOcrModelId,
+                     zhOcrModelId = appSettings.translationZhOcrModelId,
+                     jaMtModelId = appSettings.translationJaMtModelId,
+                     koMtModelId = appSettings.translationKoMtModelId,
+                     zhMtModelId = appSettings.translationZhMtModelId,
+                     inpaintModelId = appSettings.translationInpaintModelId,
+                     onlineEndpoint = appSettings.translationOnlineEndpoint,
+                     onlineModel = appSettings.translationOnlineModel,
+                     onlineApiKey = appSettings.translationOnlineApiKey,
+                     allowOfflineFallback = appSettings.translationAllowOfflineFallback,
+                     freeOnlineEnabled = appSettings.freeOnlineTranslateEnabled,
+                     freeOnlineProviderId = appSettings.freeOnlineTranslateProvider,
+                     readingDirection = if (isRightToLeft) DesktopReadingDirection.RTL else DesktopReadingDirection.LTR
+                 )
+             }
+             LaunchedEffect(activePage?.id) {
+                 val p = activePage ?: return@LaunchedEffect
+                 if (resolvedOriginalImageByPage[p.id] == null && !p.url.startsWith("file:", ignoreCase = true)) {
+                     val resolved = runCatching {
+                         withContext(Dispatchers.IO) { service.resolvePageImageUrl(source, p) }
+                     }.getOrNull()
+                     if (!resolved.isNullOrBlank()) {
+                         resolvedOriginalImageByPage[p.id] = resolved
+                     }
+                 }
+             }
+             ReaderTranslationDialog(
+                 translationService = translationService,
+                 appSettings = appSettings,
+                 onSettingsChanged = onSettingsChanged,
+                 originalImageData = activePage?.let { resolvedOriginalImageByPage[it.id] ?: it.url },
+                 originalRefererUrl = runCatching { service.getSourceBaseUrl(source) }.getOrDefault(manga.publicUrl),
+                 cachedResult = activePage?.let { translatedResults[it.id] },
+                 isTranslatingPage = isTranslatingPage,
+                 translatedDisplayEnabled = translatedDisplayEnabled,
+                 onSetTranslatedDisplayEnabled = { translatedDisplayEnabled = it },
+                 chapterProgress = chapterTranslateProgress,
+                 statusMessage = translateStatusMsg,
+                 errorMessage = translateErrorMsg,
+                 onTranslateCurrentPage = { force ->
+                     val p = activePage ?: return@ReaderTranslationDialog
+                     val key = "${manga.id}_${currentChapter.id}_${p.id}"
+                     scope.launch {
+                         isTranslatingPage = true
+                         translateErrorMsg = null
+                         translateStatusMsg = "Loading page image..."
+                         runCatching {
+                             val bytes = loadPageBytesForColorization(p)
+                             translationService.translatePageBytes(key, bytes, transSettings, forceRetranslate = force).getOrThrow()
+                         }.onSuccess { res ->
+                             translatedResults[p.id] = res
+                             translatedDisplayEnabled = true
+                             if (displayMode == "ORIGINAL" || displayMode == "ORIGINAL_COLOR") {
+                                 displayMode = "TRANSLATED"
+                             } else if (displayMode == "TRANSLATED_COLOR") {
+                                 translatedColorizedFiles.remove(p.id)
+                                 ensureTranslatedColorizedForPage(p, force = true)
+                                     .onSuccess { comp ->
+                                         translatedColorizedFiles[p.id] = comp
+                                         cachedVariantsTick++
+                                     }
+                             }
+                             translateStatusMsg = if (res.fromCache) {
+                                 "Loaded cached translation (${res.meta.regions.size} region(s))."
+                             } else {
+                                 "Translated ${res.meta.regions.size} region(s) via ${res.meta.translationProviderId} in ${res.meta.processingMs} ms."
+                             }
+                         }.onFailure { err ->
+                             translateErrorMsg = err.message ?: "Translation failed."
+                             translateStatusMsg = null
+                         }
+                         isTranslatingPage = false
+                     }
+                 },
+                 onTranslateChapter = {
+                     activeChapterTranslateJob?.cancel()
+                     translateErrorMsg = null
+                     val tasks = pages.map { p ->
+                         val key = "${manga.id}_${currentChapter.id}_${p.id}"
+                         key to (suspend { loadPageBytesForColorization(p) })
+                     }
+                     activeChapterTranslateJob = scope.launch {
+                         val summary = translationService.translateChapterBatch(
+                             chapterId = currentChapter.id,
+                             pages = tasks,
+                             settings = transSettings,
+                             onPageReady = { key, res ->
+                                 pages.find { "${manga.id}_${currentChapter.id}_${it.id}" == key }?.let { pg ->
+                                     translatedResults[pg.id] = res
+                                 }
+                             }
+                         )
+                         translatedDisplayEnabled = translatedResults.isNotEmpty()
+                         translateStatusMsg = "Chapter batch ${summary.currentStage}: ${summary.completed}/${summary.total} done" +
+                             if (summary.failed > 0) " (${summary.failed} failed)" else ""
+                     }
+                 },
+                 onCancelChapter = {
+                     activeChapterTranslateJob?.cancel()
+                     activeChapterTranslateJob = null
+                 },
+                 onSaveTranslatedPage = {
+                     val p = activePage ?: return@ReaderTranslationDialog
+                     val src = translatedResults[p.id]?.translatedFile ?: return@ReaderTranslationDialog
+                     val fd = FileDialog(null as Frame?, "Save Translated Page", FileDialog.SAVE).apply {
+                         file = "${manga.title.replace(Regex("[^a-zA-Z0-9_-]+"), "_")}_p${pages.indexOf(p) + 1}_en.png"
+                         isVisible = true
+                     }
+                     val dir = fd.directory
+                     val fname = fd.file
+                     if (dir != null && fname != null) {
+                         runCatching { src.copyTo(File(dir, fname), overwrite = true) }
+                             .onSuccess { translateStatusMsg = "Saved to ${it.absolutePath}" }
+                             .onFailure { translateErrorMsg = "Save failed: ${it.message}" }
+                     }
+                 },
+                 onRemoveTranslatedPage = {
+                     val p = activePage ?: return@ReaderTranslationDialog
+                     val key = "${manga.id}_${currentChapter.id}_${p.id}"
+                     translationService.removeCachedTranslation(key)
+                     translatedResults.remove(p.id)
+                     translatedColorizedFiles.remove(p.id)
+                     if (displayMode == "TRANSLATED" || displayMode == "TRANSLATED_COLOR") displayMode = "ORIGINAL"
+                     translateStatusMsg = "Removed cached translation for this page."
+                 },
+                 selectedDisplayMode = displayMode,
+                 onSelectDisplayMode = { mode ->
+                     applyDesktopDisplayMode(mode, activePage)
+                 },
+                 onDismiss = { showTranslationDialog = false }
+             )
+         }
+
          if (showColorizationDialog && colorizationService != null) {
              val activePage = pages.getOrNull(
                  when (readerMode) {
@@ -2136,68 +2508,139 @@ fun MangaReaderScreen(
              val cachedVariants = remember(activePage?.id, cachedVariantsTick, colorizedFiles[activePage?.id], colorizationSettings) {
                  activePage?.let { colorizationService.listCachedVariantsForPage(pageCacheKey(it)) }.orEmpty()
              }
+             val isTranslatedDialogVariant = (displayMode == "TRANSLATED" || displayMode == "TRANSLATED_COLOR") &&
+                 activePage?.let { translatedResults[it.id] != null } == true
              ReaderColorizationDialog(
                  colorizationService = colorizationService,
                  appSettings = appSettings,
                  onSettingsChanged = onSettingsChanged,
                  detectedContentPreset = detectedContentPreset,
                  cachedVariants = cachedVariants,
-                 originalImageData = activePage?.let { resolvedOriginalImageByPage[it.id] ?: it.url },
+                 originalImageData = if (isTranslatedDialogVariant) {
+                     translatedResults[activePage!!.id]!!.translatedFile
+                 } else {
+                     activePage?.let { resolvedOriginalImageByPage[it.id] ?: it.url }
+                 },
                  originalRefererUrl = runCatching { service.getSourceBaseUrl(source) }.getOrDefault(manga.publicUrl),
-                 colorizedImageFile = activePage?.let { colorizedFiles[it.id] },
+                 colorizedImageFile = activePage?.let {
+                     if (isTranslatedDialogVariant) translatedColorizedFiles[it.id]
+                     else colorizedFiles[it.id]
+                 },
                  isColorizingPage = isColorizingPage,
                  colorizedDisplayEnabled = colorizedDisplayEnabled,
-                 onSetColorizedDisplayEnabled = { colorizedDisplayEnabled = it },
+                 onSetColorizedDisplayEnabled = { enabled ->
+                     applyDesktopDisplayMode(
+                         if (enabled) (if (translatedDisplayEnabled) "TRANSLATED_COLOR" else "ORIGINAL_COLOR")
+                         else (if (translatedDisplayEnabled) "TRANSLATED" else "ORIGINAL"),
+                         activePage
+                     )
+                 },
                  chapterProgress = activeChapterColorProgress,
                  cbzExportProgress = activeCbzExportProgress,
                  colorizeStatusMsg = colorizeStatusMsg,
+                 selectedDisplayMode = displayMode,
+                 hasTranslatedPage = activePage?.let { translatedResults[it.id] != null } == true,
+                 onSelectDisplayMode = { mode ->
+                     applyDesktopDisplayMode(mode, activePage)
+                 },
                  onColorizeCurrentPage = {
                      val p = activePage ?: return@ReaderColorizationDialog
                      scope.launch {
                          isColorizingPage = true
                          colorizeStatusMsg = null
-                         runCatching { loadPageBytesForColorization(p) }
-                             .mapCatching { bytes ->
-                                 val idx = pages.indexOfFirst { it.id == p.id }
-                                 colorizationService.colorizePage(
-                                     pageKey = pageCacheKey(p),
-                                     imageBytes = bytes,
-                                     settings = colorizationSettings,
-                                     forceReprocess = true,
-                                     chapterId = currentChapter.id,
-                                     pageIndex = idx
-                                 ).getOrThrow()
-                             }
-                             .onSuccess { res ->
-                                 colorizedDisplayEnabled = true
-                                 colorizedFiles[p.id] = res.outputFile
-                                 cachedVariantsTick++
-                             }
-                             .onFailure { err ->
-                                 colorizeStatusMsg = "Colorize failed: ${err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName}"
-                             }
+                         val isTr = (displayMode == "TRANSLATED" || displayMode == "TRANSLATED_COLOR") && translatedResults[p.id] != null
+                         if (isTr && translationService != null) {
+                             ensureTranslatedColorizedForPage(p, force = true)
+                                 .onSuccess { finalFile ->
+                                     colorizedDisplayEnabled = true
+                                     translatedDisplayEnabled = true
+                                     displayMode = "TRANSLATED_COLOR"
+                                     translatedColorizedFiles[p.id] = finalFile
+                                     cachedVariantsTick++
+                                     colorizeStatusMsg = "Translated + Color ready."
+                                 }.onFailure { err ->
+                                     colorizeStatusMsg = "Colorize failed: ${err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName}"
+                                 }
+                         } else {
+                             runCatching { loadPageBytesForColorization(p) }
+                                 .mapCatching { bytes ->
+                                     val idx = pages.indexOfFirst { it.id == p.id }
+                                     colorizationService.colorizePage(
+                                         pageKey = pageCacheKey(p),
+                                         imageBytes = bytes,
+                                         settings = colorizationSettings,
+                                         forceReprocess = true,
+                                         chapterId = currentChapter.id,
+                                         pageIndex = idx,
+                                         sourceVariant = ColorizationService.SOURCE_ORIGINAL
+                                     ).getOrThrow()
+                                 }
+                                 .onSuccess { res ->
+                                     colorizedDisplayEnabled = true
+                                     translatedDisplayEnabled = false
+                                     displayMode = "ORIGINAL_COLOR"
+                                     colorizedFiles[p.id] = res.outputFile
+                                     cachedVariantsTick++
+                                 }
+                                 .onFailure { err ->
+                                     colorizeStatusMsg = "Colorize failed: ${err.message?.takeIf { it.isNotBlank() } ?: err.javaClass.simpleName}"
+                                 }
+                         }
                          isColorizingPage = false
                      }
                  },
                  onColorizeChapter = {
+                     val forTranslated = displayMode == "TRANSLATED" || displayMode == "TRANSLATED_COLOR"
                      colorizedDisplayEnabled = true
                      colorizeStatusMsg = null
-                     colorizationService.startChapterColorization(
-                         chapterId = currentChapter.id,
-                         pages = pages.map { p -> pageCacheKey(p) to suspend { loadPageBytesForColorization(p) } },
-                         settings = colorizationSettings,
-                         onPageReady = { key, file ->
-                             pages.find { pageCacheKey(it) == key }?.let {
-                                 colorizedFiles[it.id] = file
-                                 cachedVariantsTick++
+                     if (forTranslated && translationService != null) {
+                         displayMode = "TRANSLATED_COLOR"
+                         translatedDisplayEnabled = true
+                         scope.launch {
+                             pages.forEachIndexed { idx, p ->
+                                 if (translatedResults[p.id] != null) {
+                                     ensureTranslatedColorizedForPage(p, force = false)
+                                         .onSuccess { f ->
+                                             translatedColorizedFiles[p.id] = f
+                                             cachedVariantsTick++
+                                         }
+                                 } else {
+                                     runCatching {
+                                         val bytes = loadPageBytesForColorization(p)
+                                         colorizationService.colorizePage(
+                                             pageKey = pageCacheKey(p),
+                                             imageBytes = bytes,
+                                             settings = colorizationSettings,
+                                             chapterId = currentChapter.id,
+                                             pageIndex = idx,
+                                             sourceVariant = ColorizationService.SOURCE_ORIGINAL
+                                         ).getOrThrow()
+                                     }.onSuccess { res ->
+                                         colorizedFiles[p.id] = res.outputFile
+                                         cachedVariantsTick++
+                                     }
+                                 }
                              }
                          }
-                     )
+                     } else {
+                         colorizationService.startChapterColorization(
+                             chapterId = currentChapter.id,
+                             pages = pages.map { p -> pageCacheKey(p) to suspend { loadPageBytesForColorization(p) } },
+                             settings = colorizationSettings,
+                             onPageReady = { key, file ->
+                                 pages.find { pageCacheKey(it) == key }?.let {
+                                     colorizedFiles[it.id] = file
+                                     cachedVariantsTick++
+                                 }
+                             }
+                         )
+                     }
                  },
                  onCancelChapter = { colorizationService.cancelChapterColorization(currentChapter.id) },
                  onSaveColorizedPage = {
                      val p = activePage ?: return@ReaderColorizationDialog
-                     val srcFile = colorizedFiles[p.id]
+                     val srcFile = (if (displayMode == "TRANSLATED_COLOR") translatedColorizedFiles[p.id] else null)
+                         ?: colorizedFiles[p.id]
                          ?: colorizationService.listCachedVariantsForPage(pageCacheKey(p)).firstOrNull()?.file
                          ?: return@ReaderColorizationDialog
                      val safeTitle = manga.title.replace(Regex("[^a-zA-Z0-9._-]"), "_")
@@ -2490,21 +2933,28 @@ fun MangaReaderScreen(
                     readerMode = newMode
                     isRightToLeft = rtl
                     updateZoom(1f)
-                    pendingReaderScopePrompt = PerMangaReaderSettings(
+                    val curBranch = userStore.getPerMangaReaderSettings(manga.id)?.selectedBranch
+                    val updatedPrefs = PerMangaReaderSettings(
                         readerModeName = newMode.name,
                         isRightToLeft = rtl,
                         webtoonWidthPercent = webtoonWidthPercent,
-                        isReaderModeExplicitlySet = true
+                        isReaderModeExplicitlySet = true,
+                        selectedBranch = curBranch
                     )
+                    userStore.savePerMangaReaderSettings(manga.id, updatedPrefs)
+                    deferredModeScopePrompt = updatedPrefs
                 },
                 onWebtoonWidthChange = { newPercent ->
                     webtoonWidthPercent = newPercent
-                    pendingReaderScopePrompt = PerMangaReaderSettings(
+                    val curBranch = userStore.getPerMangaReaderSettings(manga.id)?.selectedBranch
+                    val updatedPrefs = PerMangaReaderSettings(
                         readerModeName = readerMode.name,
                         isRightToLeft = isRightToLeft,
                         webtoonWidthPercent = newPercent,
-                        isReaderModeExplicitlySet = userManuallyChangedModeInSession || (savedMangaReaderPrefs?.isReaderModeExplicitlySet == true)
+                        isReaderModeExplicitlySet = userManuallyChangedModeInSession || (savedMangaReaderPrefs?.isReaderModeExplicitlySet == true),
+                        selectedBranch = curBranch
                     )
+                    userStore.savePerMangaReaderSettings(manga.id, updatedPrefs)
                 },
                 onToggleAutoScroll = {
                     autoScrollEnabled = !autoScrollEnabled
@@ -2557,6 +3007,10 @@ fun MangaReaderScreen(
                 },
                 onDismiss = {
                     showReaderOptionsSheet = false
+                    deferredModeScopePrompt?.let {
+                        pendingReaderScopePrompt = it
+                        deferredModeScopePrompt = null
+                    }
                     hudInteractionTick++
                 }
 

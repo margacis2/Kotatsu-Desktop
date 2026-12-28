@@ -5,6 +5,9 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,8 +27,15 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import com.kishore.kotatsu.android.core.ai.AndroidColorizationManager
+import com.kishore.kotatsu.android.core.ai.AndroidModelDownloadState
+import com.kishore.kotatsu.android.core.ai.AndroidPanelModelManager
+import com.kishore.kotatsu.android.core.ai.AndroidPanelModelStatus
+import com.kishore.kotatsu.android.core.ai.AndroidPanelModelVariant
+import com.kishore.kotatsu.android.core.ai.MangaTranslationManager
 import com.kishore.kotatsu.android.core.common.*
 import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.kishore.kotatsu.android.core.design.*
@@ -33,8 +43,11 @@ import com.kishore.kotatsu.android.core.downloads.DownloadRepository
 import com.kishore.kotatsu.android.core.network.AndroidNetworkStack
 import com.kishore.kotatsu.android.core.sync.TransferManager
 import com.kishore.kotatsu.companion.core.CompanionReleaseLinks
+import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
 import com.kishore.kotatsu.companion.core.ReleaseDownloadLinks
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -63,12 +76,17 @@ fun SettingsScreen(
     networkStack: AndroidNetworkStack,
     downloadRepo: DownloadRepository,
     colorManager: AndroidColorizationManager,
+    translationManager: MangaTranslationManager? = null,
     transferManager: TransferManager? = null,
     onOpenCategories: () -> Unit,
     onOpenDevices: () -> Unit,
+    onOpenTranslationModels: () -> Unit = {},
     onOpenAbout: () -> Unit
 ) {
     val context = LocalContext.current
+    val resolvedTranslationManager = remember(translationManager) {
+        translationManager ?: MangaTranslationManager.getInstance(context)
+    }
     val scope = rememberCoroutineScope()
     val settings by db.settings.collectAsState()
     val mangaList by db.mangaList.collectAsState()
@@ -77,6 +95,7 @@ fun SettingsScreen(
 
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var flareTestResult by remember { mutableStateOf<String?>(null) }
+    var showAiTutorials by remember { mutableStateOf(false) }
     var showCustomThemeEditor by remember(settings.themeMode) {
         mutableStateOf(settings.themeMode == AndroidThemeMode.CUSTOM)
     }
@@ -143,6 +162,17 @@ fun SettingsScreen(
     ) {
         item {
             Text("Settings", style = MaterialTheme.typography.headlineMedium)
+        }
+
+        item {
+            MobileAndPcLiveTelemetryCard(
+                db = db,
+                settings = settings,
+                colorManager = colorManager,
+                translationManager = resolvedTranslationManager,
+                transferManager = transferManager,
+                pairedPcs = pairedPcs
+            )
         }
 
         if (statusBanner != null) {
@@ -466,8 +496,25 @@ fun SettingsScreen(
                     ToggleRow("Hide NSFW / 18+ Sources & Content", settings.hideNsfw) {
                         db.updateSettings(settings.copy(hideNsfw = it))
                     }
-                    ToggleRow("Incognito Reading (Pause History)", settings.incognitoMode) {
-                        db.updateSettings(settings.copy(incognitoMode = it))
+                    if (!settings.hideNsfw) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)) {
+                                ToggleRow("Incognito Reading (Pause History) • 18+ Privacy", settings.incognitoMode) {
+                                    db.updateSettings(settings.copy(incognitoMode = it))
+                                }
+                            }
+                        }
+                    } else {
+                        ToggleRow("Incognito Reading (Pause History)", settings.incognitoMode) {
+                            db.updateSettings(settings.copy(incognitoMode = it))
+                        }
+                    }
+                    ToggleRow("Show Incognito Icon in Browse Top Bar", settings.showBrowseIncognitoButton) {
+                        db.updateSettings(settings.copy(showBrowseIncognitoButton = it))
                     }
                     ToggleRow("Wi-Fi Only Chapter Downloads", settings.wifiOnlyDownloads) {
                         db.updateSettings(settings.copy(wifiOnlyDownloads = it))
@@ -542,24 +589,294 @@ fun SettingsScreen(
         }
 
         item {
-            val stats = remember(mangaList, history) { downloadRepo.computeStorageStats() }
+            val transEpoch by resolvedTranslationManager.completionEpoch.collectAsState()
+            val transCacheBytes = remember(transEpoch) { resolvedTranslationManager.totalCacheBytes() }
+            var apiKeyDraft by remember { mutableStateOf(db.loadTranslationSecret(KotatsuAndroidDatabase.SECRET_ONLINE_API_KEY)) }
+            var pcTokenDraft by remember { mutableStateOf(db.loadTranslationSecret(KotatsuAndroidDatabase.SECRET_PC_SERVER_TOKEN)) }
+            var onlineTestStatus by remember { mutableStateOf<String?>(null) }
+            var onlineTestBusy by remember { mutableStateOf(false) }
+            var pcTestBusy by remember { mutableStateOf(false) }
+            var pcTestStatus by remember { mutableStateOf<String?>(null) }
+
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Storage & Maintenance", style = MaterialTheme.typography.titleMedium)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Hybrid AI Manga Translation", style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = onOpenTranslationModels) { Text("Models") }
+                    }
+                    ToggleRow("Enable Manga Translation", settings.translationEnabled) {
+                        db.updateSettings(settings.copy(translationEnabled = it))
+                    }
+                    Text("Default Target Language: English (en)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text("Translation Processing Mode", style = MaterialTheme.typography.labelMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(AndroidTranslationMode.entries) { m ->
+                            FilterChip(
+                                selected = settings.translationMode == m,
+                                onClick = { db.updateSettings(settings.copy(translationModeName = m.name)) },
+                                label = { Text(m.label) }
+                            )
+                        }
+                    }
+                    Text("Performance Profile", style = MaterialTheme.typography.labelMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(AndroidAiPerformanceProfile.entries) { prof ->
+                            FilterChip(
+                                selected = settings.translationProfile == prof,
+                                onClick = { db.updateSettings(settings.copy(translationProfileName = prof.name)) },
+                                label = { Text(prof.label) }
+                            )
+                        }
+                    }
+                    Text("Max Parallel Chapter Pages (${settings.translationMaxParallelPages})", style = MaterialTheme.typography.labelMedium)
+                    Slider(
+                        value = settings.translationMaxParallelPages.toFloat(),
+                        onValueChange = { db.updateSettings(settings.copy(translationMaxParallelPages = it.toInt().coerceIn(1, 3))) },
+                        valueRange = 1f..3f,
+                        steps = 1
+                    )
+                    Text("Typesetting Font Scale (${"%.2f".format(settings.translationFontScale)}x) & Margin (${settings.translationTextMarginDp.toInt()} dp)", style = MaterialTheme.typography.labelMedium)
+                    Slider(
+                        value = settings.translationFontScale,
+                        onValueChange = { db.updateSettings(settings.copy(translationFontScale = it)) },
+                        valueRange = 0.75f..1.5f
+                    )
+                    Slider(
+                        value = settings.translationTextMarginDp,
+                        onValueChange = { db.updateSettings(settings.copy(translationTextMarginDp = it)) },
+                        valueRange = 2f..16f
+                    )
+                    ToggleRow("Auto-Translate Newly Opened Pages", settings.autoTranslateNewPages) {
+                        db.updateSettings(settings.copy(autoTranslateNewPages = it))
+                    }
+                    ToggleRow("Auto-Translate Chapters on Open", settings.autoTranslateChapter) {
+                        db.updateSettings(settings.copy(autoTranslateChapter = it))
+                    }
+                    Text("PC Hardware AI Offload (Wi-Fi / Hotspot)", style = MaterialTheme.typography.labelMedium)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(AndroidPcAiOffloadMode.entries) { offload ->
+                            FilterChip(
+                                selected = settings.pcAiOffloadMode == offload,
+                                onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = offload.name)) },
+                                label = { Text(offload.label) }
+                            )
+                        }
+                    }
+                    ToggleRow("Free Online OCR Translator (No API Key)", settings.freeOnlineTranslateEnabled) {
+                        db.updateSettings(settings.copy(freeOnlineTranslateEnabled = it))
+                    }
+                    if (settings.freeOnlineTranslateEnabled) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(AndroidFreeOnlineTranslator.entries) { freeProv ->
+                                FilterChip(
+                                    selected = settings.freeOnlineTranslator == freeProv,
+                                    onClick = { db.updateSettings(settings.copy(freeOnlineTranslateProvider = freeProv.name)) },
+                                    label = { Text(freeProv.label) }
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+                    Text("Optional Online API Provider", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    ToggleRow("Enable Online API Fallback", settings.onlineTranslateEnabled) {
+                        db.updateSettings(settings.copy(onlineTranslateEnabled = it))
+                    }
+                    if (settings.onlineTranslateEnabled) {
+                        ToggleRow("I consent to send extracted OCR text only (no images)", settings.onlineTranslateConsentGranted) {
+                            db.updateSettings(settings.copy(onlineTranslateConsentGranted = it))
+                        }
+                        OutlinedTextField(
+                            value = settings.onlineTranslateEndpoint,
+                            onValueChange = { db.updateSettings(settings.copy(onlineTranslateEndpoint = it)) },
+                            label = { Text("OpenAI-Compatible Endpoint") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = settings.onlineTranslateModel,
+                            onValueChange = { db.updateSettings(settings.copy(onlineTranslateModel = it)) },
+                            label = { Text("Model Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = apiKeyDraft,
+                            onValueChange = { apiKeyDraft = it },
+                            label = { Text("API Key (Android Keystore Encrypted)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        ToggleRow("Allow offline fallback if Online API fails", settings.onlineTranslateAllowOfflineFallback) {
+                            db.updateSettings(settings.copy(onlineTranslateAllowOfflineFallback = it))
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                db.saveTranslationSecret(KotatsuAndroidDatabase.SECRET_ONLINE_API_KEY, apiKeyDraft.trim())
+                                onlineTestStatus = null
+                                statusBanner = if (apiKeyDraft.isBlank()) "Cleared online translation API key." else "Saved API key securely."
+                            }, modifier = Modifier.weight(1f)) { Text("Save Key") }
+                            OutlinedButton(
+                                enabled = !onlineTestBusy,
+                                onClick = {
+                                    db.saveTranslationSecret(KotatsuAndroidDatabase.SECRET_ONLINE_API_KEY, apiKeyDraft.trim())
+                                    onlineTestBusy = true
+                                    onlineTestStatus = "Testing API endpoint..."
+                                    scope.launch {
+                                        resolvedTranslationManager.onlineTranslator.testConnection(settings, apiKeyDraft.trim())
+                                            .onSuccess { res ->
+                                                onlineTestStatus = "Connected (HTTP ${res.httpCode} • ${res.latencyMs}ms • ${res.model})"
+                                            }
+                                            .onFailure { err ->
+                                                onlineTestStatus = "Error: ${err.message}"
+                                            }
+                                        onlineTestBusy = false
+                                    }
+                                }
+                            ) { Text(if (onlineTestBusy) "..." else "Test API") }
+                            OutlinedButton(onClick = {
+                                apiKeyDraft = ""
+                                onlineTestStatus = null
+                                db.saveTranslationSecret(KotatsuAndroidDatabase.SECRET_ONLINE_API_KEY, "")
+                                statusBanner = "Removed stored API key."
+                            }) { Text("Clear") }
+                        }
+                        if (onlineTestStatus != null) {
+                            Text(
+                                onlineTestStatus.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (onlineTestStatus?.startsWith("Connected") == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+                    Text("Optional PC / Local Server Backend", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    ToggleRow("Enable PC / Server Backend", settings.pcTranslateEnabled) {
+                        db.updateSettings(settings.copy(pcTranslateEnabled = it))
+                    }
+                    if (settings.pcTranslateEnabled) {
+                        Text(
+                            "Tip: Do not use localhost on Android — enter your PC's Wi-Fi/Hotspot IPv4 shown in Desktop Companion tab (e.g. http://192.168.1.50:8780).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = settings.pcTranslateEndpoint,
+                            onValueChange = { db.updateSettings(settings.copy(pcTranslateEndpoint = it)) },
+                            label = { Text("Server URL (e.g. http://192.168.1.50:8780)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = pcTokenDraft,
+                            onValueChange = { pcTokenDraft = it },
+                            label = { Text("Bearer Token (Optional, Encrypted)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        ToggleRow("Allow offline fallback if PC Server fails", settings.pcTranslateAllowOfflineFallback) {
+                            db.updateSettings(settings.copy(pcTranslateAllowOfflineFallback = it))
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                db.saveTranslationSecret(KotatsuAndroidDatabase.SECRET_PC_SERVER_TOKEN, pcTokenDraft.trim())
+                                statusBanner = "Saved server auth token securely."
+                            }, modifier = Modifier.weight(1f)) { Text("Save Token") }
+                            OutlinedButton(
+                                enabled = !pcTestBusy,
+                                onClick = {
+                                    db.saveTranslationSecret(KotatsuAndroidDatabase.SECRET_PC_SERVER_TOKEN, pcTokenDraft.trim())
+                                    pcTestBusy = true
+                                    pcTestStatus = "Connecting to PC server..."
+                                    scope.launch {
+                                        resolvedTranslationManager.pcClient.testConnection(settings)
+                                            .onSuccess { cap -> pcTestStatus = "Connected: ${cap.engineName} v${cap.version} (${cap.supportedSourceLanguages.joinToString()})" }
+                                            .onFailure { err -> pcTestStatus = "Error: ${err.message}" }
+                                        pcTestBusy = false
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text(if (pcTestBusy) "..." else "Test Server") }
+                        }
+                        if (pcTestStatus != null) {
+                            Text(
+                                pcTestStatus.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (pcTestStatus?.startsWith("Connected") == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
                     Text(
-                        "Offline Chapters: ${FormatUtils.formatSizeBytes(stats.downloadedBytes)} • AI Cache: ${FormatUtils.formatSizeBytes(stats.colorizationBytes)} • Image Cache: ${FormatUtils.formatSizeBytes(stats.cacheBytes)}",
+                        "Translation Cache: ${FormatUtils.formatSizeBytes(transCacheBytes)} (original chapters kept safe)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedButton(onClick = {
-                        db.clearColorizationCacheFiles()
-                        context.cacheDir.listFiles()?.forEach { f ->
-                            if (f.name.startsWith("kotatsu_image_cache") || f.name == "reader_pages") f.deleteRecursively()
+                        scope.launch {
+                            resolvedTranslationManager.clearAllTranslationCache()
+                            statusBanner = "Cleared translation cache cleanly."
                         }
-                        statusBanner = "Cleared image and AI preview caches."
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Clear Translation Cache")
+                    }
+                }
+            }
+        }
+
+        item {
+            var storageRefreshTick by remember { mutableIntStateOf(0) }
+            val stats = remember(mangaList, history, storageRefreshTick) { downloadRepo.computeStorageStats() }
+            EditorialCard {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Storage & Maintenance", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Offline Chapters: ${FormatUtils.formatSizeBytes(stats.downloadedBytes)} • AI Page Cache: ${FormatUtils.formatSizeBytes(stats.colorizationBytes)} • Image Cache: ${FormatUtils.formatSizeBytes(stats.cacheBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Installed AI Models: ${FormatUtils.formatSizeBytes(stats.aiModelsBytes)} • Device Free Space: ${FormatUtils.formatSizeBytes(stats.freeDeviceBytes)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                downloadRepo.clearAllAppAndAiCaches()
+                            }
+                            resolvedTranslationManager.clearAllTranslationCache()
+                            AndroidColorizationManager.getInstance(context).clearColorizedCache()
+                            storageRefreshTick++
+                            statusBanner = "Cleared image, web, translation & AI page caches cleanly."
+                        }
                     }, modifier = Modifier.fillMaxWidth()) {
                         Text("Clear Image & AI Page Caches")
                     }
+                }
+            }
+        }
+
+        item {
+            EditorialCard(onClick = { showAiTutorials = true }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("AI & Features Tutorial (Animated Guide)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Learn AI Colorizer styles, Panels, Free OCR Translator, PC Offload & Privacy",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(AppIcons.ArrowForward, "Open Tutorials")
                 }
             }
         }
@@ -573,12 +890,16 @@ fun SettingsScreen(
                 ) {
                     Column {
                         Text("About Kotatsu-Redo (Fork)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text("Version 0.5.0 • Upstream Credits & Open Source Licenses", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Version 1.0.0 • Upstream Credits & Open Source Licenses", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Icon(AppIcons.ArrowForward, "Open About")
                 }
             }
         }
+    }
+
+    if (showAiTutorials) {
+        AiTutorialDialog(onDismiss = { showAiTutorials = false })
     }
 }
 
@@ -621,7 +942,7 @@ fun AboutScreen(
                 EditorialCard {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Kotatsu-Redo (Fork)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        Text("Version 0.5.0 (Android Native Edition) • GNU GPL v3.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("Version 1.0.0 (Android Native Edition) • GNU GPL v3.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Text(
                             "An unofficial community-developed Android and Windows desktop fork of Kotatsu-Redo maintained by margacis2, bringing manga discovery, library management, offline reading, cross-device LAN sync, and on-device ONNX AI colorization.",
                             style = MaterialTheme.typography.bodyMedium
@@ -741,5 +1062,237 @@ private fun ToggleRow(label: String, checked: Boolean, onChanged: (Boolean) -> U
     ) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = onChanged)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MobileAndPcLiveTelemetryCard(
+    db: KotatsuAndroidDatabase,
+    settings: AndroidSettings,
+    colorManager: AndroidColorizationManager,
+    translationManager: MangaTranslationManager,
+    transferManager: TransferManager?,
+    pairedPcs: List<PairedPcEntity>
+) {
+    var hw by remember { mutableStateOf(colorManager.inspectDeviceHardware()) }
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            hw = withContext(Dispatchers.IO) { colorManager.inspectDeviceHardware() }
+            delay(1800)
+        }
+    }
+
+    val activePc = remember(pairedPcs) { pairedPcs.firstOrNull { it.isActive } }
+    var pcCap by remember { mutableStateOf<PcAiCapabilitiesDto?>(null) }
+    LaunchedEffect(activePc?.pcId, transferManager) {
+        if (activePc == null || transferManager == null) {
+            pcCap = null
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            transferManager.api.fetchPcAiCapabilities(activePc).onSuccess { pcCap = it }
+            delay(3000)
+        }
+    }
+
+    val colorStates by colorManager.modelStates.collectAsState()
+    val translationStates by translationManager.modelManager.modelStates.collectAsState()
+    val panelMgr = remember(db) { AndroidPanelModelManager(db) }
+    val panelStatuses by panelMgr.statuses.collectAsState()
+
+    val usedRamMb = (hw.totalRamMb - hw.availRamMb).coerceAtLeast(0L)
+    val ramFrac = if (hw.totalRamMb > 0L) (usedRamMb.toFloat() / hw.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+    val animatedRam by animateFloatAsState(
+        targetValue = ramFrac,
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "mobile_ram"
+    )
+    val animatedBattery by animateFloatAsState(
+        targetValue = (hw.batteryPercent / 100f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "mobile_battery"
+    )
+
+    val installedMobileColor = colorManager.availableModels
+        .filter { colorStates[it.id] is AndroidModelDownloadState.Installed }
+        .map { spec ->
+            Triple(spec.name, "Color • ${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}", spec.id == settings.activeColorModelId)
+        }
+    val activeTransIds = setOf(
+        settings.activeTextDetectorModelId,
+        settings.preferredJaOcrModelId,
+        settings.preferredKoOcrModelId,
+        settings.preferredZhOcrModelId,
+        settings.activeInpaintModelId
+    )
+    val installedMobileTrans = translationManager.modelManager.availableModels
+        .filter { translationStates[it.id] is AndroidModelDownloadState.Installed }
+        .map { spec ->
+            Triple(spec.name, "Translate • ${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}", spec.id in activeTransIds)
+        }
+    val installedMobilePanels = AndroidPanelModelVariant.entries.mapNotNull { v ->
+        val st = panelStatuses[v]
+        if (st is AndroidPanelModelStatus.Installed) {
+            Triple(v.displayName, "Panel • ${"%.1f".format(st.sizeMb)} MB", v.id == settings.selectedPanelModelId)
+        } else null
+    }
+    val allMobileInstalled = installedMobileColor + installedMobileTrans + installedMobilePanels
+
+    EditorialCard {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Live Hardware & AI Models", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${Build.MANUFACTURER} ${Build.MODEL} • ${hw.cpuCores} cores • NNAPI ${if (hw.supportsNnapi) "Supported" else "CPU"} • ${allMobileInstalled.size} model(s)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    "LIVE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        "Phone RAM: ${"%.1f".format(usedRamMb / 1024.0)} / ${"%.1f".format(hw.totalRamMb / 1024.0)} GB",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text("${(ramFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                LinearProgressIndicator(
+                    progress = { animatedRam },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        "Thermal: ${hw.thermalStatusLabel} • Battery: ${hw.batteryPercent}%${if (hw.isCharging) " (Charging)" else ""}",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Text(hw.recommendedProfile.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                }
+                LinearProgressIndicator(
+                    progress = { animatedBattery },
+                    color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                )
+            }
+
+            Text(
+                "Mobile Downloaded Models (${allMobileInstalled.size})",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (allMobileInstalled.isEmpty()) {
+                Text(
+                    "No mobile ONNX models downloaded yet — install lightweight models in AI Studio or offload to your Paired PC.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    allMobileInstalled.forEach { (name, meta, isActive) ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                Text(
+                                    if (isActive) "$name • IN USE" else name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = if (isActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    meta,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            pcCap?.let { cap ->
+                HorizontalDivider()
+                val pcRamFrac = if (cap.totalRamMb > 0L) (cap.usedRamMb.toFloat() / cap.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+                val pcAnimatedCpu by animateFloatAsState(
+                    targetValue = (cap.cpuLoadPercent / 100f).coerceIn(0f, 1f),
+                    animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                    label = "paired_pc_cpu"
+                )
+                val pcAnimatedRam by animateFloatAsState(
+                    targetValue = pcRamFrac,
+                    animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                    label = "paired_pc_ram"
+                )
+                val pcModelsTotal = cap.installedColorModels.size +
+                    cap.installedTranslationModels.size +
+                    cap.installedPanelModels.size +
+                    cap.installedEnhancementModels.size
+
+                Text(
+                    "Paired PC (${cap.pcName}) • Live Hardware",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                if (cap.cpuName.isNotBlank()) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            "CPU: ${cap.cpuName} (${cap.cpuCores}T)",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text("${cap.cpuLoadPercent}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    LinearProgressIndicator(
+                        progress = { pcAnimatedCpu },
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                    )
+                }
+                if (cap.totalRamMb > 0L) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            "RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        Text("${(pcRamFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    LinearProgressIndicator(
+                        progress = { pcAnimatedRam },
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                    )
+                }
+                if (cap.gpuName.isNotBlank()) {
+                    val vramText = if (cap.gpuVramMb > 0L) " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)" else ""
+                    val loadText = if (cap.gpuLoadPercent >= 0) " • ${cap.gpuLoadPercent}% load" else if (cap.directMlAvailable) " • DirectML" else ""
+                    Text(
+                        "GPU: ${cap.gpuName}$vramText$loadText",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+                Text(
+                    "PC Downloaded Models: $pcModelsTotal • Active Color: ${cap.activeColorModelId.ifBlank { "None" }}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }

@@ -290,4 +290,22 @@ class CompanionCoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun encryptedSyncAesGcmRoundTripAndFreeLangNormalization() {
+        val secret = "kotatsu-test-passphrase-1.0.0"
+        val plain = """{"sync":{"records":[]},"cloudEmail":"user@example.com"}""".toByteArray(Charsets.UTF_8)
+        val encrypted = CompanionCrypto.encryptAesGcm(plain, secret)
+        val decrypted = CompanionCrypto.decryptAesGcm(encrypted, secret)
+        assertEquals(plain.toString(Charsets.UTF_8), decrypted.toString(Charsets.UTF_8))
+
+        assertFails {
+            CompanionCrypto.decryptAesGcm(encrypted, "wrong-passphrase")
+        }
+
+        assertEquals("ja", com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.normalizeLang("jpn"))
+        assertEquals("ko", com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.normalizeLang("kr"))
+        assertEquals("zh-TW", com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.normalizeLang("zh-Hant"))
+        assertEquals("zh-CN", com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.normalizeLang("zh"))
+    }
 }

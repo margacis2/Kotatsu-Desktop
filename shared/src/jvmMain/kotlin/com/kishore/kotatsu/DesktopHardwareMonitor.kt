@@ -1,0 +1,264 @@
+package com.kishore.kotatsu
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.lang.management.ManagementFactory
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Real-time host hardware telemetry snapshot for Windows / Desktop UI & LAN Companion status.
+ */
+data class DesktopHardwareSnapshot(
+    val cpuName: String,
+    val cpuCores: Int,
+    val cpuLoadPercent: Int,
+    val processCpuLoadPercent: Int,
+    val totalRamMb: Long,
+    val usedRamMb: Long,
+    val jvmUsedMb: Long,
+    val jvmMaxMb: Long,
+    val gpuName: String,
+    val gpuVramMb: Long,
+    val gpuUsedVramMb: Long = -1L,
+    val gpuLoadPercent: Int = -1,
+    val directMlAvailable: Boolean = false,
+    val osName: String,
+    val arch: String
+)
+
+private data class StaticHostHardware(
+    val cpuName: String,
+    val gpuName: String,
+    val gpuVramMb: Long
+)
+
+object DesktopHardwareMonitor {
+    private val cachedStatic = AtomicReference<StaticHostHardware?>(null)
+    @Volatile
+    private var nvidiaSmiAvailable: Boolean? = null
+
+    suspend fun sampleSnapshot(preferGpu: Boolean = true): DesktopHardwareSnapshot = withContext(Dispatchers.IO) {
+        val base = sampleSnapshotBlocking(preferGpu)
+        val gpuMetrics = queryLiveNvidiaMetrics()
+        val effectiveGpuName = gpuMetrics?.first?.takeIf { it.isNotBlank() } ?: base.gpuName
+        val effectiveGpuVramMb = gpuMetrics?.third?.takeIf { it > 0L } ?: base.gpuVramMb
+        val gpuLoadPct = gpuMetrics?.second ?: -1
+        val gpuUsedVram = gpuMetrics?.fourth ?: -1L
+        val dmlReady = preferGpu && System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true) &&
+            effectiveGpuName.isNotBlank() && !effectiveGpuName.contains("Microsoft Basic", ignoreCase = true)
+
+        base.copy(
+            gpuName = effectiveGpuName,
+            gpuVramMb = effectiveGpuVramMb,
+            gpuUsedVramMb = gpuUsedVram,
+            gpuLoadPercent = gpuLoadPct,
+            directMlAvailable = dmlReady
+        )
+    }
+
+    /** Non-suspending best-effort snapshot for synchronous endpoints & Compose initial state. */
+    fun sampleSnapshotBlocking(preferGpu: Boolean = true): DesktopHardwareSnapshot {
+        val osBean = ManagementFactory.getOperatingSystemMXBean()
+        val staticHw = cachedStatic.get() ?: queryStaticHardware().also { cachedStatic.compareAndSet(null, it) }
+        val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+
+        val rawSysCpu = readOsDoubleMetric(osBean, "getCpuLoad", "getSystemCpuLoad")
+            ?: (osBean.systemLoadAverage.takeIf { it >= 0.0 }?.div(cpuCores))
+            ?: 0.0
+        val rawProcCpu = readOsDoubleMetric(osBean, "getProcessCpuLoad") ?: 0.0
+
+        val rt = Runtime.getRuntime()
+        val totalRamBytes = readOsLongMetric(osBean, "getTotalMemorySize", "getTotalPhysicalMemorySize")
+            ?.takeIf { it > 0L } ?: rt.totalMemory()
+        val freeRamBytes = readOsLongMetric(osBean, "getFreeMemorySize", "getFreePhysicalMemorySize")
+            ?.takeIf { it >= 0L } ?: rt.freeMemory()
+        val totalRamMb = (totalRamBytes / (1024L * 1024L)).coerceAtLeast(1L)
+        val usedRamMb = ((totalRamBytes - freeRamBytes).coerceAtLeast(0L) / (1024L * 1024L)).coerceIn(0L, totalRamMb)
+
+        val dmlReady = preferGpu && System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true) &&
+            staticHw.gpuName.isNotBlank() && !staticHw.gpuName.contains("Microsoft Basic", ignoreCase = true)
+        return DesktopHardwareSnapshot(
+            cpuName = staticHw.cpuName,
+            cpuCores = cpuCores,
+            cpuLoadPercent = (rawSysCpu * 100.0).toInt().coerceIn(0, 100),
+            processCpuLoadPercent = (rawProcCpu * 100.0).toInt().coerceIn(0, 100),
+            totalRamMb = totalRamMb,
+            usedRamMb = usedRamMb,
+            jvmUsedMb = ((rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)) / (1024L * 1024L),
+            jvmMaxMb = (rt.maxMemory().takeIf { it > 0L && it != Long.MAX_VALUE } ?: rt.totalMemory()) / (1024L * 1024L),
+            gpuName = staticHw.gpuName,
+            gpuVramMb = staticHw.gpuVramMb,
+            gpuUsedVramMb = -1L,
+            gpuLoadPercent = -1,
+            directMlAvailable = dmlReady,
+            osName = System.getProperty("os.name").orEmpty().ifBlank { "Windows" },
+            arch = System.getProperty("os.arch").orEmpty().ifBlank { "amd64" }
+        )
+    }
+
+    private fun readOsDoubleMetric(bean: Any, vararg methodNames: String): Double? {
+        for (name in methodNames) {
+            val v = runCatching {
+                bean.javaClass.getMethod(name).invoke(bean) as? Double
+            }.getOrNull()
+            if (v != null && v >= 0.0 && !v.isNaN()) return v
+        }
+        return null
+    }
+
+    private fun readOsLongMetric(bean: Any, vararg methodNames: String): Long? {
+        for (name in methodNames) {
+            val v = runCatching {
+                bean.javaClass.getMethod(name).invoke(bean) as? Long
+            }.getOrNull()
+            if (v != null && v >= 0L) return v
+        }
+        return null
+    }
+
+    private fun queryStaticHardware(): StaticHostHardware {
+        val isWin = System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
+        if (!isWin) {
+            return StaticHostHardware(
+                cpuName = System.getenv("PROCESSOR_IDENTIFIER") ?: "${System.getProperty("os.arch")} CPU",
+                gpuName = "Host GPU",
+                gpuVramMb = 0L
+            )
+        }
+
+        val cpuName = runRegQuery(
+            "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            "/v",
+            "ProcessorNameString"
+        )?.lineSequence()
+            ?.firstOrNull { it.contains("ProcessorNameString") }
+            ?.substringAfter("REG_SZ")
+            ?.trim()
+            ?.replace(Regex("\\s+"), " ")
+            ?.takeIf { it.isNotBlank() }
+            ?: System.getenv("PROCESSOR_IDENTIFIER").orEmpty().ifBlank { "Windows x64 CPU" }
+
+        val descOutput = runRegQuery(
+            "HKLM\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+            "/s",
+            "/v",
+            "DriverDesc"
+        ).orEmpty()
+        val memOutput = runRegQuery(
+            "HKLM\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+            "/s",
+            "/v",
+            "HardwareInformation.qwMemorySize"
+        ).orEmpty()
+
+        val adapters = parseDisplayRegistryAdapters(descOutput, memOutput)
+        val bestAdapter = adapters
+            .sortedWith(
+                compareByDescending<Pair<String, Long>> { (name, _) ->
+                    when {
+                        name.contains("NVIDIA", true) || name.contains("GeForce", true) || name.contains("RTX", true) || name.contains("Radeon RX", true) -> 3
+                        name.contains("AMD", true) || name.contains("Intel", true) -> 2
+                        name.contains("Microsoft Basic", true) -> 0
+                        else -> 1
+                    }
+                }.thenByDescending { it.second }
+            )
+            .firstOrNull()
+
+        return StaticHostHardware(
+            cpuName = cpuName,
+            gpuName = bestAdapter?.first ?: "Integrated Display Adapter",
+            gpuVramMb = bestAdapter?.second ?: 0L
+        )
+    }
+
+    private fun parseDisplayRegistryAdapters(descOutput: String, memOutput: String): List<Pair<String, Long>> {
+        val descByKey = linkedMapOf<String, String>()
+        var currentKey = ""
+        descOutput.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("HKEY_")) {
+                currentKey = trimmed
+            } else if (currentKey.isNotBlank() && trimmed.contains("DriverDesc")) {
+                val value = trimmed.substringAfter("REG_SZ", "").trim()
+                if (value.isNotBlank()) descByKey[currentKey] = value
+            }
+        }
+        val vramByKey = linkedMapOf<String, Long>()
+        currentKey = ""
+        memOutput.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("HKEY_")) {
+                currentKey = trimmed
+            } else if (currentKey.isNotBlank() && trimmed.contains("HardwareInformation.qwMemorySize")) {
+                val raw = trimmed.substringAfterLast(" ", "").trim()
+                val bytes = when {
+                    raw.startsWith("0x", ignoreCase = true) -> raw.drop(2).toLongOrNull(16)
+                    else -> raw.toLongOrNull()
+                }
+                if (bytes != null && bytes > 0L) {
+                    vramByKey[currentKey] = bytes / (1024L * 1024L)
+                }
+            }
+        }
+        return descByKey.entries.map { (k, name) -> name to (vramByKey[k] ?: 0L) }
+    }
+
+    private fun runRegQuery(vararg args: String): String? = runCatching {
+        val proc = ProcessBuilder(listOf("reg", "query") + args)
+            .redirectErrorStream(true)
+            .start()
+        val text = proc.inputStream.bufferedReader().readText()
+        proc.waitFor(750, TimeUnit.MILLISECONDS)
+        if (proc.isAlive) proc.destroyForcibly()
+        text
+    }.getOrNull()
+
+    /**
+     * Optional real-time NVIDIA GPU telemetry (`nvidia-smi`), returns:
+     * (name, utilPercent, totalVramMb, usedVramMb) or null if unavailable.
+     */
+    private fun queryLiveNvidiaMetrics(): Quadruple<String, Int, Long, Long>? {
+        val cachedAvail = nvidiaSmiAvailable
+        if (cachedAvail == false) return null
+        val exe = findNvidiaSmiExecutable() ?: run {
+            nvidiaSmiAvailable = false
+            return null
+        }
+        nvidiaSmiAvailable = true
+        return runCatching {
+            val proc = ProcessBuilder(
+                exe,
+                "--query-gpu=name,utilization.gpu,memory.total,memory.used",
+                "--format=csv,noheader,nounits"
+            ).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText().trim()
+            val finished = proc.waitFor(850, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return null
+            }
+            if (proc.exitValue() != 0 || out.isBlank()) return null
+            val firstLine = out.lineSequence().firstOrNull { it.contains(",") } ?: return null
+            val parts = firstLine.split(",").map { it.trim() }
+            if (parts.size < 4) return null
+            val name = parts[0]
+            val util = parts[1].toFloatOrNull()?.toInt()?.coerceIn(0, 100) ?: -1
+            val totalMb = parts[2].toFloatOrNull()?.toLong() ?: 0L
+            val usedMb = parts[3].toFloatOrNull()?.toLong() ?: -1L
+            Quadruple(name, util, totalMb, usedMb)
+        }.getOrNull()
+    }
+
+    private fun findNvidiaSmiExecutable(): String? {
+        val candidates = listOf(
+            File("C:\\Windows\\System32\\nvidia-smi.exe"),
+            File("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe")
+        )
+        return candidates.firstOrNull { it.isFile }?.absolutePath
+    }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+}

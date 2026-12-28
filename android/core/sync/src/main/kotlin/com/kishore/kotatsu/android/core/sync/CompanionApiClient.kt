@@ -13,6 +13,8 @@ import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.kishore.kotatsu.android.core.downloads.AndroidArchiveExtractor
 import com.kishore.kotatsu.android.core.network.AndroidNetworkStack
 import com.kishore.kotatsu.companion.core.*
+import com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest
+import com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -203,6 +205,9 @@ class CompanionApiClient(
             db.upsertPairedPc(paired)
             _connectionState.value = CompanionConnectionState.Connected(paired.pcName, paired.primaryHost, paired.port)
             syncThemeOnConnectIfEnabled(paired)
+            if (db.settings.value.cloudSyncDeviceEncryptedShare && db.settings.value.autoSyncEnabled) {
+                runCatching { exchangeEncryptedBundleOnConnect(paired) }
+            }
             paired
         }
     }
@@ -307,6 +312,9 @@ class CompanionApiClient(
             db.upsertPairedPc(paired)
             _connectionState.value = CompanionConnectionState.Connected(paired.pcName, paired.primaryHost, paired.port)
             syncThemeOnConnectIfEnabled(paired)
+            if (db.settings.value.cloudSyncDeviceEncryptedShare && db.settings.value.autoSyncEnabled) {
+                runCatching { exchangeEncryptedBundleOnConnect(paired) }
+            }
             paired
         }
     }
@@ -422,7 +430,7 @@ class CompanionApiClient(
                 deviceId = s.deviceId,
                 deviceName = s.deviceName.ifBlank { "Android Device" },
                 platform = "ANDROID",
-                appVersion = "0.5.0"
+                appVersion = "1.0.0"
             )
         )
         val req = Request.Builder()
@@ -463,23 +471,51 @@ class CompanionApiClient(
 
     fun resolveBaseUrl(pc: PairedPcEntity): Pair<String, OkHttpClient> {
         val client = clientForFingerprint(pc.certFingerprint)
-        val candidates = (listOf(pc.primaryHost) + pc.hosts).distinct().filter { it.isNotBlank() }
-        for (h in candidates) {
-            val base = "https://$h:${pc.port}"
-            val req = Request.Builder()
-                .url("$base/api/v1/status")
-                .header("Authorization", "Bearer ${pc.bearerToken}")
-                .get()
-                .build()
-            val reachable = runCatching {
-                client.newCall(req).execute().use { resp -> resp.isSuccessful || resp.code == 401 }
-            }.getOrDefault(false)
-            if (reachable) {
-                if (h != pc.primaryHost) {
-                    db.upsertPairedPc(pc.copy(primaryHost = h, lastSeenAt = System.currentTimeMillis()))
+        val probeClient = client.newBuilder()
+            .connectTimeout(1800, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
+            .build()
+        val candidates = linkedSetOf<String>()
+        candidates.add(pc.primaryHost)
+        candidates.addAll(pc.hosts)
+        detectDefaultGatewayHost()?.let { candidates.add(it) }
+        candidates.add("192.168.137.1") // Windows Mobile Hotspot gateway
+        candidates.add("192.168.43.1")  // Android Hotspot gateway
+
+        fun tryHosts(hostList: Collection<String>): String? {
+            for (h in hostList.map { it.trim() }.filter { it.isNotBlank() }.distinct()) {
+                val base = "https://$h:${pc.port}"
+                val req = Request.Builder()
+                    .url("$base/api/v1/status")
+                    .header("Authorization", "Bearer ${pc.bearerToken}")
+                    .get()
+                    .build()
+                val reachable = runCatching {
+                    probeClient.newCall(req).execute().use { resp -> resp.isSuccessful || resp.code == 401 }
+                }.getOrDefault(false)
+                if (reachable) {
+                    val updatedHosts = (listOf(h) + pc.hosts).distinct().take(8)
+                    if (h != pc.primaryHost || updatedHosts != pc.hosts) {
+                        db.upsertPairedPc(pc.copy(primaryHost = h, hosts = updatedHosts, lastSeenAt = System.currentTimeMillis()))
+                    }
+                    return base
                 }
-                return base to client
             }
+            return null
+        }
+
+        tryHosts(candidates)?.let { return it to client }
+
+        // Last resort when switching Wi-Fi <-> Hotspot: quick UDP broadcast matched by pinned certFingerprint
+        val discoveredIp = runCatching {
+            kotlinx.coroutines.runBlocking {
+                discoverLanPcs(timeoutMs = 700)
+                    .firstOrNull { it.fingerprint.equals(pc.certFingerprint, ignoreCase = true) }
+                    ?.host
+            }
+        }.getOrNull()
+        if (!discoveredIp.isNullOrBlank()) {
+            tryHosts(listOf(discoveredIp))?.let { return it to client }
         }
         return "https://${pc.primaryHost}:${pc.port}" to client
     }
@@ -641,6 +677,116 @@ class CompanionApiClient(
                 syncResp
             }
         }
+    }
+
+    suspend fun fetchPcAiCapabilities(pc: PairedPcEntity): Result<PcAiCapabilitiesDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (base, client) = resolveBaseUrl(pc)
+            val req = Request.Builder()
+                .url("$base/api/v1/ai/capabilities")
+                .header("Authorization", "Bearer ${pc.bearerToken}")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("PC AI capabilities failed: HTTP ${resp.code}")
+                json.decodeFromString<PcAiCapabilitiesDto>(resp.body.string())
+            }
+        }
+    }
+
+    suspend fun remoteColorizePage(pc: PairedPcEntity, reqDto: PcColorizePageRequest): Result<PcColorizePageResponse> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (base, baseClient) = resolveBaseUrl(pc)
+                val aiClient = baseClient.newBuilder()
+                    .writeTimeout(45, TimeUnit.SECONDS)
+                    .readTimeout(120, TimeUnit.SECONDS)
+                    .callTimeout(150, TimeUnit.SECONDS)
+                    .build()
+                val req = Request.Builder()
+                    .url("$base/api/v1/ai/colorize/page")
+                    .header("Authorization", "Bearer ${pc.bearerToken}")
+                    .post(json.encodeToString(reqDto).toRequestBody(jsonMedia))
+                    .build()
+                aiClient.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body.string()
+                    val parsed = runCatching { json.decodeFromString<PcColorizePageResponse>(bodyStr) }.getOrNull()
+                    if (!resp.isSuccessful) {
+                        error(parsed?.errorMessage ?: "PC colorization failed: HTTP ${resp.code}")
+                    }
+                    parsed ?: error("Invalid PC colorization response")
+                }
+            }
+        }
+
+    suspend fun remoteTranslatePage(pc: PairedPcEntity, reqDto: PcTranslatePageRequest): Result<PcTranslatePageResponse> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (base, baseClient) = resolveBaseUrl(pc)
+                val aiClient = baseClient.newBuilder()
+                    .writeTimeout(45, TimeUnit.SECONDS)
+                    .readTimeout(120, TimeUnit.SECONDS)
+                    .callTimeout(150, TimeUnit.SECONDS)
+                    .build()
+                val req = Request.Builder()
+                    .url("$base/api/v1/translate/page")
+                    .header("Authorization", "Bearer ${pc.bearerToken}")
+                    .post(json.encodeToString(reqDto).toRequestBody(jsonMedia))
+                    .build()
+                aiClient.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body.string()
+                    val parsed = runCatching { json.decodeFromString<PcTranslatePageResponse>(bodyStr) }.getOrNull()
+                    if (!resp.isSuccessful) {
+                        error(parsed?.errorMessage ?: "PC translation failed: HTTP ${resp.code}")
+                    }
+                    parsed ?: error("Invalid PC translation response")
+                }
+            }
+        }
+
+    suspend fun pushEncryptedBundleToPc(pc: PairedPcEntity, customSecret: String = ""): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (base, client) = resolveBaseUrl(pc)
+                val secret = customSecret.ifBlank { pc.bearerToken }
+                val bundle = db.exportEncryptedSyncBundle(secret, includeCloudAuth = db.settings.value.cloudSyncDeviceEncryptedShare)
+                val req = Request.Builder()
+                    .url("$base/api/v1/sync/encrypted-bundle")
+                    .header("Authorization", "Bearer ${pc.bearerToken}")
+                    .apply { if (customSecret.isNotBlank()) header("X-Sync-Secret", customSecret) }
+                    .post(json.encodeToString(bundle).toRequestBody(jsonMedia))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("Encrypted sync upload failed: HTTP ${resp.code}")
+                    json.decodeFromString<kotlinx.serialization.json.JsonObject>(resp.body.string())["mergedRecords"]
+                        ?.let { it.toString().toIntOrNull() } ?: 1
+                }
+            }
+        }
+
+    suspend fun pullEncryptedBundleFromPc(pc: PairedPcEntity, customSecret: String = ""): Result<Int> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (base, client) = resolveBaseUrl(pc)
+                val secret = customSecret.ifBlank { pc.bearerToken }
+                val req = Request.Builder()
+                    .url("$base/api/v1/sync/encrypted-bundle")
+                    .header("Authorization", "Bearer ${pc.bearerToken}")
+                    .apply { if (customSecret.isNotBlank()) header("X-Sync-Secret", customSecret) }
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("Encrypted sync pull failed: HTTP ${resp.code}")
+                    val pulled = json.decodeFromString<CompanionEncryptedPullResponse>(resp.body.string())
+                    val b = pulled.bundle ?: return@use 0
+                    db.importEncryptedSyncBundle(b, secret).getOrThrow()
+                }
+            }
+        }
+
+    private suspend fun exchangeEncryptedBundleOnConnect(pc: PairedPcEntity) {
+        pullEncryptedBundleFromPc(pc)
+        pushEncryptedBundleToPc(pc)
     }
 
     suspend fun importLocalCbzFromUri(uri: Uri): Result<Pair<AndroidMangaEntity, AndroidChapterEntity>> =

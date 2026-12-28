@@ -1430,4 +1430,41 @@ class SharedLogicDesktopTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @OptIn(org.koitharu.kotatsu.parsers.DirectParsersAccess::class)
+    @Test
+    fun brokenSourcesExcludedAndAdultSourcesProperlyClassifiedWithoutDuplicates() {
+        val service = MangaService()
+        val safeSources = service.getFilteredSources(language = "all", hideNsfw = true)
+        val allActiveSources = service.getFilteredSources(language = "all", hideNsfw = false)
+
+        // No broken sources by default
+        assertTrue(safeSources.none { it.isBroken }, "hideNsfw=true list must exclude broken sources")
+        assertTrue(allActiveSources.none { it.isBroken }, "hideNsfw=false list must exclude broken sources")
+
+        // No duplicate source names
+        assertEquals(safeSources.size, safeSources.map { it.name }.distinct().size)
+        assertEquals(allActiveSources.size, allActiveSources.map { it.name }.distinct().size)
+
+        // Misclassified adult sources are flagged NSFW and hidden when hideNsfw=true
+        val misclassified = listOf("DOUJINDESU", "DOUJINDESU_MANHWA", "MANGAWORLDADULT")
+        for (name in misclassified) {
+            val src = org.koitharu.kotatsu.parsers.model.MangaParserSource.entries.firstOrNull { it.name == name }
+            if (src != null) {
+                assertTrue(service.isNsfwSource(src), "$name should be classified as NSFW")
+                assertTrue(safeSources.none { it.name == name }, "$name must be hidden when hideNsfw=true")
+            }
+        }
+
+        // Default hideNsfw setting remains true
+        assertTrue(AppSettings().hideNsfw)
+
+        // TopComicPorno domain override resolves to topcomicporno.com
+        val tcp = org.koitharu.kotatsu.parsers.model.MangaParserSource.entries.first { it.name == "TOPCOMICPORNO" }
+        assertEquals("https://topcomicporno.com/", service.getSourceBaseUrl(tcp))
+
+        // Parser headers for Hitomi include Referer
+        val hitomi = org.koitharu.kotatsu.parsers.model.MangaParserSource.entries.first { it.name == "HITOMILA" }
+        assertEquals("https://hitomi.la/", service.getParserRequestHeaders(hitomi)["Referer"])
+    }
 }

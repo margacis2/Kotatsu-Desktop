@@ -224,24 +224,40 @@ fun MangaPageImage(
     magnifyingGlassEnabled: Boolean = false,
     magnifyingGlassZoom: Float = 2.6f,
     aspectCacheKey: String = "${source.name}:${page.id}:${page.url}",
+    initialResolvedUrl: String? = null,
+    onResolvedUrlReady: ((String) -> Unit)? = null,
     onResolvedImageReady: ((Any) -> Unit)? = null,
     onImageDimensionsMeasured: ((width: Int, height: Int) -> Unit)? = null,
     onSmartBackgroundSampled: ((Color) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    var resolvedUrl by remember(page) { mutableStateOf<String?>(null) }
-    var resolveError by remember(page) { mutableStateOf<String?>(null) }
-    LaunchedEffect(page) {
-        resolvedUrl = null
+    var resolvedUrl by remember(page.id, page.url) {
+        mutableStateOf<String?>(
+            when {
+                page.url.startsWith("file:", ignoreCase = true) -> page.url
+                !initialResolvedUrl.isNullOrBlank() -> initialResolvedUrl
+                else -> null
+            }
+        )
+    }
+    var resolveError by remember(page.id, page.url) { mutableStateOf<String?>(null) }
+    LaunchedEffect(page.id, page.url) {
+        if (!resolvedUrl.isNullOrBlank()) {
+            onResolvedUrlReady?.invoke(resolvedUrl!!)
+            return@LaunchedEffect
+        }
         resolveError = null
         if (page.url.startsWith("file:", ignoreCase = true)) {
             resolvedUrl = page.url
+            onResolvedUrlReady?.invoke(page.url)
             return@LaunchedEffect
         }
         try {
-            resolvedUrl = withTimeoutOrNull(15_000L.milliseconds) {
+            val u = withTimeoutOrNull(15_000L.milliseconds) {
                 service.resolvePageImageUrl(source, page)
             } ?: throw IllegalStateException("Timed out resolving page URL")
+            resolvedUrl = u
+            onResolvedUrlReady?.invoke(u)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -275,32 +291,36 @@ fun MangaPageImage(
 
         else -> {
             var imageLoadError by remember(finalUrl) { mutableStateOf<String?>(null) }
-            var isImageLoading by remember(finalUrl) { mutableStateOf(true) }
+            var isImageLoading by remember(finalUrl) { mutableStateOf(false) }
             var retryAttempt by remember(finalUrl) { mutableStateOf(0) }
-            var rawSkiaBitmap by remember(finalUrl, overrideImageFile?.absolutePath) {
+            var rawSkiaBitmap by remember(finalUrl) {
                 mutableStateOf<org.jetbrains.skia.Bitmap?>(null)
             }
-            var slicedTiles by remember(finalUrl, overrideImageFile?.absolutePath) {
+            var slicedTiles by remember(finalUrl) {
                 mutableStateOf<List<androidx.compose.ui.graphics.ImageBitmap>?>(null)
             }
-            var processedSingleBitmap by remember(finalUrl, overrideImageFile?.absolutePath, autoCropBorders, splitHalfRight) {
+            var processedSingleBitmap by remember(finalUrl) {
                 mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null)
             }
-            var tiled2DGrid by remember(finalUrl, overrideImageFile?.absolutePath, autoCropBorders, splitHalfRight) {
+            var tiled2DGrid by remember(finalUrl) {
                 mutableStateOf<Pair<Float, List<Pair<androidx.compose.ui.graphics.ImageBitmap, org.jetbrains.skia.IRect>>>?>(null)
             }
-            var effectiveSourceForLoupe by remember(finalUrl, overrideImageFile?.absolutePath, autoCropBorders, splitHalfRight) {
+            var effectiveSourceForLoupe by remember(finalUrl) {
                 mutableStateOf<org.jetbrains.skia.Bitmap?>(null)
             }
 
             val baseReferer = remember(source, refererUrl) {
                 runCatching { service.getSourceBaseUrl(source) }.getOrDefault(refererUrl)
             }
+            val parserHeaders = remember(source) {
+                runCatching { service.getParserRequestHeaders(source) }.getOrNull()
+            }
             val isLocalFile = finalUrl.startsWith("file:", ignoreCase = true)
             val effectiveUrl = remember(finalUrl, appSettings.imageProxyMode, appSettings.customImageProxyUrl, appSettings.dataSaverEnabled) {
                 if (isLocalFile) finalUrl else service.applyImageProxy(finalUrl, appSettings)
             }
             LaunchedEffect(effectiveUrl) {
+                if (!isLocalFile) service.registerImageHost(effectiveUrl, source, baseReferer)
                 val resolvedData: Any = if (isLocalFile) File(java.net.URI(effectiveUrl)) else effectiveUrl
                 onResolvedImageReady?.invoke(resolvedData)
             }
@@ -311,20 +331,48 @@ fun MangaPageImage(
                 Size.ORIGINAL
             }
 
-            val request = remember(effectiveUrl, baseReferer, retryAttempt, appSettings.dataSaverEnabled, overrideImageFile?.absolutePath) {
+            val overrideKey = overrideImageFile?.takeIf { it.exists() }?.let { "${it.absolutePath}|${it.lastModified()}|${it.length()}" } ?: ""
+            val request = remember(effectiveUrl, baseReferer, parserHeaders, retryAttempt, appSettings.dataSaverEnabled, overrideKey) {
                 val builder = if (overrideImageFile != null && overrideImageFile.exists()) {
                     ImageRequest.Builder(platformContext).data(overrideImageFile)
                 } else if (isLocalFile) {
                     ImageRequest.Builder(platformContext).data(File(java.net.URI(effectiveUrl)))
                 } else {
+                    val hdrBuilder = NetworkHeaders.Builder()
+                    var hasReferer = false
+                    if (parserHeaders != null) {
+                        for (i in 0 until parserHeaders.size) {
+                            val name = parserHeaders.name(i)
+                            if (name.equals("Referer", ignoreCase = true)) hasReferer = true
+                            hdrBuilder.set(name, parserHeaders.value(i))
+                        }
+                    }
+                    if (!hasReferer && baseReferer.startsWith("http", ignoreCase = true)) {
+                        hdrBuilder.set("Referer", baseReferer)
+                    }
                     ImageRequest.Builder(platformContext)
                         .data(effectiveUrl)
-                        .httpHeaders(NetworkHeaders.Builder().set("Referer", baseReferer).build())
+                        .httpHeaders(hdrBuilder.build())
                 }
                 builder
                     .size(targetSize)
                     .maxBitmapSize(Size.ORIGINAL)
                     .build()
+            }
+
+            // When switching override variants (Original/Color/Translated/Trans+Color) while sliced/tiled
+            // layers are active (where AsyncImage isn't mounted), decode via ImageLoader without blanking UI.
+            val loader = remember(platformContext) { SingletonImageLoader.get(platformContext) }
+            LaunchedEffect(request) {
+                if (slicedTiles != null || tiled2DGrid != null || processedSingleBitmap != null) {
+                    val res = loader.execute(request)
+                    if (res is coil3.request.SuccessResult) {
+                        val bmp = (res.image as? coil3.BitmapImage)?.bitmap
+                        if (bmp != null) {
+                            rawSkiaBitmap = bmp
+                        }
+                    }
+                }
             }
 
             LaunchedEffect(imageLoadError) {

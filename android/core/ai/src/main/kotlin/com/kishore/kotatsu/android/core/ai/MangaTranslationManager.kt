@@ -1,0 +1,1172 @@
+package com.kishore.kotatsu.android.core.ai
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import android.util.Log
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.workDataOf
+import com.kishore.kotatsu.android.core.common.AndroidAiPerformanceProfile
+import com.kishore.kotatsu.android.core.common.AndroidChapterEntity
+import com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode
+import com.kishore.kotatsu.android.core.common.AndroidReadingDirection
+import com.kishore.kotatsu.android.core.common.AndroidSettings
+import com.kishore.kotatsu.android.core.common.AndroidTranslatedPageRecord
+import com.kishore.kotatsu.android.core.common.AndroidTranslationMode
+import com.kishore.kotatsu.android.core.common.AndroidTranslationStage
+import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
+import com.kishore.kotatsu.android.core.network.AndroidNetworkStack
+import com.kishore.kotatsu.android.core.sync.CompanionApiClient
+import com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Coordinates the modular Hybrid AI Manga Translation pipeline:
+ * Detect Text Regions -> OCR -> Language Detection & Cleanup -> Translate (Offline/Hybrid/Online/PC)
+ * -> Surgical LaMa Inpainting -> Typeset English -> Persistent Multi-Stage Cache.
+ */
+class MangaTranslationManager(
+    private val context: Context,
+    private val db: KotatsuAndroidDatabase
+) {
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val modelManager = TranslationModelManager.getInstance(context)
+    val textDetector = OnnxTextDetector(modelManager)
+    val ocrEngine = OnnxOcrEngine(modelManager, textDetector)
+    val opusTranslator = OpusMtOnnxTranslator(modelManager)
+    val onlineTranslator = OnlineApiTranslator(db)
+    val pcClient = PcServerTranslationClient(db)
+    private val companionApi by lazy {
+        CompanionApiClient(context.applicationContext, db, AndroidNetworkStack(context.applicationContext, db))
+    }
+    val translatorRouter: TranslatorEngine = HybridTranslatorRouter(opusTranslator, onlineTranslator, pcClient)
+    val inpainter: InpainterEngine = MangaInpainter(modelManager)
+    val typesetter: TypesetterEngine = MangaTypesetter()
+
+    private val cacheRoot = File(db.appFilesDir, "translation/cache").apply { mkdirs() }
+    private val epochCounter = AtomicLong(0L)
+
+    @Volatile
+    private var chapterAccessorFactory: (suspend (AndroidChapterEntity) -> Result<AndroidColorizationManager.ChapterPageAccessor>)? = null
+
+    fun setChapterAccessorFactory(factory: suspend (AndroidChapterEntity) -> Result<AndroidColorizationManager.ChapterPageAccessor>) {
+        chapterAccessorFactory = factory
+    }
+
+    private val inFlightDeduplicator = InFlightDeduplicator<String, Result<PageTranslationUiState>>()
+    private val pauseChapterFlags = ConcurrentHashMap.newKeySet<Long>()
+    private val cancelChapterFlags = ConcurrentHashMap.newKeySet<Long>()
+    private val failedPagesByChapter = ConcurrentHashMap<Long, MutableSet<Int>>()
+    private val chapterCoroutines = ConcurrentHashMap<Long, Job>()
+    private val pipelineMutex = Mutex()
+
+    private val _pageStates = MutableStateFlow<Map<String, PageTranslationUiState>>(emptyMap())
+    val pageStates: StateFlow<Map<String, PageTranslationUiState>> = _pageStates.asStateFlow()
+
+    private val _chapterProgress = MutableStateFlow<Map<Long, ChapterTranslationProgress>>(emptyMap())
+    val chapterProgress: StateFlow<Map<Long, ChapterTranslationProgress>> = _chapterProgress.asStateFlow()
+
+    private val _completionEpoch = MutableStateFlow(0L)
+    val completionEpoch: StateFlow<Long> = _completionEpoch.asStateFlow()
+
+    private fun updatePageState(pageKey: String, state: PageTranslationUiState) {
+        _pageStates.value = _pageStates.value.toMutableMap().apply { put(pageKey, state) }
+    }
+
+    private fun updateChapterProgress(chapterId: Long, prog: ChapterTranslationProgress) {
+        _chapterProgress.value = _chapterProgress.value.toMutableMap().apply { put(chapterId, prog) }
+    }
+
+    fun releaseIdleMemory() {
+        textDetector.closeSessions()
+        ocrEngine.closeSessions()
+        translatorRouter.closeSessions()
+        inpainter.closeSessions()
+    }
+
+    fun resolveCachedPageState(
+        pageKey: String,
+        identity: TranslationTaskIdentity
+    ): PageTranslationUiState? {
+        val dbRec = db.translatedPages.value[pageKey]
+        if (dbRec != null &&
+            dbRec.contentSha256.equals(identity.contentSha256, ignoreCase = true) &&
+            dbRec.ocrModelId == identity.ocrModelId &&
+            dbRec.targetLanguage == identity.targetLang
+        ) {
+            val metaFile = File(dbRec.metadataJsonPath)
+            val meta = if (metaFile.exists()) {
+                runCatching { json.decodeFromString<PageTranslationMetadata>(metaFile.readText()) }.getOrNull()
+            } else null
+            val outPath = dbRec.translatedPath.takeIf { it.isNotBlank() && File(it).let { f -> f.exists() && f.length() > 128L } }
+            if (meta != null && (outPath != null || !meta.inpaintingApplied)) {
+                return PageTranslationUiState(
+                    pageKey = pageKey,
+                    stage = AndroidTranslationStage.COMPLETED,
+                    isRunning = false,
+                    statusDetail = if (outPath != null) "Cached (${meta.detectedLanguage.uppercase()} -> EN)" else meta.inpaintingFallbackNote.orEmpty(),
+                    metadata = meta,
+                    translatedImagePath = outPath
+                )
+            }
+        }
+        val finalDir = pageCacheDir(identity)
+        val metaFile = File(finalDir, "page.json")
+        if (metaFile.exists()) {
+            val meta = runCatching { json.decodeFromString<PageTranslationMetadata>(metaFile.readText()) }.getOrNull()
+            val outFile = File(finalDir, "translated.png").takeIf { it.exists() && it.length() > 128L }
+            if (meta != null && meta.contentSha256.equals(identity.contentSha256, ignoreCase = true)) {
+                return PageTranslationUiState(
+                    pageKey = pageKey,
+                    stage = AndroidTranslationStage.COMPLETED,
+                    isRunning = false,
+                    statusDetail = "Cached (${meta.detectedLanguage.uppercase()} -> EN)",
+                    metadata = meta,
+                    translatedImagePath = outFile?.absolutePath
+                )
+            }
+        }
+        return null
+    }
+
+    fun resolveBestTranslatedFile(
+        pageKey: String,
+        identity: TranslationTaskIdentity? = null
+    ): File? {
+        val dbRec = db.translatedPages.value[pageKey]
+        if (dbRec != null && dbRec.translatedPath.isNotBlank()) {
+            val f = File(dbRec.translatedPath)
+            if (f.exists() && f.length() > 128L) return f
+        }
+        if (identity != null) {
+            val f = File(pageCacheDir(identity), "translated.png")
+            if (f.exists() && f.length() > 128L) return f
+        }
+        return null
+    }
+
+    /**
+     * Returns the clean text-erased (LaMa-inpainted) artwork file for a translated page if present.
+     * Colorizing this intermediate artwork and compositing English dialogue on top keeps translated
+     * letters razor-sharp and never recolored or distorted by the colorization model.
+     */
+    fun resolveInpaintedArtworkFile(pageKey: String): File? {
+        val dbRec = db.translatedPages.value[pageKey]
+        if (dbRec != null && dbRec.inpaintedPath.isNotBlank()) {
+            val f = File(dbRec.inpaintedPath)
+            if (f.exists() && f.length() > 128L) return f
+        }
+        return null
+    }
+
+    /**
+     * Builds the isolated composite cache file path for `Translated + Colorized` mode.
+     * Keyed by both the colorization config and the translation metadata timestamp so edits to
+     * either pipeline invalidate only the derived composite without touching Original or Translated.
+     */
+    fun translatedColorizedFile(
+        pageKey: String,
+        colorConfigKey: String,
+        metaCreatedAt: Long
+    ): File {
+        val dir = File(cacheRoot, "trans_color/${sha256Short(colorConfigKey)}")
+        return File(dir, "${sha256Short(pageKey)}_$metaCreatedAt.png")
+    }
+
+    fun resolveCachedTranslatedColorizedFile(
+        pageKey: String,
+        colorConfigKey: String
+    ): File? {
+        val meta = getMetadataForPage(pageKey) ?: return null
+        val f = translatedColorizedFile(pageKey, colorConfigKey, meta.createdAt)
+        return if (f.exists() && f.length() > 256L) f else null
+    }
+
+    private val fileHashCache = ConcurrentHashMap<String, String>()
+
+    fun cachedFileSha256Hex(file: File): String {
+        val cacheKey = "${file.absolutePath}|${file.length()}|${file.lastModified()}"
+        fileHashCache[cacheKey]?.let { return it }
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { inp ->
+            val buf = ByteArray(16 * 1024)
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        val hex = digest.digest().joinToString("") { "%02x".format(it) }
+        fileHashCache[cacheKey] = hex
+        return hex
+    }
+
+    /**
+     * Resolves the cached input bytes + hash for colorizing a translated page cleanly.
+     * Prefers the text-free LaMa-inpainted artwork (`inpainted.png`) so English dialogue can be
+     * composited razor-sharp after colorization without recoloring/distorting letters.
+     */
+    fun resolveTranslatedColorizeSource(pageKey: String): Pair<File, Boolean>? {
+        resolveInpaintedArtworkFile(pageKey)?.let { return it to true }
+        resolveBestTranslatedFile(pageKey)?.let { return it to false }
+        return null
+    }
+
+    /**
+     * Composites crisp English dialogue from [PageTranslationMetadata] over a colorized text-free
+     * base image (or returns null when no metadata/inpainted layer exists). Never modifies the
+     * original page, translated.png, or the base colorized artwork file.
+     */
+    suspend fun compositeTranslatedTextOntoColorizedFile(
+        pageKey: String,
+        colorizedBaseFile: File,
+        colorConfigKey: String,
+        settings: AndroidSettings
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val meta = getMetadataForPage(pageKey) ?: error("No translation metadata available for page.")
+            val outFile = translatedColorizedFile(pageKey, colorConfigKey, meta.createdAt)
+            if (outFile.exists() && outFile.length() > 256L) return@runCatching outFile
+            val baseBmp = BitmapFactory.decodeFile(colorizedBaseFile.absolutePath)
+                ?: error("Unable to decode colorized base image.")
+            try {
+                val rendered = typesetter.renderTranslatedPage(
+                    baseBitmap = baseBmp,
+                    regions = meta.regions,
+                    fontScale = settings.translationFontScale,
+                    marginDp = settings.translationTextMarginDp,
+                    drawBubbleBackgroundIfUnpainted = !meta.inpaintingApplied
+                ).getOrThrow()
+                try {
+                    savePngAtomically(rendered, outFile)
+                } finally {
+                    if (!rendered.isRecycled) rendered.recycle()
+                }
+            } finally {
+                if (!baseBmp.isRecycled) baseBmp.recycle()
+            }
+            _completionEpoch.value = epochCounter.incrementAndGet()
+            outFile
+        }
+    }
+
+    fun getMetadataForPage(pageKey: String, identity: TranslationTaskIdentity? = null): PageTranslationMetadata? {
+        _pageStates.value[pageKey]?.metadata?.let { return it }
+        val dbRec = db.translatedPages.value[pageKey]
+        if (dbRec != null && dbRec.metadataJsonPath.isNotBlank()) {
+            val f = File(dbRec.metadataJsonPath)
+            if (f.exists()) {
+                runCatching { json.decodeFromString<PageTranslationMetadata>(f.readText()) }.getOrNull()?.let { return it }
+            }
+        }
+        if (identity != null) {
+            val f = File(pageCacheDir(identity), "page.json")
+            if (f.exists()) {
+                return runCatching { json.decodeFromString<PageTranslationMetadata>(f.readText()) }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    suspend fun translatePage(
+        mangaId: Long,
+        chapter: AndroidChapterEntity,
+        pageIndex: Int,
+        pageKey: String,
+        imageBytes: ByteArray,
+        contentSha256: String,
+        sourceLangHint: String,
+        readingDirection: AndroidReadingDirection,
+        chapterContext: List<String> = emptyList(),
+        forceReprocess: Boolean = false
+    ): Result<PageTranslationUiState> = withContext(Dispatchers.IO) {
+        val settings = db.settings.value
+        val normHint = LanguageScriptDetector.normalizeLang(sourceLangHint)
+        val identity = TranslationTaskIdentity.from(mangaId, chapter.chapterId, pageIndex, contentSha256, settings, normHint)
+
+        if (!forceReprocess) {
+            resolveCachedPageState(pageKey, identity)?.let { cached ->
+                updatePageState(pageKey, cached)
+                _completionEpoch.value = epochCounter.incrementAndGet()
+                return@withContext Result.success(cached)
+            }
+        }
+
+        val inflightKey = "${pageKey}|${identity.finalConfigKey()}"
+        inFlightDeduplicator.runOrJoin(inflightKey) {
+            executePagePipelineInternal(
+                mangaId = mangaId,
+                chapter = chapter,
+                pageIndex = pageIndex,
+                pageKey = pageKey,
+                imageBytes = imageBytes,
+                contentSha256 = contentSha256,
+                sourceLangHint = normHint,
+                readingDirection = readingDirection,
+                chapterContext = chapterContext,
+                settings = settings,
+                identity = identity,
+                forceReprocess = forceReprocess
+            )
+        }
+    }
+
+    private suspend fun executePagePipelineInternal(
+        mangaId: Long,
+        chapter: AndroidChapterEntity,
+        pageIndex: Int,
+        pageKey: String,
+        imageBytes: ByteArray,
+        contentSha256: String,
+        sourceLangHint: String,
+        readingDirection: AndroidReadingDirection,
+        chapterContext: List<String>,
+        settings: AndroidSettings,
+        identity: TranslationTaskIdentity,
+        forceReprocess: Boolean
+    ): Result<PageTranslationUiState> = pipelineMutex.withLock {
+        val startedMs = System.currentTimeMillis()
+        val hw = AndroidColorizationManager.getInstance(context).inspectDeviceHardware()
+        val profile = settings.translationProfile
+        val maxDecodeDim = when {
+            hw.availRamMb in 1..420 -> 1024
+            profile == AndroidAiPerformanceProfile.BATTERY_SAVER -> 1120
+            profile == AndroidAiPerformanceProfile.BALANCED -> 1600
+            else -> 2048
+        }
+        val threads = when (profile) {
+            AndroidAiPerformanceProfile.BATTERY_SAVER -> hw.cpuCores.coerceAtMost(2)
+            AndroidAiPerformanceProfile.BALANCED -> hw.cpuCores.coerceIn(2, 3)
+            AndroidAiPerformanceProfile.PERFORMANCE -> hw.cpuCores.coerceIn(2, 4)
+        }
+
+        val pageBitmap = decodeBoundedBitmap(imageBytes, maxDecodeDim)
+            ?: return@withLock failPage(pageKey, AndroidTranslationStage.DETECTING_TEXT, "Unable to decode manga page image.")
+
+        val finalDir = pageCacheDir(identity).apply { mkdirs() }
+        val inpaintStageFile = File(stageInpaintDir(identity).apply { mkdirs() }, "inpainted.png")
+        val ocrStageFile = File(stageOcrDir(identity).apply { mkdirs() }, "ocr.json")
+
+        try {
+            // Optional PC full-page remote pipeline via paired Companion HTTPS (Wi-Fi/Hotspot) OR standalone PC endpoint
+            val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
+            val offloadMode = settings.pcAiOffloadMode
+            val wantPcOffload = when {
+                settings.translationMode == AndroidTranslationMode.PC_SERVER -> true
+                offloadMode == AndroidPcAiOffloadMode.PC_ONLY -> true
+                offloadMode == AndroidPcAiOffloadMode.AUTO &&
+                    settings.translationMode == AndroidTranslationMode.HYBRID &&
+                    activePc != null -> true
+                else -> false
+            }
+            if (wantPcOffload && (activePc != null || pcClient.isConfigured(settings))) {
+                updatePageState(
+                    pageKey,
+                    PageTranslationUiState(
+                        pageKey,
+                        AndroidTranslationStage.TRANSLATING,
+                        true,
+                        activePc?.let { "Translating on ${it.pcName} (LAN)..." } ?: "Sending page to PC backend..."
+                    )
+                )
+                val baos = ByteArrayOutputStream()
+                pageBitmap.compress(Bitmap.CompressFormat.JPEG, 92, baos)
+                val reqDto = PcTranslatePageRequest(
+                    mangaId = mangaId,
+                    chapterId = chapter.chapterId,
+                    pageIndex = pageIndex,
+                    pageSha256 = contentSha256,
+                    targetLanguage = settings.translationTargetLang,
+                    sourceLanguageHint = sourceLangHint,
+                    imageBase64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP),
+                    imageWidth = pageBitmap.width,
+                    imageHeight = pageBitmap.height,
+                    contextLines = chapterContext.takeLast(4),
+                    performInpainting = true
+                )
+                val pcRes = when {
+                    activePc != null -> {
+                        val pairedRes = companionApi.remoteTranslatePage(activePc, reqDto)
+                        if (pairedRes.isSuccess || !pcClient.isConfigured(settings)) pairedRes
+                        else pcClient.translatePageRemote(reqDto, settings)
+                    }
+                    else -> pcClient.translatePageRemote(reqDto, settings)
+                }
+                if (pcRes.isSuccess) {
+                    val resp = pcRes.getOrThrow()
+                    val mappedRegions = resp.blocks.map { b ->
+                        TranslatedTextRegion(
+                            index = b.index,
+                            bubbleBox = NormalizedBox(b.left, b.top, b.right, b.bottom),
+                            textBoxes = listOf(NormalizedBox(b.left, b.top, b.right, b.bottom)),
+                            isBubble = b.isBubble,
+                            isVerticalSource = b.isVertical,
+                            sourceLanguage = b.sourceLanguage,
+                            sourceText = b.sourceText,
+                            translatedText = b.translatedText,
+                            ocrConfidence = b.confidence,
+                            ocrModelId = "pc_server",
+                            translationProviderId = resp.providerName
+                        )
+                    }
+                    val outFile = File(finalDir, "translated.png")
+                    val imgBytes = resp.translatedImageBase64?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+                    if (imgBytes != null && imgBytes.size > 128) {
+                        outFile.writeBytes(imgBytes)
+                    }
+                    val inpaintBytes = resp.inpaintedImageBase64?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+                    if (inpaintBytes != null && inpaintBytes.size > 128) {
+                        inpaintStageFile.writeBytes(inpaintBytes)
+                    }
+                    val meta = PageTranslationMetadata(
+                        mangaId = mangaId,
+                        chapterId = chapter.chapterId,
+                        pageIndex = pageIndex,
+                        contentSha256 = contentSha256,
+                        imageWidth = pageBitmap.width,
+                        imageHeight = pageBitmap.height,
+                        detectedLanguage = resp.detectedLanguage,
+                        targetLanguage = settings.translationTargetLang,
+                        detectorModelId = "pc_server",
+                        ocrModelId = "pc_server",
+                        translationProviderId = resp.providerName,
+                        inpaintModelId = "pc_server",
+                        inpaintingApplied = resp.inpaintingApplied,
+                        processingMs = System.currentTimeMillis() - startedMs,
+                        regions = mappedRegions
+                    )
+                    val metaFile = File(finalDir, "page.json")
+                    metaFile.writeText(json.encodeToString(meta))
+                    persistDbRecord(pageKey, meta, outFile.takeIf { it.exists() }, inpaintStageFile.takeIf { it.exists() }, metaFile)
+                    val doneState = PageTranslationUiState(
+                        pageKey = pageKey,
+                        stage = AndroidTranslationStage.COMPLETED,
+                        isRunning = false,
+                        statusDetail = "PC Translated (${mappedRegions.size} regions • ${activePc?.pcName ?: "Server"})",
+                        metadata = meta,
+                        translatedImagePath = outFile.takeIf { it.exists() }?.absolutePath
+                    )
+                    updatePageState(pageKey, doneState)
+                    _completionEpoch.value = epochCounter.incrementAndGet()
+                    return@withLock Result.success(doneState)
+                } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY || settings.translationMode == AndroidTranslationMode.PC_SERVER) {
+                    if (!settings.pcTranslateAllowOfflineFallback) {
+                        return@withLock failPage(
+                            pageKey,
+                            AndroidTranslationStage.TRANSLATING,
+                            pcRes.exceptionOrNull()?.message ?: "Paired PC translation failed or PC not reachable on Wi-Fi/Hotspot."
+                        )
+                    }
+                }
+            } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
+                return@withLock failPage(
+                    pageKey,
+                    AndroidTranslationStage.TRANSLATING,
+                    "PC Hardware Only selected, but no active paired PC is connected."
+                )
+            }
+
+            // 1. Stage-reuse check for OCR & Text Detection
+            var recognized: List<RecognizedTextRegion> = if (!forceReprocess && ocrStageFile.exists()) {
+                runCatching { json.decodeFromString<List<RecognizedTextRegion>>(ocrStageFile.readText()) }.getOrDefault(emptyList())
+            } else emptyList()
+
+            if (recognized.isEmpty()) {
+                // Stage A: Text & Bubble Detection
+                currentCoroutineContext().ensureActive()
+                Log.i("KotatsuTranslate", "page=$pageIndex stage=DETECTING_TEXT model=${settings.activeTextDetectorModelId} size=${pageBitmap.width}x${pageBitmap.height}")
+                updatePageState(pageKey, PageTranslationUiState(pageKey, AndroidTranslationStage.DETECTING_TEXT, true, "Detecting speech bubbles & text..."))
+                val detected = textDetector.detect(
+                    bitmap = pageBitmap,
+                    modelId = settings.activeTextDetectorModelId,
+                    readingDirection = readingDirection,
+                    profile = profile,
+                    threads = threads
+                ).getOrElse { err ->
+                    Log.w("KotatsuTranslate", "page=$pageIndex stage=DETECTING_TEXT failed=${err.message}")
+                    return@withLock failPage(pageKey, AndroidTranslationStage.DETECTING_TEXT, err.message ?: "Text detection failed")
+                }
+                Log.i("KotatsuTranslate", "page=$pageIndex stage=DETECT_DONE regions=${detected.size}")
+
+                if (detected.isEmpty()) {
+                    val emptyMeta = PageTranslationMetadata(
+                        mangaId = mangaId,
+                        chapterId = chapter.chapterId,
+                        pageIndex = pageIndex,
+                        contentSha256 = contentSha256,
+                        imageWidth = pageBitmap.width,
+                        imageHeight = pageBitmap.height,
+                        detectedLanguage = sourceLangHint,
+                        targetLanguage = settings.translationTargetLang,
+                        detectorModelId = settings.activeTextDetectorModelId,
+                        ocrModelId = identity.ocrModelId,
+                        translationProviderId = "none",
+                        inpaintModelId = "none",
+                        inpaintingApplied = false,
+                        inpaintingFallbackNote = "No speech bubbles or text detected on this page.",
+                        processingMs = System.currentTimeMillis() - startedMs,
+                        regions = emptyList()
+                    )
+                    val metaFile = File(finalDir, "page.json")
+                    metaFile.writeText(json.encodeToString(emptyMeta))
+                    persistDbRecord(pageKey, emptyMeta, null, null, metaFile)
+                    val doneEmpty = PageTranslationUiState(
+                        pageKey = pageKey,
+                        stage = AndroidTranslationStage.COMPLETED,
+                        isRunning = false,
+                        statusDetail = "No text regions detected",
+                        metadata = emptyMeta
+                    )
+                    updatePageState(pageKey, doneEmpty)
+                    _completionEpoch.value = epochCounter.incrementAndGet()
+                    return@withLock Result.success(doneEmpty)
+                }
+
+                // Free detector weights before OCR in Battery Saver or Balanced so Peak RAM stays low
+                if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hw.availRamMb in 1..1400) {
+                    textDetector.closeSessions()
+                }
+
+                // Stage B: OCR Recognition
+                currentCoroutineContext().ensureActive()
+                Log.i("KotatsuTranslate", "page=$pageIndex stage=OCR_START regions=${detected.size}")
+                updatePageState(pageKey, PageTranslationUiState(pageKey, AndroidTranslationStage.RECOGNIZING_TEXT, true, "Recognizing text (${detected.size} regions)..."))
+                recognized = ocrEngine.recognizeAll(
+                    bitmap = pageBitmap,
+                    regions = detected,
+                    preferredLanguageHint = sourceLangHint,
+                    settings = settings,
+                    threads = threads
+                ).getOrElse { err ->
+                    Log.w("KotatsuTranslate", "page=$pageIndex stage=OCR_FAILED err=${err.message}")
+                    return@withLock failPage(pageKey, AndroidTranslationStage.RECOGNIZING_TEXT, err.message ?: "OCR recognition failed")
+                }
+                Log.i("KotatsuTranslate", "page=$pageIndex stage=OCR_DONE nonBlank=${recognized.size}")
+                if (recognized.isNotEmpty()) {
+                    ocrStageFile.writeText(json.encodeToString(recognized))
+                }
+            }
+
+            if (recognized.isEmpty()) {
+                return@withLock failPage(pageKey, AndroidTranslationStage.RECOGNIZING_TEXT, "Detected regions contained no legible text.")
+            }
+
+            val pageLang = LanguageScriptDetector.detectLanguageFromText(
+                recognized.joinToString(" ") { it.cleanedText },
+                sourceLangHint
+            )
+
+            // Unload OCR sessions before OPUS-MT in Battery Saver / Balanced so peak native heap stays bounded
+            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hw.availRamMb in 1..1400) {
+                ocrEngine.closeSessions()
+            }
+
+            // Stage C: Language Translation -> English
+            currentCoroutineContext().ensureActive()
+            Log.i("KotatsuTranslate", "page=$pageIndex stage=TR_START lang=$pageLang count=${recognized.size}")
+            updatePageState(
+                pageKey,
+                PageTranslationUiState(
+                    pageKey = pageKey,
+                    stage = AndroidTranslationStage.TRANSLATING,
+                    isRunning = true,
+                    statusDetail = "Translating ${recognized.size} regions (${pageLang.uppercase()} -> EN)..."
+                )
+            )
+            val inputs = recognized.map { TranslationInputItem(it.index, it.cleanedText, it.detectedLanguage) }
+            val trOut = translatorRouter.translateBatch(
+                items = inputs,
+                sourceLanguage = pageLang,
+                targetLanguage = settings.translationTargetLang,
+                chapterContextHistory = chapterContext,
+                settings = settings,
+                threads = threads
+            ).getOrElse { err ->
+                val partial = recognized.map { rec ->
+                    TranslatedTextRegion(
+                        index = rec.index,
+                        bubbleBox = rec.region.bubbleBox,
+                        textBoxes = rec.region.textBoxes,
+                        isBubble = rec.region.isBubble,
+                        isVerticalSource = rec.region.isVerticalHint,
+                        sourceLanguage = rec.detectedLanguage,
+                        sourceText = rec.cleanedText,
+                        translatedText = "",
+                        ocrConfidence = rec.confidence,
+                        ocrModelId = rec.ocrModelId,
+                        translationProviderId = "failed"
+                    )
+                }
+                return@withLock failPage(
+                    pageKey,
+                    AndroidTranslationStage.TRANSLATING,
+                    err.message ?: "Translation failed",
+                    partialRegions = partial
+                )
+            }
+
+            val translatedRegions = recognized.map { rec ->
+                TranslatedTextRegion(
+                    index = rec.index,
+                    bubbleBox = rec.region.bubbleBox,
+                    textBoxes = rec.region.textBoxes,
+                    isBubble = rec.region.isBubble,
+                    isVerticalSource = rec.region.isVerticalHint,
+                    sourceLanguage = rec.detectedLanguage,
+                    sourceText = rec.cleanedText,
+                    translatedText = trOut.translatedByIndex[rec.index].orEmpty(),
+                    ocrConfidence = rec.confidence,
+                    ocrModelId = rec.ocrModelId,
+                    translationProviderId = trOut.providerId
+                )
+            }
+
+            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hw.availRamMb in 1..1400) {
+                translatorRouter.closeSessions()
+            }
+
+            // Stage D: Surgical Inpainting (reuses inpaint cache if available!)
+            currentCoroutineContext().ensureActive()
+            Log.i("KotatsuTranslate", "page=$pageIndex stage=INPAINT_START regions=${recognized.size}")
+            updatePageState(pageKey, PageTranslationUiState(pageKey, AndroidTranslationStage.REMOVING_TEXT, true, "Removing original text..."))
+            var inpaintedBmp: Bitmap? = null
+            var inpaintApplied = false
+            var inpaintFallbackNote: String? = null
+            var usedInpaintModelId = settings.activeInpaintModelId
+
+            if (!forceReprocess && inpaintStageFile.exists() && inpaintStageFile.length() > 128L) {
+                inpaintedBmp = BitmapFactory.decodeFile(inpaintStageFile.absolutePath)
+                if (inpaintedBmp != null) inpaintApplied = true
+            }
+            if (inpaintedBmp == null) {
+                val out = inpainter.inpaintRegions(
+                    originalBitmap = pageBitmap,
+                    regions = recognized.map { it.region },
+                    modelId = settings.activeInpaintModelId,
+                    threads = threads
+                ).getOrThrow()
+                inpaintedBmp = out.bitmap
+                inpaintApplied = out.inpaintingApplied
+                inpaintFallbackNote = out.fallbackNote
+                usedInpaintModelId = out.modelIdUsed
+                Log.i("KotatsuTranslate", "page=$pageIndex stage=INPAINT_DONE applied=$inpaintApplied model=$usedInpaintModelId")
+                if (inpaintApplied && inpaintedBmp != null) {
+                    savePngAtomically(inpaintedBmp, inpaintStageFile)
+                }
+            }
+
+            if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || hw.availRamMb in 1..900) {
+                inpainter.closeSessions()
+            }
+
+            // Stage E: Typesetting (only write translated.png if inpainting removed original text; otherwise keep original intact & expose text sheet!)
+            currentCoroutineContext().ensureActive()
+            val outFile = File(finalDir, "translated.png")
+            var renderedFile: File? = null
+            if (inpaintApplied && inpaintedBmp != null) {
+                updatePageState(pageKey, PageTranslationUiState(pageKey, AndroidTranslationStage.RENDERING, true, "Rendering English dialogue..."))
+                val finalBmp = typesetter.renderTranslatedPage(
+                    baseBitmap = inpaintedBmp,
+                    regions = translatedRegions,
+                    fontScale = settings.translationFontScale,
+                    marginDp = settings.translationTextMarginDp,
+                    drawBubbleBackgroundIfUnpainted = false
+                ).getOrElse { err ->
+                    return@withLock failPage(pageKey, AndroidTranslationStage.RENDERING, err.message ?: "Typesetting failed", translatedRegions)
+                }
+                try {
+                    savePngAtomically(finalBmp, outFile)
+                    renderedFile = outFile
+                } finally {
+                    if (!finalBmp.isRecycled) finalBmp.recycle()
+                }
+            }
+            if (inpaintedBmp != null && !inpaintedBmp.isRecycled) inpaintedBmp.recycle()
+
+            val meta = PageTranslationMetadata(
+                mangaId = mangaId,
+                chapterId = chapter.chapterId,
+                pageIndex = pageIndex,
+                contentSha256 = contentSha256,
+                imageWidth = pageBitmap.width,
+                imageHeight = pageBitmap.height,
+                detectedLanguage = pageLang,
+                targetLanguage = settings.translationTargetLang,
+                detectorModelId = settings.activeTextDetectorModelId,
+                ocrModelId = recognized.first().ocrModelId,
+                translationProviderId = trOut.providerId,
+                inpaintModelId = usedInpaintModelId,
+                inpaintingApplied = inpaintApplied,
+                inpaintingFallbackNote = inpaintFallbackNote,
+                processingMs = System.currentTimeMillis() - startedMs,
+                regions = translatedRegions
+            )
+            val metaFile = File(finalDir, "page.json")
+            metaFile.writeText(json.encodeToString(meta))
+            persistDbRecord(pageKey, meta, renderedFile, inpaintStageFile.takeIf { inpaintApplied && it.exists() }, metaFile)
+
+            val doneState = PageTranslationUiState(
+                pageKey = pageKey,
+                stage = AndroidTranslationStage.COMPLETED,
+                isRunning = false,
+                statusDetail = if (inpaintApplied) {
+                    "${translatedRegions.size} bubbles (${pageLang.uppercase()} -> EN • ${meta.processingMs}ms)"
+                } else {
+                    inpaintFallbackNote ?: "Text translated (${translatedRegions.size} bubbles — open Translation sheet)"
+                },
+                metadata = meta,
+                translatedImagePath = renderedFile?.absolutePath
+            )
+            updatePageState(pageKey, doneState)
+            _completionEpoch.value = epochCounter.incrementAndGet()
+            Log.i("KotatsuTranslate", "page=$pageIndex stage=COMPLETED lang=$pageLang regions=${translatedRegions.size} totalMs=${meta.processingMs}")
+            Result.success(doneState)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            failPage(pageKey, AndroidTranslationStage.FAILED, t.message ?: "Translation failed")
+        } finally {
+            if (!pageBitmap.isRecycled) pageBitmap.recycle()
+        }
+    }
+
+    /**
+     * Allows manual correction of OCR text (with optional re-translation) or English translated
+     * text, regenerating translated.png immediately using cached inpainted artwork when present.
+     */
+    suspend fun updateRegionsAndRegenerate(
+        pageKey: String,
+        chapter: AndroidChapterEntity,
+        imageBytes: ByteArray,
+        contentSha256: String,
+        updatedRegions: List<TranslatedTextRegion>,
+        retranslateSourceLang: String? = null
+    ): Result<PageTranslationUiState> = withContext(Dispatchers.IO) {
+        pipelineMutex.withLock {
+            runCatching {
+                val settings = db.settings.value
+                val baseMeta = getMetadataForPage(pageKey)
+                    ?: error("No translation metadata found for this page.")
+                val identity = TranslationTaskIdentity.from(
+                    baseMeta.mangaId, chapter.chapterId, baseMeta.pageIndex, contentSha256, settings,
+                    retranslateSourceLang ?: baseMeta.detectedLanguage
+                )
+
+                val finalRegions = if (retranslateSourceLang != null) {
+                    val inputs = updatedRegions.map { TranslationInputItem(it.index, it.sourceText, retranslateSourceLang) }
+                    val trOut = translatorRouter.translateBatch(
+                        items = inputs,
+                        sourceLanguage = retranslateSourceLang,
+                        targetLanguage = settings.translationTargetLang,
+                        chapterContextHistory = emptyList(),
+                        settings = settings,
+                        threads = 3
+                    ).getOrThrow()
+                    updatedRegions.map { r ->
+                        r.copy(
+                            translatedText = trOut.translatedByIndex[r.index] ?: r.translatedText,
+                            manualOverrideText = null,
+                            translationProviderId = trOut.providerId
+                        )
+                    }
+                } else {
+                    updatedRegions
+                }
+
+                val inpaintStageFile = File(stageInpaintDir(identity), "inpainted.png")
+                val origBmp = decodeBoundedBitmap(imageBytes, 1800) ?: error("Unable to decode page")
+                val baseForRender = if (inpaintStageFile.exists() && inpaintStageFile.length() > 128L) {
+                    BitmapFactory.decodeFile(inpaintStageFile.absolutePath) ?: origBmp
+                } else origBmp
+
+                val finalDir = pageCacheDir(identity).apply { mkdirs() }
+                val outFile = File(finalDir, "translated.png")
+                try {
+                    val rendered = typesetter.renderTranslatedPage(
+                        baseBitmap = baseForRender,
+                        regions = finalRegions,
+                        fontScale = settings.translationFontScale,
+                        marginDp = settings.translationTextMarginDp,
+                        drawBubbleBackgroundIfUnpainted = (baseForRender === origBmp)
+                    ).getOrThrow()
+                    try {
+                        savePngAtomically(rendered, outFile)
+                    } finally {
+                        if (!rendered.isRecycled) rendered.recycle()
+                    }
+                } finally {
+                    if (baseForRender !== origBmp && !baseForRender.isRecycled) baseForRender.recycle()
+                    if (!origBmp.isRecycled) origBmp.recycle()
+                }
+
+                val updatedMeta = baseMeta.copy(regions = finalRegions, createdAt = System.currentTimeMillis())
+                val metaFile = File(finalDir, "page.json")
+                metaFile.writeText(json.encodeToString(updatedMeta))
+                persistDbRecord(pageKey, updatedMeta, outFile, inpaintStageFile.takeIf { it.exists() }, metaFile)
+
+                val state = PageTranslationUiState(
+                    pageKey = pageKey,
+                    stage = AndroidTranslationStage.COMPLETED,
+                    isRunning = false,
+                    statusDetail = "Updated ${finalRegions.size} region(s)",
+                    metadata = updatedMeta,
+                    translatedImagePath = outFile.absolutePath
+                )
+                updatePageState(pageKey, state)
+                _completionEpoch.value = epochCounter.incrementAndGet()
+                state
+            }
+        }
+    }
+
+    // ==================== CHAPTER BATCH PROCESSING & WORKMANAGER ====================
+
+    fun startBackgroundChapterTranslation(
+        mangaId: Long,
+        chapter: AndroidChapterEntity,
+        sourceLangHint: String,
+        retryFailedOnly: Boolean = false
+    ) {
+        val chId = chapter.chapterId
+        if (_chapterProgress.value[chId]?.isRunning == true) return
+        pauseChapterFlags.remove(chId)
+        cancelChapterFlags.remove(chId)
+
+        val req = OneTimeWorkRequestBuilder<ChapterTranslateWorker>()
+            .setInputData(
+                workDataOf(
+                    ChapterTranslateWorker.KEY_MANGA_ID to mangaId,
+                    ChapterTranslateWorker.KEY_CHAPTER_ID to chId,
+                    ChapterTranslateWorker.KEY_CHAPTER_TITLE to chapter.title,
+                    ChapterTranslateWorker.KEY_LANG_HINT to sourceLangHint,
+                    ChapterTranslateWorker.KEY_RETRY_FAILED_ONLY to retryFailedOnly
+                )
+            )
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "kotatsu_tr_ch_$chId",
+            ExistingWorkPolicy.REPLACE,
+            req
+        )
+        updateChapterProgress(
+            chId,
+            ChapterTranslationProgress(
+                chapterId = chId,
+                mangaId = mangaId,
+                completedPages = 0,
+                failedPages = 0,
+                totalPages = chapter.pageCount.coerceAtLeast(1),
+                currentStage = AndroidTranslationStage.DETECTING_TEXT,
+                isRunning = true,
+                isBackgroundWorker = true
+            )
+        )
+    }
+
+    fun pauseChapterTranslation(chapterId: Long) {
+        pauseChapterFlags.add(chapterId)
+        WorkManager.getInstance(context).cancelUniqueWork("kotatsu_tr_ch_$chapterId")
+        markChapterPausedOrCancelled(chapterId, isPause = true)
+    }
+
+    fun cancelChapterTranslation(chapterId: Long) {
+        cancelChapterFlags.add(chapterId)
+        pauseChapterFlags.remove(chapterId)
+        chapterCoroutines[chapterId]?.cancel()
+        WorkManager.getInstance(context).cancelUniqueWork("kotatsu_tr_ch_$chapterId")
+        markChapterPausedOrCancelled(chapterId, isPause = false)
+    }
+
+    fun markChapterPausedOrCancelled(chapterId: Long, isPause: Boolean) {
+        val prev = _chapterProgress.value[chapterId] ?: return
+        updateChapterProgress(
+            chapterId,
+            prev.copy(
+                isRunning = false,
+                isPaused = isPause,
+                lastError = if (isPause) "Paused — tap Resume to continue" else "Cancelled"
+            )
+        )
+    }
+
+    suspend fun performBackgroundChapterTranslation(
+        mangaId: Long,
+        chapterId: Long,
+        chapterTitle: String,
+        sourceLangHint: String,
+        retryFailedOnly: Boolean,
+        onProgress: suspend (ChapterTranslationProgress) -> Unit
+    ): Boolean = withContext(Dispatchers.IO) {
+        val chapter = db.chaptersByManga.value[mangaId]?.firstOrNull { it.chapterId == chapterId }
+            ?: AndroidChapterEntity(chapterId, mangaId, "ch_$chapterId", chapterTitle)
+        val prefDir = db.perMangaPrefs.value[mangaId]?.directionName?.let {
+            runCatching { AndroidReadingDirection.valueOf(it) }.getOrNull()
+        }
+        val effectiveDir = prefDir ?: if (LanguageScriptDetector.normalizeLang(sourceLangHint) == "ja") {
+            AndroidReadingDirection.RTL
+        } else {
+            runCatching { AndroidReadingDirection.valueOf(db.settings.value.defaultDirection) }
+                .getOrDefault(AndroidReadingDirection.LTR)
+        }
+        val factory = chapterAccessorFactory ?: return@withContext false
+        val accessor = factory(chapter).getOrNull() ?: return@withContext false
+
+        accessor.use { src ->
+            val total = src.pageCount
+            val retrySet = if (retryFailedOnly) failedPagesByChapter[chapterId]?.toSet().orEmpty() else emptySet()
+            var completed = 0
+            var failed = 0
+            var lastError: String? = null
+            val contextLines = ArrayDeque<String>(8)
+
+            try {
+                for (i in 0 until total) {
+                    currentCoroutineContext().ensureActive()
+                    if (pauseChapterFlags.contains(chapterId)) {
+                        markChapterPausedOrCancelled(chapterId, isPause = true)
+                        return@use false
+                    }
+                    if (cancelChapterFlags.contains(chapterId)) {
+                        markChapterPausedOrCancelled(chapterId, isPause = false)
+                        return@use false
+                    }
+
+                    if (retryFailedOnly && retrySet.isNotEmpty() && i !in retrySet) {
+                        val key = src.pageStableKey(i)
+                        if (resolveBestTranslatedFile(key) != null || getMetadataForPage(key) != null) {
+                            completed++
+                            continue
+                        }
+                    }
+
+                    val (bytes, sha) = src.loadPageBytesWithHash(i)
+                    if (bytes.isEmpty()) {
+                        failed++
+                        failedPagesByChapter.getOrPut(chapterId) { ConcurrentHashMap.newKeySet() }.add(i)
+                        lastError = "Page ${i + 1} image failed to load"
+                        val p = ChapterTranslationProgress(chapterId, mangaId, completed, failed, total, i, AndroidTranslationStage.FAILED, true, false, true, 0L, lastError)
+                        updateChapterProgress(chapterId, p)
+                        onProgress(p)
+                        continue
+                    }
+
+                    val key = src.pageStableKey(i)
+                    val res = translatePage(
+                        mangaId = mangaId,
+                        chapter = chapter,
+                        pageIndex = i,
+                        pageKey = key,
+                        imageBytes = bytes,
+                        contentSha256 = sha,
+                        sourceLangHint = sourceLangHint,
+                        readingDirection = effectiveDir,
+                        chapterContext = contextLines.toList(),
+                        forceReprocess = retryFailedOnly && i in retrySet
+                    )
+                    res.onSuccess { st ->
+                        completed++
+                        failedPagesByChapter[chapterId]?.remove(i)
+                        st.metadata?.regions?.takeLast(4)?.forEach { r ->
+                            if (r.sourceText.isNotBlank()) {
+                                if (contextLines.size >= 6) contextLines.removeFirst()
+                                contextLines.addLast(r.sourceText)
+                            }
+                        }
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        failed++
+                        failedPagesByChapter.getOrPut(chapterId) { ConcurrentHashMap.newKeySet() }.add(i)
+                        lastError = "p.${i + 1}: ${err.message ?: "error"}"
+                    }
+
+                    val lastMs = res.getOrNull()?.metadata?.processingMs ?: 0L
+                    val p = ChapterTranslationProgress(
+                        chapterId = chapterId,
+                        mangaId = mangaId,
+                        completedPages = completed,
+                        failedPages = failed,
+                        totalPages = total,
+                        currentPageIndex = i,
+                        currentStage = if (res.isSuccess) AndroidTranslationStage.COMPLETED else AndroidTranslationStage.FAILED,
+                        isRunning = true,
+                        isPaused = false,
+                        isBackgroundWorker = true,
+                        lastPageMs = lastMs,
+                        lastError = lastError
+                    )
+                    updateChapterProgress(chapterId, p)
+                    onProgress(p)
+                }
+
+                val doneProg = ChapterTranslationProgress(
+                    chapterId = chapterId,
+                    mangaId = mangaId,
+                    completedPages = completed,
+                    failedPages = failed,
+                    totalPages = total,
+                    currentPageIndex = (total - 1).coerceAtLeast(0),
+                    currentStage = if (failed == 0) AndroidTranslationStage.COMPLETED else AndroidTranslationStage.FAILED,
+                    isRunning = false,
+                    isPaused = false,
+                    isBackgroundWorker = true,
+                    lastError = lastError
+                )
+                updateChapterProgress(chapterId, doneProg)
+                completed > 0
+            } finally {
+                if (db.settings.value.translationProfile == AndroidAiPerformanceProfile.BATTERY_SAVER) {
+                    releaseIdleMemory()
+                }
+            }
+        }
+    }
+
+    // ==================== CACHE MANAGEMENT ====================
+
+    fun totalCacheBytes(): Long =
+        cacheRoot.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    fun deleteChapterTranslation(chapterId: Long) {
+        cancelChapterTranslation(chapterId)
+        db.deleteTranslatedChapterRecords(chapterId)
+        _pageStates.value = _pageStates.value.filterValues { it.metadata?.chapterId != chapterId }
+        _chapterProgress.value = _chapterProgress.value - chapterId
+        _completionEpoch.value = epochCounter.incrementAndGet()
+    }
+
+    suspend fun clearAllTranslationCache() = withContext(Dispatchers.IO) {
+        db.clearTranslatedPageRecords()
+        cacheRoot.deleteRecursively()
+        cacheRoot.mkdirs()
+        _pageStates.value = emptyMap()
+        _completionEpoch.value = epochCounter.incrementAndGet()
+    }
+
+    // ==================== HELPERS ====================
+
+    private fun failPage(
+        pageKey: String,
+        stage: AndroidTranslationStage,
+        message: String,
+        partialRegions: List<TranslatedTextRegion> = emptyList()
+    ): Result<PageTranslationUiState> {
+        val failure = TranslationStageFailure(stage, message, partialRegions)
+        val st = PageTranslationUiState(
+            pageKey = pageKey,
+            stage = AndroidTranslationStage.FAILED,
+            isRunning = false,
+            statusDetail = message,
+            error = failure
+        )
+        updatePageState(pageKey, st)
+        return Result.failure(IllegalStateException("${stage.label}: $message"))
+    }
+
+    private fun persistDbRecord(
+        pageKey: String,
+        meta: PageTranslationMetadata,
+        renderedFile: File?,
+        inpaintFile: File?,
+        metaFile: File
+    ) {
+        db.saveTranslatedPageRecord(
+            AndroidTranslatedPageRecord(
+                id = sha256Short("${pageKey}|${meta.contentSha256}"),
+                pageKey = pageKey,
+                mangaId = meta.mangaId,
+                chapterId = meta.chapterId,
+                pageIndex = meta.pageIndex,
+                contentSha256 = meta.contentSha256,
+                detectedLanguage = meta.detectedLanguage,
+                targetLanguage = meta.targetLanguage,
+                ocrModelId = meta.ocrModelId,
+                translationProviderId = meta.translationProviderId,
+                inpaintModelId = meta.inpaintModelId,
+                inpaintingApplied = meta.inpaintingApplied,
+                translatedPath = renderedFile?.absolutePath.orEmpty(),
+                inpaintedPath = inpaintFile?.absolutePath.orEmpty(),
+                metadataJsonPath = metaFile.absolutePath,
+                blockCount = meta.regions.size,
+                processingMs = meta.processingMs,
+                createdAt = meta.createdAt
+            )
+        )
+    }
+
+    private fun pageCacheDir(id: TranslationTaskIdentity): File =
+        File(cacheRoot, "pages/${sha256Short(id.finalConfigKey())}/${sha256Short(id.pageKey())}")
+
+    private fun stageOcrDir(id: TranslationTaskIdentity): File =
+        File(cacheRoot, "stages_ocr/${sha256Short(id.ocrKey())}/${sha256Short(id.pageKey())}")
+
+    private fun stageInpaintDir(id: TranslationTaskIdentity): File =
+        File(cacheRoot, "stages_inpaint/${sha256Short(id.inpaintKey())}/${sha256Short(id.pageKey())}")
+
+    private fun savePngAtomically(bmp: Bitmap, dest: File) {
+        dest.parentFile?.mkdirs()
+        val tmp = File(dest.parentFile, "${dest.name}.tmp")
+        FileOutputStream(tmp).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+        if (dest.exists()) dest.delete()
+        tmp.renameTo(dest)
+    }
+
+    private fun decodeBoundedBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > maxDim) sample *= 2
+        return BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+        )
+    }
+
+    private fun sha256Short(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
+
+    companion object {
+        @Volatile
+        private var instance: MangaTranslationManager? = null
+
+        fun getInstance(context: Context): MangaTranslationManager {
+            val appCtx = context.applicationContext
+            return instance ?: synchronized(this) {
+                instance ?: MangaTranslationManager(appCtx, KotatsuAndroidDatabase.getInstance(appCtx)).also {
+                    instance = it
+                }
+            }
+        }
+    }
+}

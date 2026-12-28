@@ -36,6 +36,9 @@ internal fun TrackersScreen(
     var syncStatusMessage by remember { mutableStateOf<String?>(null) }
     var syncErrorMessage by remember { mutableStateOf<String?>(null) }
     var isSyncing by remember { mutableStateOf(false) }
+    var showSyncTargetPrompt by remember { mutableStateOf(false) }
+    val pairedDevices = remember(appSettings) { userStore.getPairedDevices().filter { !it.isRevoked } }
+    val peerName = pairedDevices.firstOrNull()?.deviceName ?: "Paired Mobile"
 
     val favById = remember(favoritesList) { favoritesList.associateBy { it.id } }
     val histById = remember(historyList) { historyList.associateBy { it.manga.id } }
@@ -45,6 +48,58 @@ internal fun TrackersScreen(
             if (bindings.isEmpty()) return@mapNotNull null
             val manga = favById[mangaId] ?: histById[mangaId]?.manga ?: return@mapNotNull null
             Triple(manga, histById[mangaId], bindings)
+        }
+    }
+
+    fun runAllSyncNow() {
+        scope.launch {
+            isSyncing = true
+            syncStatusMessage = null
+            syncErrorMessage = null
+            var successCount = 0
+            val errors = mutableListOf<String>()
+            trackedEntries.forEach { (manga, hist, bindings) ->
+                val chNum = hist?.lastChapterNumber?.toInt() ?: 0
+                bindings.forEach { binding ->
+                    val hasToken = when (binding.trackerId) {
+                        "ANILIST" -> appSettings.anilistAccessToken.isNotBlank()
+                        "MANGABAKA" -> appSettings.mangabakaAccessToken.isNotBlank()
+                        "MAL" -> appSettings.malAccessToken.isNotBlank()
+                        "KITSU" -> appSettings.kitsuAccessToken.isNotBlank()
+                        "MANGAUPDATES" -> appSettings.mangaUpdatesSessionToken.isNotBlank()
+                        else -> false
+                    }
+                    if (!hasToken) {
+                        errors.add("${manga.title} (${binding.trackerId}): Not logged in")
+                    } else {
+                        TrackerSyncService.updateProgress(
+                            binding = binding,
+                            chapterNumber = maxOf(chNum, binding.lastSyncedChapter),
+                            appSettings = appSettings,
+                            onSaveSettings = onSettingsChanged
+                        ).onSuccess { updatedBinding ->
+                            userStore.saveTrackedBinding(manga.id, updatedBinding)
+                            successCount++
+                        }.onFailure { err ->
+                            errors.add("${manga.title} (${binding.trackerId}): ${err.message}")
+                        }
+                    }
+                }
+            }
+            if (appSettings.kotatsuSyncEnabled && appSettings.kotatsuSyncToken.isNotBlank() && appSettings.syncTargetMode != "LOCAL_ONLY") {
+                KotatsuSyncClient.syncAll(appSettings, userStore, onSettingsChanged).onSuccess { sum ->
+                    syncStatusMessage = "Synced $successCount tracker(s) + Kotatsu Cloud (${sum.favoritesSynced} favs, ${sum.historySynced} history)."
+                }.onFailure { err ->
+                    errors.add("Kotatsu Sync: ${err.message}")
+                }
+            }
+            bindingsMap = userStore.getAllTrackedBindings()
+            if (errors.isNotEmpty()) {
+                syncErrorMessage = "Synced $successCount item(s), ${errors.size} failed: ${errors.first()}"
+            } else if (syncStatusMessage == null) {
+                syncStatusMessage = "Successfully synced $successCount tracker binding(s)."
+            }
+            isSyncing = false
         }
     }
 
@@ -69,49 +124,14 @@ internal fun TrackersScreen(
                     Text("Configure Accounts")
                 }
                 Button(
-                    enabled = !isSyncing && trackedEntries.isNotEmpty(),
+                    enabled = !isSyncing && (trackedEntries.isNotEmpty() || (appSettings.kotatsuSyncEnabled && appSettings.kotatsuSyncToken.isNotBlank())),
                     onClick = {
-                        scope.launch {
-                            isSyncing = true
-                            syncStatusMessage = null
-                            syncErrorMessage = null
-                            var successCount = 0
-                            val errors = mutableListOf<String>()
-                            trackedEntries.forEach { (manga, hist, bindings) ->
-                                val chNum = hist?.lastChapterNumber?.toInt() ?: 0
-                                bindings.forEach { binding ->
-                                    val hasToken = when (binding.trackerId) {
-                                        "ANILIST" -> appSettings.anilistAccessToken.isNotBlank()
-                                        "MANGABAKA" -> appSettings.mangabakaAccessToken.isNotBlank()
-                                        "MAL" -> appSettings.malAccessToken.isNotBlank()
-                                        "KITSU" -> appSettings.kitsuAccessToken.isNotBlank()
-                                        "MANGAUPDATES" -> appSettings.mangaUpdatesSessionToken.isNotBlank()
-                                        else -> false
-                                    }
-                                    if (!hasToken) {
-                                        errors.add("${manga.title} (${binding.trackerId}): Not logged in")
-                                    } else {
-                                        TrackerSyncService.updateProgress(
-                                            binding = binding,
-                                            chapterNumber = maxOf(chNum, binding.lastSyncedChapter),
-                                            appSettings = appSettings,
-                                            onSaveSettings = onSettingsChanged
-                                        ).onSuccess { updatedBinding ->
-                                            userStore.saveTrackedBinding(manga.id, updatedBinding)
-                                            successCount++
-                                        }.onFailure { err ->
-                                            errors.add("${manga.title} (${binding.trackerId}): ${err.message}")
-                                        }
-                                    }
-                                }
+                        when (appSettings.syncTargetMode) {
+                            "LOCAL_ONLY" -> {
+                                syncStatusMessage = "Saved on ${appSettings.companionDeviceName.ifBlank { "this PC" }} only (Sync Target: Local Only)."
                             }
-                            bindingsMap = userStore.getAllTrackedBindings()
-                            if (errors.isNotEmpty()) {
-                                syncErrorMessage = "Synced $successCount item(s), ${errors.size} failed: ${errors.first()}"
-                            } else {
-                                syncStatusMessage = "Successfully synced $successCount tracker binding(s)."
-                            }
-                            isSyncing = false
+                            "PEER_DEVICE" -> runAllSyncNow()
+                            else -> showSyncTargetPrompt = true
                         }
                     },
                     shape = RoundedCornerShape(8.dp)
@@ -190,6 +210,38 @@ internal fun TrackersScreen(
             Spacer(Modifier.height(10.dp))
             Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(8.dp)) {
                 Text(it, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.fillMaxWidth().padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Sync Target:", style = MaterialTheme.typography.labelLarge)
+                listOf(
+                    "ASK" to "Ask Each Time",
+                    "PEER_DEVICE" to "Sync to $peerName & Cloud",
+                    "LOCAL_ONLY" to "This PC Only"
+                ).forEach { (k, lbl) ->
+                    FilterChip(
+                        selected = appSettings.syncTargetMode == k,
+                        onClick = { onSettingsChanged(appSettings.copy(syncTargetMode = k)) },
+                        label = { Text(lbl) }
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                Text("Auto-Sync", style = MaterialTheme.typography.labelMedium)
+                Switch(
+                    checked = appSettings.autoSyncPairedDevice,
+                    onCheckedChange = { onSettingsChanged(appSettings.copy(autoSyncPairedDevice = it)) }
+                )
             }
         }
 
@@ -305,6 +357,37 @@ internal fun TrackersScreen(
                 }
             }
         }
+    }
+
+    if (showSyncTargetPrompt) {
+        var rememberTarget by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showSyncTargetPrompt = false },
+            title = { Text("Choose Sync Target") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Sync your trackers, cloud account & encrypted bundle with \"$peerName\" / Cloud, or save changes on \"${appSettings.companionDeviceName.ifBlank { "this PC" }}\" only?")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = rememberTarget, onCheckedChange = { rememberTarget = it })
+                        Text("Remember choice in Settings", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    if (rememberTarget) onSettingsChanged(appSettings.copy(syncTargetMode = "PEER_DEVICE"))
+                    showSyncTargetPrompt = false
+                    runAllSyncNow()
+                }) { Text("Sync to $peerName & Cloud") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    if (rememberTarget) onSettingsChanged(appSettings.copy(syncTargetMode = "LOCAL_ONLY"))
+                    showSyncTargetPrompt = false
+                    syncStatusMessage = "Saved on ${appSettings.companionDeviceName.ifBlank { "this PC" }} only."
+                }) { Text("Save on PC Only") }
+            }
+        )
     }
 }
 

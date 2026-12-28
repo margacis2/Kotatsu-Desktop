@@ -39,6 +39,14 @@ class AndroidNetworkStack(
     private val hostLocks = ConcurrentHashMap<String, Any>()
     private val pinnedClients = ConcurrentHashMap<String, OkHttpClient>()
 
+    /**
+     * Optional hook wired by AndroidMangaRepository so image requests (Coil covers, reader pages,
+     * and downloads) apply parser.getRequestHeaders() and parser.intercept() without creating a
+     * circular Gradle dependency or recursion through [okHttpClient].
+     */
+    @Volatile
+    var imageRequestHook: ((Interceptor.Chain) -> Response)? = null
+
     private val bootstrapClient = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(6, TimeUnit.SECONDS)
@@ -186,6 +194,41 @@ class AndroidNetworkStack(
         }
         .build()
 
+    val imageHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(okHttpClient.connectionPool)
+        .dispatcher(okHttpClient.dispatcher)
+        .cookieJar(cookieJar)
+        .dns(smartDns)
+        .proxySelector(dynamicProxySelector)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            val hook = imageRequestHook
+            var response = if (hook != null) {
+                hook(chain)
+            } else {
+                val original = chain.request()
+                val s = db.settings.value
+                val host = original.url.host.lowercase()
+                val b = original.newBuilder()
+                if (original.header("User-Agent") == null) b.header("User-Agent", clearedUaByHost[host] ?: s.customUserAgent)
+                if (original.header("Referer") == null) b.header("Referer", "${original.url.scheme}://$host/")
+                chain.proceed(b.build())
+            }
+            val s = db.settings.value
+            if (s.flareSolverrEnabled && isCloudflareChallenge(response)) {
+                val reqUrl = chain.request().url
+                val solved = solveWithFlareSolverr(reqUrl, s.flareSolverrUrl)
+                if (solved) {
+                    response.close()
+                    response = if (hook != null) hook(chain) else chain.proceed(chain.request())
+                }
+            }
+            response
+        }
+        .build()
+
     fun buildCoilImageLoader(): ImageLoader {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val mi = ActivityManager.MemoryInfo()
@@ -197,7 +240,7 @@ class AndroidNetworkStack(
         val cacheDir = File(context.cacheDir, "kotatsu_image_cache").apply { mkdirs() }
         return ImageLoader.Builder(context.applicationContext)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { okHttpClient }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { imageHttpClient }))
             }
             .memoryCache {
                 MemoryCache.Builder()

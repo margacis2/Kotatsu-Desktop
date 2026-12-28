@@ -47,7 +47,7 @@ internal fun SourcesScreen(
     var isBatchChecking by remember { mutableStateOf(false) }
     var showBulkMigrateDialog by remember { mutableStateOf(false) }
 
-    val allSources = remember(languageFilter, appSettings.hideNsfw) {
+    val allSources = remember(languageFilter, appSettings.hideNsfw, appSettings.installedParserVersion) {
         service.getFilteredSources(language = languageFilter, hideNsfw = appSettings.hideNsfw)
     }
 
@@ -186,7 +186,7 @@ internal fun SourcesScreen(
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
                                 }
-                                if (source.contentType.name == "HENTAI") {
+                                if (service.isNsfwSource(source)) {
                                     Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(4.dp)) {
                                         Text("NSFW", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
                                     }

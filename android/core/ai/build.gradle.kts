@@ -2,6 +2,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.androidLibrary)
+    alias(libs.plugins.kotlinSerialization)
 }
 
 android {
@@ -30,6 +31,8 @@ dependencies {
     api(project(":companionCore"))
     api(project(":android:core:common"))
     implementation(project(":android:core:database"))
+    implementation(project(":android:core:network"))
+    implementation(project(":android:core:sync"))
 
     implementation(libs.okhttp)
     implementation(libs.onnxruntime.android)
@@ -39,4 +42,5 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.testJunit)
+    testImplementation(libs.kotlinx.coroutinesTest)
 }

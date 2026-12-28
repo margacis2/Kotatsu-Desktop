@@ -9,7 +9,9 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,6 +26,8 @@ import com.kishore.kotatsu.android.core.common.AndroidMangaEntity
 import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.kishore.kotatsu.android.core.design.*
 import com.kishore.kotatsu.android.core.parser.AndroidMangaRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.koitharu.kotatsu.parsers.DirectParsersAccess
 import org.koitharu.kotatsu.parsers.InternalParsersApi
@@ -51,6 +55,7 @@ private enum class SourceQuickCategory(val label: String) {
     MANHWA("Manhwa"),
     MANHUA("Manhua"),
     COMICS("Comics"),
+    NSFW("NSFW / 18+"),
     ENABLED("Enabled")
 }
 
@@ -67,16 +72,18 @@ fun DiscoveryScreen(
     val healthMap by mangaRepo.healthRecords.collectAsState()
 
     val availableLanguages = remember(settings.hideNsfw) {
-        mangaRepo.getAvailableLanguages(hideNsfw = settings.hideNsfw)
+        runCatching { mangaRepo.getAvailableLanguages(hideNsfw = settings.hideNsfw) }.getOrDefault(emptyList())
     }
     val selectedLangs = settings.selectedBrowseLanguages
 
     val allCatalogSources = remember(selectedLangs, settings.hideNsfw) {
-        mangaRepo.getCatalogSources(
-            selectedLanguages = selectedLangs,
-            hideNsfw = settings.hideNsfw,
-            includeDisabled = true
-        )
+        runCatching {
+            mangaRepo.getCatalogSources(
+                selectedLanguages = selectedLangs,
+                hideNsfw = settings.hideNsfw,
+                includeDisabled = true
+            )
+        }.getOrDefault(emptyList())
     }
     val enabledCatalogSources = remember(allCatalogSources, settings.disabledSourceNames) {
         allCatalogSources.filter { it.name !in settings.disabledSourceNames }
@@ -85,13 +92,25 @@ fun DiscoveryScreen(
     var browseTab by remember { mutableIntStateOf(0) } // 0 = Catalog, 1 = Sources Directory
     var selectedSource by remember {
         mutableStateOf(
-            enabledCatalogSources.firstOrNull { it.name == settings.recentSourceNames.firstOrNull() }
-                ?: enabledCatalogSources.firstOrNull()
-                ?: mangaRepo.getDefaultBrowseSource()
+            runCatching {
+                enabledCatalogSources.firstOrNull { it.name == settings.recentSourceNames.firstOrNull() }
+                    ?: enabledCatalogSources.firstOrNull()
+                    ?: allCatalogSources.firstOrNull()
+                    ?: mangaRepo.getDefaultBrowseSource()
+            }.getOrElse { MangaParserSource.MANGATOWN }
         )
     }
+    // Keep selectedSource valid whenever language/disabled filters change
+    LaunchedEffect(enabledCatalogSources, allCatalogSources) {
+        if (allCatalogSources.isNotEmpty() && selectedSource !in enabledCatalogSources && selectedSource !in allCatalogSources) {
+            selectedSource = enabledCatalogSources.firstOrNull() ?: allCatalogSources.first()
+        }
+    }
     var sortOrders by remember(selectedSource) {
-        mutableStateOf(mangaRepo.getAvailableSortOrders(selectedSource))
+        mutableStateOf(
+            runCatching { mangaRepo.getAvailableSortOrders(selectedSource) }
+                .getOrElse { listOf(SortOrder.POPULARITY, SortOrder.UPDATED) }
+        )
     }
     var selectedSort by remember(selectedSource) {
         mutableStateOf(
@@ -105,37 +124,82 @@ fun DiscoveryScreen(
     var items by remember { mutableStateOf<List<Manga>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var activeLoadJob by remember { mutableStateOf<Job?>(null) }
 
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
+    var showNsfwUnlockDialog by remember { mutableStateOf(false) }
     var sourceQuery by remember { mutableStateOf("") }
     var quickCat by remember { mutableStateOf(SourceQuickCategory.ALL) }
     var sourceSort by remember { mutableStateOf(SourceSortMode.RECOMMENDED) }
 
+    fun resetAllBrowseFilters() {
+        selectedTags = emptySet()
+        sourceQuery = ""
+        quickCat = SourceQuickCategory.ALL
+        sourceSort = SourceSortMode.RECOMMENDED
+        errorMsg = null
+        if (settings.selectedBrowseLanguages.isNotEmpty()) {
+            db.updateSettings(settings.copy(selectedBrowseLanguages = emptySet()))
+        }
+        val fallback = runCatching { mangaRepo.getDefaultBrowseSource() }.getOrElse { MangaParserSource.MANGATOWN }
+        selectedSource = fallback
+        selectedSort = SortOrder.POPULARITY
+    }
+
     fun loadPage(offset: Int, append: Boolean) {
-        scope.launch {
+        activeLoadJob?.cancel()
+        val src = selectedSource
+        val sort = selectedSort
+        val tagsSnapshot = selectedTags.toSet()
+        activeLoadJob = scope.launch {
             isLoading = true
             errorMsg = null
-            val res = mangaRepo.browseManga(
-                source = selectedSource,
-                offset = offset,
-                sortOrder = selectedSort,
-                filter = MangaListFilter(tags = selectedTags)
-            )
-            if (res.sourceError != null) {
-                errorMsg = "${selectedSource.title}: ${res.sourceError}"
+            try {
+                val res = mangaRepo.browseManga(
+                    source = src,
+                    offset = offset,
+                    sortOrder = sort,
+                    filter = MangaListFilter(tags = tagsSnapshot)
+                )
+                if (res.sourceError != null) {
+                    errorMsg = "${src.title}: ${res.sourceError}"
+                    if (!append) items = emptyList()
+                } else {
+                    val combined = if (append) items + res.items else res.items
+                    items = combined.distinctBy { it.id }
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                errorMsg = "${src.title}: ${t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName}"
                 if (!append) items = emptyList()
-            } else {
-                items = if (append) (items + res.items).distinctBy { it.id } else res.items
+            } finally {
+                isLoading = false
             }
-            isLoading = false
         }
     }
 
-    LaunchedEffect(selectedSource, selectedSort, selectedTags) {
+    LaunchedEffect(selectedSource, selectedSort, selectedTags, browseTab) {
         if (browseTab == 0) {
+            val src = selectedSource
+            val orders = runCatching { mangaRepo.getAvailableSortOrdersSafe(src) }
+                .getOrElse { listOf(SortOrder.POPULARITY, SortOrder.UPDATED) }
+            sortOrders = orders
+            if (selectedSort !in orders && orders.isNotEmpty()) {
+                selectedSort = orders.firstOrNull { it == SortOrder.POPULARITY } ?: orders.first()
+            }
             loadPage(offset = 0, append = false)
-            mangaRepo.getFilterOptions(selectedSource).onSuccess { filterOptions = it }
+            mangaRepo.getFilterOptions(src)
+                .onSuccess { opts ->
+                    val safeTags = opts.availableTags
+                        .filter { it.title.isNotBlank() || it.key.isNotBlank() }
+                        .distinctBy { "${it.key}|${it.title}" }
+                        .toSet()
+                    filterOptions = opts.copy(availableTags = safeTags)
+                }
+                .onFailure {
+                    filterOptions = MangaListFilterOptions()
+                }
         }
     }
 
@@ -169,6 +233,15 @@ fun DiscoveryScreen(
                     }
                 },
                 actions = {
+                    if (settings.showBrowseIncognitoButton) {
+                        IconButton(onClick = { db.updateSettings(settings.copy(incognitoMode = !settings.incognitoMode)) }) {
+                            Icon(
+                                imageVector = if (settings.incognitoMode) AppIcons.VisibilityOff else AppIcons.Visibility,
+                                contentDescription = if (settings.incognitoMode) "Incognito On (Tap to turn off)" else "Incognito Off (Tap to turn on)",
+                                tint = if (settings.incognitoMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                     TextButton(onClick = { showLanguageDialog = true }) {
                         Text(
                             if (selectedLangs.isEmpty()) "Lang: All" else "Lang (${selectedLangs.size})",
@@ -249,16 +322,24 @@ fun DiscoveryScreen(
                 }
 
                 if (selectedTags.isNotEmpty()) {
+                    val tagList = remember(selectedTags) { selectedTags.toList() }
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(selectedTags.toList(), key = { it.key }) { tag ->
+                        itemsIndexed(tagList, key = { idx, tag -> "sel_${tag.key}_${tag.title}_$idx" }) { _, tag ->
                             InputChip(
                                 selected = true,
                                 onClick = { selectedTags = selectedTags - tag },
-                                label = { Text(tag.title) },
+                                label = { Text(tag.title.ifBlank { tag.key }) },
                                 trailingIcon = { Icon(AppIcons.Close, null, Modifier.size(14.dp)) }
+                            )
+                        }
+                        item {
+                            InputChip(
+                                selected = false,
+                                onClick = { selectedTags = emptySet() },
+                                label = { Text("Clear Tags") }
                             )
                         }
                     }
@@ -285,12 +366,22 @@ fun DiscoveryScreen(
                         }
                         errorMsg != null && items.isEmpty() -> {
                             Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                                StatePlaceholderCard(
-                                    title = "Source Load Failed",
-                                    subtitle = errorMsg.orEmpty(),
-                                    actionLabel = "Retry ${selectedSource.title}",
-                                    onAction = { loadPage(0, append = false) }
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    StatePlaceholderCard(
+                                        title = "Source Load Failed",
+                                        subtitle = errorMsg.orEmpty(),
+                                        actionLabel = "Retry ${selectedSource.title}",
+                                        onAction = { loadPage(0, append = false) }
+                                    )
+                                    if (selectedTags.isNotEmpty() || selectedLangs.isNotEmpty()) {
+                                        OutlinedButton(onClick = { resetAllBrowseFilters() }) {
+                                            Text("Reset Filters & Switch Default")
+                                        }
+                                    }
+                                }
                             }
                         }
                         items.isEmpty() -> {
@@ -298,12 +389,16 @@ fun DiscoveryScreen(
                                 StatePlaceholderCard(
                                     title = "No Manga Found",
                                     subtitle = "Try clearing active genre filters or switching to another source.",
-                                    actionLabel = "Browse Sources",
-                                    onAction = { browseTab = 1 }
+                                    actionLabel = if (selectedTags.isNotEmpty() || selectedLangs.isNotEmpty()) "Reset Filters" else "Browse Sources",
+                                    onAction = {
+                                        if (selectedTags.isNotEmpty() || selectedLangs.isNotEmpty()) resetAllBrowseFilters()
+                                        else browseTab = 1
+                                    }
                                 )
                             }
                         }
                         else -> {
+                            val safeGridItems = remember(items) { items.distinctBy { it.id } }
                             LazyVerticalGrid(
                                 columns = GridCells.Adaptive(if (isTablet) 138.dp else 112.dp),
                                 contentPadding = PaddingValues(12.dp),
@@ -311,17 +406,21 @@ fun DiscoveryScreen(
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier.fillMaxSize()
                             ) {
-                                items(items, key = { it.id }) { m ->
+                                itemsIndexed(safeGridItems, key = { idx, m -> "${selectedSource.name}_${m.id}_$idx" }) { _, m ->
                                     Column(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
                                         EditorialCard(
                                             onClick = {
-                                                val existing = db.mangaList.value.firstOrNull { it.mangaId == m.id }
-                                                val entity = mangaRepo.toAndroidMangaEntity(m, existing)
-                                                db.upsertManga(entity)
-                                                onOpenMangaDetails(entity)
+                                                runCatching {
+                                                    val existing = db.mangaList.value.firstOrNull { it.mangaId == m.id }
+                                                    val entity = mangaRepo.toAndroidMangaEntity(m, existing)
+                                                    db.upsertManga(entity)
+                                                    onOpenMangaDetails(entity)
+                                                }.onFailure { err ->
+                                                    errorMsg = "Unable to open manga: ${err.message ?: err.javaClass.simpleName}"
+                                                }
                                             },
                                             cornerRadius = 12.dp
                                         ) {
@@ -382,6 +481,7 @@ fun DiscoveryScreen(
                             SourceQuickCategory.MANHWA -> src.contentType == ContentType.MANHWA
                             SourceQuickCategory.MANHUA -> src.contentType == ContentType.MANHUA
                             SourceQuickCategory.COMICS -> src.contentType == ContentType.COMICS
+                            SourceQuickCategory.NSFW -> mangaRepo.isNsfwSource(src)
                             SourceQuickCategory.ENABLED -> src.name !in settings.disabledSourceNames
                         }
                         val queryOk = q.isBlank() ||
@@ -416,7 +516,13 @@ fun DiscoveryScreen(
                         items(SourceQuickCategory.entries) { cat ->
                             FilterChip(
                                 selected = quickCat == cat,
-                                onClick = { quickCat = cat },
+                                onClick = {
+                                    if (cat == SourceQuickCategory.NSFW && settings.hideNsfw) {
+                                        showNsfwUnlockDialog = true
+                                    } else {
+                                        quickCat = cat
+                                    }
+                                },
                                 label = { Text(cat.label) }
                             )
                         }
@@ -450,7 +556,7 @@ fun DiscoveryScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(displayedSources, key = { it.name }) { src ->
+                            itemsIndexed(displayedSources, key = { idx, src -> "${src.name}_$idx" }) { _, src ->
                                 val isDisabled = src.name in settings.disabledSourceNames
                                 val isFav = src.name in settings.favoriteSourceNames
                                 val isSelected = src == selectedSource
@@ -460,7 +566,7 @@ fun DiscoveryScreen(
                                         Color(0xFFE05A47), Color(0xFF3E8EF7), Color(0xFF2AA876),
                                         Color(0xFF8B5CF6), Color(0xFFD97706), Color(0xFFEC4899)
                                     )
-                                    palette[(src.name.hashCode().absoluteValue) % palette.size]
+                                    palette[Math.floorMod(src.name.hashCode(), palette.size)]
                                 }
 
                                 EditorialCard(
@@ -473,13 +579,13 @@ fun DiscoveryScreen(
                                     }
                                 ) {
                                     Row(
-                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(42.dp)
+                                                .size(38.dp)
                                                 .clip(RoundedCornerShape(10.dp))
                                                 .background(hueColor.copy(alpha = 0.2f)),
                                             contentAlignment = Alignment.Center
@@ -491,12 +597,28 @@ fun DiscoveryScreen(
                                                 color = hueColor
                                             )
                                         }
-                                        Column(Modifier.weight(1f)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                src.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
                                                 Text(
-                                                    src.title,
-                                                    style = MaterialTheme.typography.titleSmall,
-                                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                                                    buildString {
+                                                        append(src.contentType.name)
+                                                        append(" • ${src.locale.uppercase().ifBlank { "MULTI" }}")
+                                                        if (h != null && h.lastLatencyMs > 0) append(" • ${h.lastLatencyMs}ms")
+                                                        if ((h?.consecutiveFailures ?: 0) > 0) append(" • Error")
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if ((h?.consecutiveFailures ?: 0) > 0) MaterialTheme.colorScheme.error
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f, fill = false)
@@ -504,30 +626,30 @@ fun DiscoveryScreen(
                                                 if (isSelected) {
                                                     Badge { Text("Active") }
                                                 }
+                                                if (mangaRepo.isNsfwSource(src)) {
+                                                    Badge(
+                                                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                                                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                                    ) { Text("18+") }
+                                                }
                                             }
-                                            Text(
-                                                buildString {
-                                                    append(src.contentType.name)
-                                                    append(" • ${src.locale.uppercase().ifBlank { "MULTI" }}")
-                                                    if (h != null && h.lastLatencyMs > 0) append(" • ${h.lastLatencyMs}ms")
-                                                    if ((h?.consecutiveFailures ?: 0) > 0) append(" • Error")
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = if ((h?.consecutiveFailures ?: 0) > 0) MaterialTheme.colorScheme.error
-                                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
                                         }
-                                        IconButton(onClick = { mangaRepo.toggleFavoriteSource(src.name) }) {
+                                        IconButton(
+                                            onClick = { mangaRepo.toggleFavoriteSource(src.name) },
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
                                             Text(
                                                 if (isFav) "★" else "☆",
                                                 style = MaterialTheme.typography.titleMedium,
                                                 color = if (isFav) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
-                                        TextButton(onClick = { scope.launch { mangaRepo.testSourceHealth(src) } }) {
-                                            Text("Test")
+                                        TextButton(
+                                            onClick = { scope.launch { mangaRepo.testSourceHealth(src) } },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 32.dp)
+                                        ) {
+                                            Text("Test", maxLines = 1, softWrap = false)
                                         }
                                         Switch(
                                             checked = !isDisabled,
@@ -580,7 +702,7 @@ fun DiscoveryScreen(
                         }
                     }
                     LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
-                        items(matchingLangs, key = { it.code }) { lang ->
+                        itemsIndexed(matchingLangs, key = { idx, lang -> "${lang.code}_$idx" }) { _, lang ->
                             val checked = lang.code in draftLangs
                             Row(
                                 modifier = Modifier
@@ -619,10 +741,43 @@ fun DiscoveryScreen(
         )
     }
 
+    if (showNsfwUnlockDialog) {
+        AlertDialog(
+            onDismissRequest = { showNsfwUnlockDialog = false },
+            title = { Text("NSFW / 18+ Sources Hidden") },
+            text = {
+                Text(
+                    "Adult manga, doujinshi, and hentai sources are hidden by default. " +
+                        "Enable NSFW sources now? You can turn Hide NSFW back on anytime in Settings."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    db.updateSettings(settings.copy(hideNsfw = false))
+                    quickCat = SourceQuickCategory.NSFW
+                    showNsfwUnlockDialog = false
+                }) { Text("Show NSFW Sources") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNsfwUnlockDialog = false }) { Text("Keep Hidden") }
+            }
+        )
+    }
+
     if (showFilterSheet) {
-        ModalBottomSheet(onDismissRequest = { showFilterSheet = false }) {
+        val filterSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val safeTagsList = remember(filterOptions.availableTags) {
+            filterOptions.availableTags
+                .filter { it.title.isNotBlank() || it.key.isNotBlank() }
+                .distinctBy { "${it.key}|${it.title}" }
+                .sortedBy { it.title.lowercase() }
+        }
+        ModalBottomSheet(onDismissRequest = { showFilterSheet = false }, sheetState = filterSheetState) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
@@ -630,10 +785,10 @@ fun DiscoveryScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Genres & Tags (${filterOptions.availableTags.size})", style = MaterialTheme.typography.titleMedium)
+                    Text("Genres & Tags (${safeTagsList.size})", style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { selectedTags = emptySet() }) { Text("Clear") }
                 }
-                if (filterOptions.availableTags.isEmpty()) {
+                if (safeTagsList.isEmpty()) {
                     Text(
                         "No genre tags reported by ${selectedSource.title}.",
                         style = MaterialTheme.typography.bodySmall,
@@ -644,14 +799,19 @@ fun DiscoveryScreen(
                         modifier = Modifier.heightIn(max = 360.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        items(filterOptions.availableTags.toList(), key = { it.key }) { tag ->
+                        itemsIndexed(safeTagsList, key = { idx, tag -> "opt_${tag.key}_${tag.title}_$idx" }) { _, tag ->
                             val picked = tag in selectedTags
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedTags = if (picked) selectedTags - tag else selectedTags + tag
+                                    }
+                                    .padding(vertical = 2.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(tag.title, style = MaterialTheme.typography.bodyMedium)
+                                Text(tag.title.ifBlank { tag.key }, style = MaterialTheme.typography.bodyMedium)
                                 Checkbox(
                                     checked = picked,
                                     onCheckedChange = { on ->

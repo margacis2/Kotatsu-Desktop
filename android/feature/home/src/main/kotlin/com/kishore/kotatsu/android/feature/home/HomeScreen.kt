@@ -112,8 +112,8 @@ fun HomeScreen(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        "Kotatsu-Redo",
-                        style = MaterialTheme.typography.headlineMedium,
+                        "Kotatsu-Redo (Fork)",
+                        style = MaterialTheme.typography.titleLarge,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -429,8 +429,9 @@ fun HomeScreen(
                 }
             }
             item {
+                val safePopular = remember(popularPreview) { popularPreview.distinctBy { it.id } }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(popularPreview, key = { it.id }) { m ->
+                    items(safePopular, key = { "${it.source.name}_${it.id}" }) { m ->
                         MangaCarouselCard(
                             title = m.title,
                             subtitle = m.source.name,

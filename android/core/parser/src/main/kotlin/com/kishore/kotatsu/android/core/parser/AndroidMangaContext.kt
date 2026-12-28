@@ -76,8 +76,18 @@ class AndroidMangaContext(
 
     override fun getDefaultUserAgent(): String = customUserAgent
 
+    private val domainOverrides = mapOf(
+        "TOPCOMICPORNO" to "topcomicporno.com"
+    )
+
     override fun getConfig(source: MangaSource): MangaSourceConfig = object : MangaSourceConfig {
-        override fun <T> get(key: ConfigKey<T>): T = key.defaultValue
+        @Suppress("UNCHECKED_CAST")
+        override fun <T> get(key: ConfigKey<T>): T {
+            if (key is ConfigKey.Domain) {
+                domainOverrides[source.name]?.let { return it as T }
+            }
+            return key.defaultValue
+        }
     }
 
     override fun encodeBase64(data: ByteArray): String =

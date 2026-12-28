@@ -194,7 +194,7 @@ fun main(args: Array<String>) = application {
                 ImageLoader.Builder(context)
                     .maxBitmapSize(Size.ORIGINAL)
                     .components {
-                        add(OkHttpNetworkFetcherFactory(callFactory = { loadedService.httpClient }))
+                        add(OkHttpNetworkFetcherFactory(callFactory = { loadedService.imageHttpClient }))
                     }
                     .memoryCache {
                         MemoryCache.Builder()

@@ -88,10 +88,24 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.ImageRequest
 import coil3.request.maxBitmapSize
 import coil3.size.Size
+import com.kishore.kotatsu.ai.colorization.ColorizationContentPreset
 import com.kishore.kotatsu.ai.colorization.ColorizationModelManager
 import com.kishore.kotatsu.ai.colorization.ColorizationService
+import com.kishore.kotatsu.ai.colorization.ColorizationSettings
+import com.kishore.kotatsu.ai.colorization.ColorizationStyle
 import com.kishore.kotatsu.ai.enhancement.EnhancementModelManager
 import com.kishore.kotatsu.ai.enhancement.EnhancementService
+import com.kishore.kotatsu.ai.translation.DesktopTranslationModelManager
+import com.kishore.kotatsu.ai.translation.DesktopTranslationService
+import com.kishore.kotatsu.ai.translation.DesktopTranslationMode
+import com.kishore.kotatsu.ai.translation.DesktopTranslationSettings
+import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
+import com.kishore.kotatsu.companion.core.PcColorizePageRequest
+import com.kishore.kotatsu.companion.core.PcColorizePageResponse
+import com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest
+import com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse
+import com.kishore.kotatsu.companion.core.translation.PcTranslatedBlockDto
+import java.util.Base64
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -171,6 +185,9 @@ fun KotatsuApp(
     val enhancementService = remember {
         EnhancementService(EnhancementModelManager())
     }
+    val translationService = remember {
+        DesktopTranslationService(DesktopTranslationModelManager())
+    }
 
     TrackTextInputFocusHost {
     val isTextInputFocused = LocalIsTextInputFocused.current
@@ -210,8 +227,189 @@ fun KotatsuApp(
             bookmarksList = userStore.getBookmarks()
         }
     }
+    val pcAiHandler = remember {
+        object : PcAiOffloadHandler {
+            override fun capabilities(): PcAiCapabilitiesDto {
+                val s = userStore.getSettings()
+                val hw = DesktopHardwareMonitor.sampleSnapshotBlocking(s.colorizationPreferGpu)
+                val installedColor = colorizationService.modelManager.availableModels
+                    .filter { colorizationService.modelManager.isModelReady(it.id) }
+                    .map { it.id }
+                val installedTranslation = translationService.modelManager.catalog
+                    .filter { translationService.modelManager.isModelReady(it.id) }
+                    .map { it.id }
+                val activeTranslation = listOf(
+                    s.translationDetectorModelId,
+                    s.translationJaOcrModelId,
+                    s.translationKoOcrModelId,
+                    s.translationZhOcrModelId,
+                    s.translationJaMtModelId,
+                    s.translationKoMtModelId,
+                    s.translationZhMtModelId,
+                    s.translationInpaintModelId
+                ).filter { it.isNotBlank() && translationService.modelManager.isModelReady(it) }.distinct()
+                val installedPanels = PanelModelVariant.entries
+                    .filter { panelModelManager.isInstalled(it) }
+                    .map { it.id } + s.customPanelModels.filter { panelModelManager.isInstalled(it.toSpec()) }.map { it.id }
+                val installedEnhance = enhancementService.modelManager.availableModels
+                    .filter { enhancementService.modelManager.isModelReady(it.id) }
+                    .map { it.id }
+                val trReady = translationService.modelManager.isModelReady(s.translationDetectorModelId) &&
+                    (translationService.modelManager.isModelReady(s.translationJaOcrModelId) ||
+                        translationService.modelManager.isModelReady(s.translationKoOcrModelId) ||
+                        translationService.modelManager.isModelReady(s.translationZhOcrModelId))
+                val gpuLabel = buildString {
+                    append(hw.gpuName.ifBlank { if (s.colorizationPreferGpu) "Windows DirectML / CPU" else "Windows CPU" })
+                    if (hw.gpuVramMb > 0L) append(" (${"%.1f".format(hw.gpuVramMb / 1024.0)} GB VRAM)")
+                }
+                return PcAiCapabilitiesDto(
+                    pcName = userStore.ensureCompanionDeviceIdentity().second,
+                    colorizationReady = installedColor.isNotEmpty(),
+                    installedColorModels = installedColor,
+                    activeColorModelId = s.colorizationModelId,
+                    translationReady = trReady || s.translationServerBackendUrl.isNotBlank() || s.translationOnlineEndpoint.isNotBlank(),
+                    hardwareSummary = "${hw.cpuName} • ${hw.totalRamMb / 1024} GB RAM • $gpuLabel",
+                    lanIps = PcTranslationServer.detectLanIpv4Addresses(),
+                    cpuName = hw.cpuName,
+                    cpuCores = hw.cpuCores,
+                    cpuLoadPercent = hw.cpuLoadPercent,
+                    totalRamMb = hw.totalRamMb,
+                    usedRamMb = hw.usedRamMb,
+                    jvmUsedMb = hw.jvmUsedMb,
+                    jvmMaxMb = hw.jvmMaxMb,
+                    gpuName = hw.gpuName,
+                    gpuVramMb = hw.gpuVramMb,
+                    gpuLoadPercent = hw.gpuLoadPercent,
+                    directMlAvailable = hw.directMlAvailable,
+                    installedTranslationModels = installedTranslation,
+                    activeTranslationModels = activeTranslation,
+                    installedPanelModels = installedPanels,
+                    activePanelModelId = s.selectedPanelModel,
+                    installedEnhancementModels = installedEnhance,
+                    activeEnhancementModelId = s.enhancementModelId
+                )
+            }
+
+            override suspend fun colorizePage(req: PcColorizePageRequest): PcColorizePageResponse {
+                val s = userStore.getSettings()
+                val requestedModel = req.modelId.takeIf { it.isNotBlank() && colorizationService.modelManager.isModelReady(it) }
+                    ?: s.colorizationModelId.takeIf { colorizationService.modelManager.isModelReady(it) }
+                    ?: colorizationService.modelManager.availableModels.firstOrNull { colorizationService.modelManager.isModelReady(it.id) }?.id
+                    ?: return PcColorizePageResponse(
+                        success = false,
+                        errorMessage = "No AI colorization model is installed on Windows PC yet. Download a model in PC Color Studio."
+                    )
+                val imgBytes = Base64.getDecoder().decode(req.imageBase64)
+                val colorCfg = ColorizationSettings(
+                    activeModelId = requestedModel,
+                    style = runCatching { ColorizationStyle.valueOf(req.styleName) }.getOrDefault(
+                        runCatching { ColorizationStyle.valueOf(s.colorizationStyle) }.getOrDefault(ColorizationStyle.NATURAL_ANIME)
+                    ),
+                    contentPreset = runCatching { ColorizationContentPreset.valueOf(req.presetName) }.getOrDefault(ColorizationContentPreset.AUTO),
+                    cpuThreads = s.colorizationCpuThreads,
+                    preferGpuDirectMl = s.colorizationPreferGpu,
+                    longSideResolution = req.longSideResolution.coerceIn(384, 768),
+                    preserveLineArt = req.preserveLineArt,
+                    descreenBeforeColorize = req.descreenBeforeColorize
+                )
+                val key = "pc_col_${req.mangaId}_${req.chapterId}_${req.pageIndex}_${req.pageSha256.take(12)}_${requestedModel}"
+                val res = colorizationService.colorizePage(
+                    pageKey = key,
+                    imageBytes = imgBytes,
+                    settings = colorCfg,
+                    forceReprocess = false,
+                    chapterId = req.chapterId,
+                    pageIndex = req.pageIndex,
+                    sourceVariant = req.sourceVariant.ifBlank { ColorizationService.SOURCE_ORIGINAL }
+                ).getOrElse { err ->
+                    return PcColorizePageResponse(
+                        success = false,
+                        errorMessage = err.message ?: "PC AI colorization failed"
+                    )
+                }
+                return PcColorizePageResponse(
+                    success = true,
+                    modelUsed = requestedModel,
+                    executionProvider = res.diagnostics.executionProvider,
+                    processingMs = res.diagnostics.inferenceMs,
+                    imageWidth = res.diagnostics.originalWidth,
+                    imageHeight = res.diagnostics.originalHeight,
+                    colorizedImageBase64 = Base64.getEncoder().encodeToString(res.outputFile.readBytes())
+                )
+            }
+
+            override suspend fun translatePage(req: PcTranslatePageRequest): PcTranslatePageResponse {
+                val s = userStore.getSettings()
+                val cfg = DesktopTranslationSettings(
+                    mode = runCatching { DesktopTranslationMode.valueOf(s.translationMode) }.getOrDefault(DesktopTranslationMode.HYBRID),
+                    sourceLanguageHint = req.sourceLanguageHint,
+                    detectorModelId = s.translationDetectorModelId,
+                    jaOcrModelId = s.translationJaOcrModelId,
+                    koOcrModelId = s.translationKoOcrModelId,
+                    zhOcrModelId = s.translationZhOcrModelId,
+                    jaMtModelId = s.translationJaMtModelId,
+                    koMtModelId = s.translationKoMtModelId,
+                    zhMtModelId = s.translationZhMtModelId,
+                    inpaintModelId = s.translationInpaintModelId,
+                    onlineEndpoint = s.translationOnlineEndpoint.ifBlank { s.translationServerBackendUrl },
+                    onlineModel = s.translationOnlineModel.ifBlank { s.translationServerBackendModel },
+                    onlineApiKey = s.translationOnlineApiKey.ifBlank { s.translationServerBackendApiKey },
+                    allowOfflineFallback = s.translationAllowOfflineFallback,
+                    freeOnlineEnabled = s.freeOnlineTranslateEnabled,
+                    freeOnlineProviderId = s.freeOnlineTranslateProvider
+                )
+                val imgBytes = Base64.getDecoder().decode(req.imageBase64)
+                val key = "pc_${req.mangaId}_${req.chapterId}_${req.pageIndex}_${req.pageSha256.take(12)}"
+                val tr = translationService.translatePageBytes(key, imgBytes, cfg).getOrThrow()
+                return PcTranslatePageResponse(
+                    success = true,
+                    detectedLanguage = tr.meta.detectedLanguage,
+                    imageWidth = tr.meta.imageWidth,
+                    imageHeight = tr.meta.imageHeight,
+                    blocks = tr.meta.regions.map { r ->
+                        PcTranslatedBlockDto(
+                            index = r.index,
+                            left = r.bubbleBox.left,
+                            top = r.bubbleBox.top,
+                            right = r.bubbleBox.right,
+                            bottom = r.bubbleBox.bottom,
+                            isBubble = r.isBubble,
+                            isVertical = r.isVerticalSource,
+                            sourceLanguage = r.sourceLanguage,
+                            sourceText = r.sourceText,
+                            translatedText = r.translatedText,
+                            confidence = r.ocrConfidence
+                        )
+                    },
+                    translatedImageBase64 = Base64.getEncoder().encodeToString(tr.translatedFile.readBytes()),
+                    inpaintedImageBase64 = tr.inpaintedFile?.takeIf(File::exists)?.let { Base64.getEncoder().encodeToString(it.readBytes()) },
+                    inpaintingApplied = tr.meta.inpaintingApplied,
+                    providerName = tr.meta.translationProviderId,
+                    processingMs = tr.meta.processingMs
+                )
+            }
+
+            override suspend fun translateText(sourceLang: String, targetLang: String, items: List<Pair<Int, String>>): Map<Int, String>? {
+                return null // Fallback to PcTranslationServer backend when configured
+            }
+        }
+    }
+    val pcTranslationServer = remember {
+        PcTranslationServer(
+            userStore = userStore,
+            customPageHandler = { req -> pcAiHandler.translatePage(req) },
+            customColorizeHandler = { req -> pcAiHandler.colorizePage(req) },
+            customAiCapabilitiesProvider = { pcAiHandler.capabilities() }
+        )
+    }
     val companionServer = remember {
-        WindowsCompanionServer(userStore, downloadManager, preloadedService) {
+        WindowsCompanionServer(
+            userStore = userStore,
+            downloadManager = downloadManager,
+            service = preloadedService,
+            pcAiHandler = pcAiHandler,
+            translationServer = pcTranslationServer
+        ) {
             favoritesList = userStore.getFavorites()
             historyList = userStore.getHistory()
             bookmarksList = userStore.getBookmarks()
@@ -222,9 +420,15 @@ fun KotatsuApp(
             companionServer.start(appSettings.companionPort)
         }
     }
+    LaunchedEffect(appSettings.translationServerEnabled) {
+        if (appSettings.translationServerEnabled) {
+            pcTranslationServer.start(pcTranslationServer.loadConfigFromStore())
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             companionServer.stop()
+            pcTranslationServer.stop()
         }
     }
     val companionState by companionServer.uiState.collectAsState()
@@ -541,6 +745,7 @@ fun KotatsuApp(
                 panelModelManager = panelModelManager,
                 colorizationService = colorizationService,
                 enhancementService = enhancementService,
+                translationService = translationService,
                 backGuard = backGuard)
         }
 
@@ -885,7 +1090,20 @@ fun KotatsuApp(
                                 )
                             }
 
-                            if (appSettings.incognitoMode) {
+                            if (appSettings.showBrowseIncognitoIcon) {
+                                FilterChip(
+                                    selected = appSettings.incognitoMode,
+                                    onClick = { onSettingsChanged(appSettings.copy(incognitoMode = !appSettings.incognitoMode)) },
+                                    label = { Text(if (appSettings.incognitoMode) "Incognito On" else "Incognito") },
+                                    leadingIcon = {
+                                        Icon(
+                                            if (appSettings.incognitoMode) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = "Toggle Incognito Mode",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                )
+                            } else if (appSettings.incognitoMode) {
                                 AssistChip(
                                     onClick = { onSettingsChanged(appSettings.copy(incognitoMode = false)) },
                                     label = { Text("Incognito") },
@@ -1105,7 +1323,8 @@ fun KotatsuApp(
                             downloadManager = downloadManager,
                             userStore = userStore,
                             appSettings = appSettings,
-                            onSettingsChanged = onSettingsChanged
+                            onSettingsChanged = onSettingsChanged,
+                            pcTranslationServer = pcTranslationServer
                         )
 
                         AppTab.HISTORY -> ReadingHistoryScreen(
@@ -1179,6 +1398,8 @@ fun KotatsuApp(
                             onDataRestoredOrCleared = { refreshUserData() },
                             panelModelManager = panelModelManager,
                             colorizationService = colorizationService,
+                            translationService = translationService,
+                            enhancementService = enhancementService,
                             activeSubScreen = activeSettingsSubScreen,
                             onActiveSubScreenChange = { activeSettingsSubScreen = it },
                         )

@@ -13,10 +13,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.Dns
+import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import okhttp3.dnsoverhttps.DnsOverHttps
 import org.koitharu.kotatsu.parsers.DirectParsersAccess
 import org.koitharu.kotatsu.parsers.MangaParser
@@ -155,6 +158,129 @@ class MangaService {
     }
         .build()
 
+    @OptIn(DirectParsersAccess::class)
+    private val imageHostOrigins = ConcurrentHashMap<String, Pair<MangaParserSource, String>>()
+
+    @OptIn(DirectParsersAccess::class)
+    fun registerImageHost(url: String?, source: MangaParserSource, refererOverride: String? = null) {
+        if (url.isNullOrBlank() || !url.startsWith("http", ignoreCase = true)) return
+        val host = runCatching { url.toHttpUrl().host.lowercase() }.getOrNull() ?: return
+        val fallbackRef = refererOverride?.takeIf { it.startsWith("http", ignoreCase = true) }
+            ?: runCatching { getSourceBaseUrl(source) }.getOrNull()
+            ?: return
+        imageHostOrigins[host] = source to fallbackRef
+    }
+
+    @OptIn(DirectParsersAccess::class)
+    fun getParserRequestHeaders(source: MangaParserSource): Headers {
+        val raw = runCatching { getParser(source).getRequestHeaders() }.getOrNull()
+            ?: Headers.Builder().build()
+        val builder = raw.newBuilder()
+        if (raw["Referer"].isNullOrBlank()) {
+            runCatching { getSourceBaseUrl(source) }.getOrNull()
+                ?.takeIf { it.startsWith("http", ignoreCase = true) }
+                ?.let { builder.set("Referer", it) }
+        }
+        return builder.build()
+    }
+
+    /**
+     * Dedicated OkHttpClient for image loading (Coil) and chapter page downloads.
+     * Shares connectionPool, dispatcher, cookieJar, DoH DNS, and proxySelector with [httpClient],
+     * while applying parser.getRequestHeaders() and parser.intercept() WITHOUT causing recursion
+     * through DesktopMangaContext.httpClient.
+     */
+    @OptIn(DirectParsersAccess::class)
+    val imageHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(httpClient.connectionPool)
+        .dispatcher(httpClient.dispatcher)
+        .cookieJar(cookieJar)
+        .dns(NetworkConfig.smartDns)
+        .proxySelector(NetworkConfig.dynamicProxySelector)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .addInterceptor { chain ->
+            val original = chain.request()
+            val host = original.url.host.lowercase()
+            val taggedSource = original.tag(MangaParserSource::class.java)
+            val resolvedEntry = if (taggedSource != null) {
+                taggedSource to (runCatching { getSourceBaseUrl(taggedSource) }.getOrNull()
+                    ?: "${original.url.scheme}://$host/")
+            } else {
+                imageHostOrigins[host]
+            }
+
+            fun applyHeaders(req: Request, parser: MangaParser?, fallbackRef: String?): Request {
+                val builder = req.newBuilder()
+                val clearedUa = NetworkConfig.getClearedUserAgent(req.url.host)
+                val clearedCookies = NetworkConfig.getClearedCookiesForHost(req.url.host)
+                val cf = NetworkConfig.activeClearanceCookie
+                val parserHeaders = parser?.let { runCatching { it.getRequestHeaders() }.getOrNull() }
+                if (parserHeaders != null) {
+                    for (i in 0 until parserHeaders.size) {
+                        val name = parserHeaders.name(i)
+                        if (req.header(name) == null) {
+                            builder.header(name, parserHeaders.value(i))
+                        }
+                    }
+                }
+                val interim = builder.build()
+                if (interim.header("User-Agent") == null) {
+                    builder.header(
+                        "User-Agent",
+                        clearedUa ?: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    )
+                }
+                if (interim.header("Referer") == null) {
+                    val ref = fallbackRef?.takeIf { it.startsWith("http", ignoreCase = true) }
+                        ?: "${req.url.scheme}://$host/"
+                    builder.header("Referer", ref)
+                }
+                val cookiePairs = mutableListOf<String>()
+                if (clearedCookies.isNotEmpty()) {
+                    clearedCookies.forEach { cookiePairs.add("${it.name}=${it.value}") }
+                } else if (cf.isNotBlank()) {
+                    cookiePairs.add(if (cf.contains("=")) cf else "cf_clearance=$cf")
+                }
+                if (cookiePairs.isNotEmpty()) {
+                    val existing = req.header("Cookie").orEmpty()
+                    val joined = (listOf(existing).filter { it.isNotBlank() } + cookiePairs).joinToString("; ")
+                    builder.header("Cookie", joined)
+                }
+                return builder.build()
+            }
+
+            val parser = resolvedEntry?.first?.let { runCatching { getParser(it) }.getOrNull() }
+            val preparedReq = applyHeaders(original, parser, resolvedEntry?.second)
+
+            val wrappedChain = if (preparedReq !== original) {
+                object : Interceptor.Chain by chain {
+                    override fun request(): Request = preparedReq
+                    override fun proceed(request: Request): Response = chain.proceed(request)
+                }
+            } else {
+                chain
+            }
+
+            var response = if (parser != null) {
+                runCatching { parser.intercept(wrappedChain) }
+                    .getOrElse { chain.proceed(preparedReq) }
+            } else {
+                chain.proceed(preparedReq)
+            }
+
+            if (NetworkConfig.flareSolverrEnabled && FlareSolverrClient.isCloudflareChallenge(response)) {
+                val solved = FlareSolverrClient.solveForUrl(original.url, NetworkConfig.flareSolverrUrl)
+                if (solved.isSuccess) {
+                    response.close()
+                    response = chain.proceed(applyHeaders(original, parser, resolvedEntry?.second))
+                }
+            }
+            response
+        }
+        .build()
+
 
 
     fun applyNetworkSettings(settings: AppSettings) {
@@ -217,9 +343,18 @@ class MangaService {
         "hentai", "18+", "nsfw", "adult", "smut", "erotica", "porn", "xxx", "doujin", "ecchi"
     )
 
+    private val nsfwOverrideSourceNames = setOf(
+        "DOUJINDESU",
+        "DOUJINDESU_MANHWA",
+        "MANGAWORLDADULT",
+        "PORNHWASCANS",
+        "LUNARHENTAI"
+    )
+
     @OptIn(DirectParsersAccess::class)
-    private fun isNsfwSource(source: MangaParserSource): Boolean {
+    fun isNsfwSource(source: MangaParserSource): Boolean {
         if (source.contentType == ContentType.HENTAI) return true
+        if (source.name in nsfwOverrideSourceNames) return true
         val combined = "${source.name} ${source.title}".lowercase()
         return nsfwKeywords.any { keyword -> combined.contains(keyword) }
     }
@@ -237,7 +372,8 @@ class MangaService {
     @OptIn(DirectParsersAccess::class)
     fun getFilteredSources(
         language: String = "en",
-        hideNsfw: Boolean = true
+        hideNsfw: Boolean = true,
+        includeBroken: Boolean = false
     ): List<MangaParserSource> {
         val recommended = listOf(
             MangaParserSource.MANGATOWN,
@@ -246,13 +382,16 @@ class MangaService {
             MangaParserSource.WEEBCENTRAL
         )
 
-        val validEntries = MangaParserSource.entries.filter { source ->
-            val nsfwOk = !hideNsfw || !isNsfwSource(source)
-            val langOk = language.equals("all", ignoreCase = true) ||
-                    source.locale.equals(language, ignoreCase = true) ||
-                    source.locale.isBlank()
-            nsfwOk && langOk
-        }
+        val validEntries = MangaParserSource.entries
+            .distinctBy { it.name }
+            .filter { source ->
+                val brokenOk = includeBroken || !source.isBroken
+                val nsfwOk = !hideNsfw || !isNsfwSource(source)
+                val langOk = language.equals("all", ignoreCase = true) ||
+                        source.locale.equals(language, ignoreCase = true) ||
+                        source.locale.isBlank()
+                brokenOk && nsfwOk && langOk
+            }
 
         val top = recommended.filter { it in validEntries }
         val rest = validEntries.filterNot { it in top }.sortedBy { it.title }
@@ -262,7 +401,8 @@ class MangaService {
     @OptIn(DirectParsersAccess::class)
     private fun getParser(source: MangaParserSource): MangaParser {
         return parserCache.getOrPut(source) {
-            context.createParser(source)
+            val base = context.createParser(source)
+            ParserCompatAdapters.wrapIfNeeded(source, base, context)
         }
     }
 
@@ -290,6 +430,10 @@ class MangaService {
                 contentRating = emptySet()
             )
             val results = parser.getList(offset = offset, order = sortOrder, filter = filter)
+            results.forEach { m ->
+                registerImageHost(m.coverUrl, source)
+                registerImageHost(m.largeCoverUrl, source)
+            }
             recordSourceSuccess(source.name, System.currentTimeMillis() - start)
             if (hideNsfw) {
                 results.filterNot { isNsfwManga(it) }
@@ -353,6 +497,8 @@ class MangaService {
     suspend fun getMangaDetails(source: MangaParserSource, manga: Manga): Manga = withContext(Dispatchers.IO) {
         val parser = getParser(source)
         val details = parser.getDetails(manga)
+        registerImageHost(details.coverUrl, source)
+        registerImageHost(details.largeCoverUrl, source)
         val filteredChapters = filterChaptersByLanguage(source, details.chapters)
         details.copy(chapters = filteredChapters)
     }
@@ -362,18 +508,27 @@ class MangaService {
         source: MangaParserSource,
         chapter: MangaChapter
     ): List<MangaPage> = withContext(Dispatchers.IO) {
-        getParser(source).getPages(chapter)
+        val pages = getParser(source).getPages(chapter)
+        pages.forEach { p ->
+            registerImageHost(p.url, source)
+            registerImageHost(p.preview, source)
+        }
+        pages
     }
     private val pageUrlCache = ConcurrentHashMap<String, String>()
     @OptIn(DirectParsersAccess::class)
     suspend fun resolvePageImageUrl(source: MangaParserSource, page: MangaPage): String {
         val cacheKey = "${source.name}:${page.id}:${page.url}"
-        pageUrlCache[cacheKey]?.let { return it }
+        pageUrlCache[cacheKey]?.let {
+            registerImageHost(it, source)
+            return it
+        }
         val parser = getParser(source)
         val resolved = withContext(Dispatchers.IO) {
             parser.getPageUrl(page)
         }
         if (resolved.isNotBlank()) {
+            registerImageHost(resolved, source)
             pageUrlCache[cacheKey] = resolved
         }
         return resolved

@@ -145,7 +145,7 @@ fun MangaSearchScreen(
         }
         base.filter { src ->
             val enabledOk = appSettings.enableAllSources || src.name !in appSettings.disabledSourceNames
-            val isNsfwSrc = src.contentType.name == "HENTAI"
+            val isNsfwSrc = service.isNsfwSource(src)
             val typeOk = when (selectedTypeFilter) {
                 "ALL" -> true
                 "NSFW" -> isNsfwSrc
@@ -174,11 +174,14 @@ fun MangaSearchScreen(
     var previewImage by remember { mutableStateOf<PreviewImageItem?>(null) }
 
     val dynamicLanguageOptions = remember(appSettings.enableAllSources, appSettings.disabledSourceNames, effectiveHideNsfw) {
-        val activeSources = MangaParserSource.entries.filter { src ->
-            val enabledOk = appSettings.enableAllSources || src.name !in appSettings.disabledSourceNames
-            val nsfwOk = !effectiveHideNsfw || src.contentType.name != "HENTAI"
-            enabledOk && nsfwOk
-        }
+        val activeSources = MangaParserSource.entries
+            .distinctBy { it.name }
+            .filter { src ->
+                val brokenOk = !src.isBroken
+                val enabledOk = appSettings.enableAllSources || src.name !in appSettings.disabledSourceNames
+                val nsfwOk = !effectiveHideNsfw || !service.isNsfwSource(src)
+                brokenOk && enabledOk && nsfwOk
+            }
         val countsByCode = activeSources
             .groupingBy { it.locale.trim().lowercase().ifBlank { "multi" } }
             .eachCount()

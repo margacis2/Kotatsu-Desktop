@@ -1,6 +1,9 @@
 package com.kishore.kotatsu
 
 import com.kishore.kotatsu.companion.core.*
+import com.kishore.kotatsu.companion.core.translation.PcTranslateCapabilitiesDto
+import com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest
+import com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.*
@@ -8,7 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.*
@@ -87,6 +90,8 @@ class WindowsCompanionServer(
     private val userStore: UserDataStore,
     private val downloadManager: ChapterDownloadManager,
     private val service: MangaService? = null,
+    private val pcAiHandler: PcAiOffloadHandler? = null,
+    private val translationServer: PcTranslationServer? = null,
     private val onDataChanged: () -> Unit = {}
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -451,12 +456,19 @@ class WindowsCompanionServer(
                 generateNewPairingCodeInternal(publicPort.takeIf { it > 0 } ?: userStore.getSettings().companionPort)
                 refreshUiState()
 
+                val aiCaps = pcAiHandler?.capabilities()
+                val trSt = translationServer?.state?.value
                 val okResp = PairExchangeResponse(
                     accepted = true,
                     deviceId = deviceId,
                     deviceToken = bearerToken,
                     pcName = userStore.ensureCompanionDeviceIdentity().second,
-                    serverCertSha256 = identity.sha256Fingerprint
+                    serverCertSha256 = identity.sha256Fingerprint,
+                    translationServerRunning = trSt?.isRunning == true,
+                    translationServerPort = trSt?.port ?: userStore.getSettings().translationServerPort,
+                    translationServerToken = userStore.getSettings().translationServerToken,
+                    pcAiColorizeReady = aiCaps?.colorizationReady == true,
+                    pcAiTranslateReady = aiCaps?.translationReady == true
                 )
                 sendJson(ex, 200, json.encodeToString(okResp))
             }.onFailure { err ->
@@ -469,6 +481,8 @@ class WindowsCompanionServer(
             val device = requireAuthenticatedDevice(ex) ?: return@createContext
             val currentName = userStore.ensureCompanionDeviceIdentity().second
             val pendingForDevice = outgoingQueue.values.count { it.targetDeviceId == device.deviceId }
+            val aiCaps = pcAiHandler?.capabilities()
+            val trSt = translationServer?.state?.value
             val dto = CompanionServerStatusDto(
                 pcName = currentName,
                 certSha256 = identity.sha256Fingerprint,
@@ -476,7 +490,13 @@ class WindowsCompanionServer(
                 historyCount = userStore.getHistory().size,
                 downloadedMangaCount = downloadManager.getAllDownloadedManga(userStore).size,
                 pendingOutgoingCount = pendingForDevice,
-                theme = resolveCurrentThemeDto()
+                theme = resolveCurrentThemeDto(),
+                translationServerRunning = trSt?.isRunning == true,
+                translationServerPort = trSt?.port ?: userStore.getSettings().translationServerPort,
+                translationServerToken = userStore.getSettings().translationServerToken,
+                translationServerLanIps = trSt?.lanIps ?: detectLanIpv4Addresses(),
+                pcAiColorizeReady = aiCaps?.colorizationReady == true,
+                pcAiTranslateReady = aiCaps?.translationReady == true
             )
             sendJson(ex, 200, json.encodeToString(dto))
         }
@@ -918,6 +938,147 @@ class WindowsCompanionServer(
                 sendJson(ex, 400, """{"error":"${escapeJson(err.message ?: "Sync failed")}"}""")
             }
         }
+
+        // 9b. AES-256-GCM Encrypted Sync Bundle Exchange (Cloud/Login + Progress/Favorites)
+        srv.createContext("/api/v1/sync/encrypted-bundle") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            val authHeader = ex.requestHeaders.getFirst("Authorization").orEmpty()
+            val bearer = authHeader.removePrefix("Bearer ").trim()
+            val customSecret = ex.requestHeaders.getFirst("X-Sync-Secret")?.trim().orEmpty()
+            val secret = customSecret.ifBlank { bearer.ifBlank { tlsIdentity?.sha256Fingerprint.orEmpty() } }
+            runCatching {
+                if (ex.requestMethod.equals("GET", ignoreCase = true)) {
+                    val bundle = userStore.exportEncryptedSyncBundle(secret)
+                    sendJson(ex, 200, json.encodeToString(CompanionEncryptedPullResponse(available = true, bundle = bundle)))
+                } else if (ex.requestMethod.equals("POST", ignoreCase = true)) {
+                    val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                    val bundle = json.decodeFromString<CompanionEncryptedBundleDto>(reqBody)
+                    val importedCount = userStore.importEncryptedSyncBundle(bundle, secret).getOrThrow()
+                    refreshUiState(lastSyncAtOverride = System.currentTimeMillis())
+                    onDataChanged()
+                    sendJson(ex, 200, """{"accepted":true,"mergedRecords":$importedCount}""")
+                } else {
+                    sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                }
+            }.onFailure { err ->
+                sendJson(ex, 400, """{"error":"${escapeJson(err.message ?: "Encrypted sync failed")}"}""")
+            }
+        }
+
+        // 10. Authenticated LAN / Hotspot PC Hardware AI Offloading (Colorization + Translation)
+        srv.createContext("/api/v1/ai/capabilities") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            val trSt = translationServer?.state?.value
+            val baseCaps = pcAiHandler?.capabilities() ?: PcAiCapabilitiesDto(
+                pcName = userStore.ensureCompanionDeviceIdentity().second
+            )
+            val merged = baseCaps.copy(
+                pcName = userStore.ensureCompanionDeviceIdentity().second,
+                translationServerRunning = trSt?.isRunning == true,
+                translationServerPort = trSt?.port ?: userStore.getSettings().translationServerPort,
+                translationServerToken = userStore.getSettings().translationServerToken,
+                lanIps = detectLanIpv4Addresses()
+            )
+            sendJson(ex, 200, json.encodeToString(merged))
+        }
+
+        srv.createContext("/api/v1/ai/colorize/page") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                return@createContext
+            }
+            val handler = pcAiHandler
+            if (handler == null) {
+                sendJson(ex, 503, json.encodeToString(PcColorizePageResponse(success = false, errorMessage = "PC AI colorizer unavailable.")))
+                return@createContext
+            }
+            runCatching {
+                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val req = json.decodeFromString<PcColorizePageRequest>(reqBody)
+                val resp = runBlocking { handler.colorizePage(req) }
+                sendJson(ex, if (resp.success) 200 else 500, json.encodeToString(resp))
+            }.onFailure { err ->
+                sendJson(ex, 500, json.encodeToString(PcColorizePageResponse(success = false, errorMessage = err.message ?: "PC colorization failed")))
+            }
+        }
+
+        srv.createContext("/api/v1/translate/capabilities") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            val caps = pcAiHandler?.capabilities()
+            val dto = PcTranslateCapabilitiesDto(
+                available = caps?.translationReady == true || translationServer?.state?.value?.backendConfigured == true,
+                engineName = "PC Paired Companion (${caps?.hardwareSummary ?: "ONNX"})",
+                version = "1.0",
+                supportsPageTranslation = caps?.translationReady == true,
+                supportsChapterBatch = true,
+                supportsInpainting = true,
+                supportedSourceLanguages = listOf("ja", "ko", "zh", "zh-Hant", "en")
+            )
+            sendJson(ex, 200, json.encodeToString(dto))
+        }
+
+        srv.createContext("/api/v1/translate/page") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                return@createContext
+            }
+            val handler = pcAiHandler
+            if (handler == null) {
+                sendJson(ex, 503, json.encodeToString(PcTranslatePageResponse(success = false, errorMessage = "PC translation engine unavailable.")))
+                return@createContext
+            }
+            runCatching {
+                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val req = json.decodeFromString<PcTranslatePageRequest>(reqBody)
+                val resp = runBlocking { handler.translatePage(req) }
+                sendJson(ex, if (resp.success) 200 else 500, json.encodeToString(resp))
+            }.onFailure { err ->
+                sendJson(ex, 500, json.encodeToString(PcTranslatePageResponse(success = false, errorMessage = err.message ?: "PC translation failed")))
+            }
+        }
+
+        srv.createContext("/api/v1/translate/text") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                return@createContext
+            }
+            val handler = pcAiHandler
+            if (handler == null) {
+                sendJson(ex, 503, """{"error":"PC text translator unavailable."}""")
+                return@createContext
+            }
+            runCatching {
+                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val root = json.parseToJsonElement(reqBody).jsonObject
+                val srcLang = root["sourceLanguage"]?.jsonPrimitive?.contentOrNull ?: "ja"
+                val tgtLang = root["targetLanguage"]?.jsonPrimitive?.contentOrNull ?: "en"
+                val items = root["items"]?.jsonArray?.mapNotNull { el ->
+                    val o = el.jsonObject
+                    val idx = o["index"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+                    val txt = o["text"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    idx to txt
+                }.orEmpty()
+                val mapped = runBlocking { handler.translateText(srcLang, tgtLang, items) }
+                    ?: error("PC translation backend not ready.")
+                val payload = buildJsonObject {
+                    put("provider", "pc_paired_companion")
+                    putJsonArray("translations") {
+                        mapped.forEach { (idx, text) ->
+                            add(buildJsonObject {
+                                put("index", idx)
+                                put("text", text)
+                            })
+                        }
+                    }
+                }
+                sendJson(ex, 200, json.encodeToString(JsonObject.serializer(), payload))
+            }.onFailure { err ->
+                sendJson(ex, 502, json.encodeToString(buildJsonObject { put("error", err.message ?: "PC translation error") }))
+            }
+        }
     }
 
     private fun resolveRemoteIp(ex: HttpExchange): String? {
@@ -1192,7 +1353,7 @@ class WindowsCompanionServer(
                 .forEach { iface ->
                     val label = "${iface.name} ${iface.displayName}".lowercase()
                     val isVirtualAdapter = virtualHints.any { label.contains(it) }
-                    val isWifi = label.contains("wi-fi") || label.contains("wifi") || label.contains("wlan") || label.contains("wireless")
+                    val isWifi = label.contains("wi-fi") || label.contains("wifi") || label.contains("wlan") || label.contains("wireless") || label.contains("local area connection*")
                     val isPhysicalEthernet = !isVirtualAdapter && (label.contains("ethernet") || label.startsWith("eth") || label.startsWith("en"))
                     iface.inetAddresses.asSequence()
                         .filterIsInstance<Inet4Address>()
@@ -1204,6 +1365,7 @@ class WindowsCompanionServer(
                                 ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")
                             if (!isPrivateLan) return@forEach
                             val score = when {
+                                ip == "192.168.137.1" -> 0 // Windows Mobile Hotspot gateway
                                 isVirtualAdapter -> 100
                                 isWifi && ip.startsWith("192.168.") -> 1
                                 isWifi -> 2

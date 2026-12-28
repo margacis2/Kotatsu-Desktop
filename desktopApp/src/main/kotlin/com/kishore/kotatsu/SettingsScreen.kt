@@ -8,7 +8,13 @@ import coil3.memory.MemoryCache
 import okio.Path.Companion.toOkioPath
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import com.kishore.kotatsu.ai.enhancement.EnhancementService
+import com.kishore.kotatsu.ai.translation.DesktopTranslationService
+import com.kishore.kotatsu.ai.translation.TranslationModelState
+import kotlinx.coroutines.isActive
 import androidx.compose.animation.fadeIn
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.animation.fadeOut
@@ -261,6 +267,8 @@ fun SettingsScreen(
     onSettingsChanged: (AppSettings) -> Unit,
     onDataRestoredOrCleared: () -> Unit,
     colorizationService: ColorizationService? = null,
+    translationService: DesktopTranslationService? = null,
+    enhancementService: EnhancementService? = null,
     activeSubScreen: SettingsSubScreen? = null,
     onActiveSubScreenChange: ((SettingsSubScreen?) -> Unit)? = null
 )
@@ -275,6 +283,7 @@ fun SettingsScreen(
         }
     }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var showAiTutorials by remember { mutableStateOf(false) }
 
     val rootScrollState = rememberScrollState()
     val settingsScope = rememberCoroutineScope()
@@ -308,6 +317,57 @@ fun SettingsScreen(
                 "Choose a category to configure your desktop experience",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.secondary
+            )
+
+            Card(
+                onClick = { showAiTutorials = true },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("AI & Features Tutorial (Animated Guide)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Interactive visual walkthrough of AI Colorizer styles, Panel View, Free Online Translator, LAN PC Offload & Sync",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Open Tutorials",
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+
+            LivePcHardwareAndModelsCard(
+                appSettings = appSettings,
+                colorizationService = colorizationService,
+                translationService = translationService,
+                panelModelManager = panelModelManager,
+                enhancementService = enhancementService,
+                compact = true,
+                onOpenDetails = {
+                    statusMessage = null
+                    updateSubScreen(SettingsSubScreen.PERFORMANCE)
+                }
             )
 
             SettingsSubScreen.entries.forEach { screen ->
@@ -457,18 +517,41 @@ fun SettingsScreen(
                                 onClick = { showLanguageDialog = true }
                             )
                             PreferenceSwitchRow(
-                                icon = Icons.Rounded.VisibilityOff,
-                                title = "Incognito mode",
-                                subtitle = "Pause reading history tracking while reading chapters",
-                                checked = appSettings.incognitoMode,
-                                onCheckedChange = { onSettingsChanged(appSettings.copy(incognitoMode = it)) }
-                            )
-                            PreferenceSwitchRow(
                                 icon = Icons.Rounded.Block,
                                 title = "Hide NSFW / adult content",
                                 subtitle = "Filter out adult sources and NSFW-tagged titles",
                                 checked = appSettings.hideNsfw,
                                 onCheckedChange = { onSettingsChanged(appSettings.copy(hideNsfw = it)) }
+                            )
+                            if (!appSettings.hideNsfw) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    PreferenceSwitchRow(
+                                        icon = Icons.Rounded.VisibilityOff,
+                                        title = "Incognito mode (18+ Privacy • Pause History)",
+                                        subtitle = "NSFW is enabled — turn this on to browse/read without saving history",
+                                        checked = appSettings.incognitoMode,
+                                        onCheckedChange = { onSettingsChanged(appSettings.copy(incognitoMode = it)) }
+                                    )
+                                }
+                            } else {
+                                PreferenceSwitchRow(
+                                    icon = Icons.Rounded.VisibilityOff,
+                                    title = "Incognito mode",
+                                    subtitle = "Pause reading history tracking while reading chapters",
+                                    checked = appSettings.incognitoMode,
+                                    onCheckedChange = { onSettingsChanged(appSettings.copy(incognitoMode = it)) }
+                                )
+                            }
+                            PreferenceSwitchRow(
+                                icon = Icons.Rounded.Visibility,
+                                title = "Show Incognito toggle icon in Browse / Top bar",
+                                subtitle = "Quickly turn Incognito on or off while browsing",
+                                checked = appSettings.showBrowseIncognitoIcon,
+                                onCheckedChange = { onSettingsChanged(appSettings.copy(showBrowseIncognitoIcon = it)) }
                             )
                         }
                     }
@@ -2248,8 +2331,11 @@ fun SettingsScreen(
                     var showLangFilterDialog by remember { mutableStateOf(false) }
                     var isUpdatingParsers by remember { mutableStateOf(false) }
 
-                    val allSources = remember {
-                        MangaParserSource.entries.sortedBy { it.title }
+                    val allSources = remember(appSettings.installedParserVersion) {
+                        MangaParserSource.entries
+                            .distinctBy { it.name }
+                            .filter { !it.isBroken }
+                            .sortedBy { it.title }
                     }
                     val availableLanguageOptions = remember(allSources) {
                         val countsByCode = allSources
@@ -2371,7 +2457,7 @@ fun SettingsScreen(
                                 val normalizedLocale = src.locale.trim().lowercase().ifBlank { "multi" }
                                 val matchesLang = catalogLangFilter == "all" || normalizedLocale == catalogLangFilter
 
-                                val isNsfwSource = src.contentType.name == "HENTAI"
+                                val isNsfwSource = service.isNsfwSource(src)
                                 val matchesType = when (catalogTypeFilter) {
                                     "ALL" -> true
                                     "NSFW" -> isNsfwSource
@@ -2512,7 +2598,7 @@ fun SettingsScreen(
                                     items(filteredList, key = { it.name }) { src ->
                                         val isEnabled = appSettings.enableAllSources || (src.name !in appSettings.disabledSourceNames)
                                         val tagLabel = when {
-                                            src.contentType.name == "HENTAI" -> "NSFW"
+                                            service.isNsfwSource(src) -> "NSFW"
                                             src.locale.equals("ko", ignoreCase = true) -> "Manhwa"
                                             src.locale.equals("zh", ignoreCase = true) -> "Manhua"
                                             src.contentType.name == "COMICS" -> "Comics"
@@ -2717,6 +2803,14 @@ fun SettingsScreen(
                     var showSearchScopeDialog by remember { mutableStateOf(false) }
                     var showPerfModeDialog by remember { mutableStateOf(false) }
                     var showCacheSizeDialog by remember { mutableStateOf(false) }
+
+                    LivePcHardwareAndModelsCard(
+                        appSettings = appSettings,
+                        colorizationService = colorizationService,
+                        translationService = translationService,
+                        panelModelManager = panelModelManager,
+                        enhancementService = enhancementService
+                    )
 
                     val preloadLabel = when (appSettings.preloadPagesCount) {
                         0 -> "Off"
@@ -3870,6 +3964,15 @@ fun SettingsScreen(
                         }
                     }
 
+                    LivePcHardwareAndModelsCard(
+                        appSettings = appSettings,
+                        colorizationService = colorizationService,
+                        translationService = translationService,
+                        panelModelManager = panelModelManager,
+                        enhancementService = enhancementService,
+                        compact = false
+                    )
+
                     if (showLicensesDialog) {
                         AlertDialog(
                             onDismissRequest = { showLicensesDialog = false },
@@ -3965,4 +4068,310 @@ fun SettingsScreen(
         }
     }
 
+    if (showAiTutorials) {
+        DesktopAiTutorialDialog(onDismiss = { showAiTutorials = false })
+    }
  }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LivePcHardwareAndModelsCard(
+    appSettings: AppSettings,
+    colorizationService: ColorizationService?,
+    translationService: DesktopTranslationService?,
+    panelModelManager: PanelModelManager,
+    enhancementService: EnhancementService?,
+    compact: Boolean = false,
+    onOpenDetails: (() -> Unit)? = null
+) {
+    var hw by remember {
+        mutableStateOf(DesktopHardwareMonitor.sampleSnapshotBlocking(appSettings.colorizationPreferGpu))
+    }
+    LaunchedEffect(appSettings.colorizationPreferGpu) {
+        while (isActive) {
+            hw = DesktopHardwareMonitor.sampleSnapshot(appSettings.colorizationPreferGpu)
+            delay(1500)
+        }
+    }
+
+    val cpuProgress by animateFloatAsState(
+        targetValue = (hw.cpuLoadPercent / 100f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "pc_cpu_load"
+    )
+    val ramFrac = if (hw.totalRamMb > 0L) (hw.usedRamMb.toFloat() / hw.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+    val ramProgress by animateFloatAsState(
+        targetValue = ramFrac,
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "pc_ram_load"
+    )
+    val gpuProgress by animateFloatAsState(
+        targetValue = if (hw.gpuLoadPercent >= 0) (hw.gpuLoadPercent / 100f).coerceIn(0f, 1f)
+        else if (hw.directMlAvailable) 0.15f else 0f,
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "pc_gpu_load"
+    )
+
+    val colorStates = colorizationService?.modelManager?.states?.collectAsState()?.value.orEmpty()
+    val translationStates = translationService?.modelManager?.states?.collectAsState()?.value.orEmpty()
+    val panelStatuses by panelModelManager.statuses.collectAsState()
+    val enhanceStates = enhancementService?.modelManager?.states?.collectAsState()?.value.orEmpty()
+
+    val downloadedColor = colorizationService?.modelManager?.availableModels
+        ?.filter { colorStates[it.id] is ModelDownloadState.Ready }
+        ?.map { spec ->
+            val inUse = spec.id == appSettings.colorizationModelId
+            val mb = spec.expectedSizeBytes / (1024.0 * 1024.0)
+            Triple(spec.name, "${"%.0f".format(mb)} MB • Color", inUse)
+        }.orEmpty()
+
+    val activeTransIds = remember(
+        appSettings.translationDetectorModelId,
+        appSettings.translationJaOcrModelId,
+        appSettings.translationKoOcrModelId,
+        appSettings.translationZhOcrModelId,
+        appSettings.translationJaMtModelId,
+        appSettings.translationKoMtModelId,
+        appSettings.translationZhMtModelId,
+        appSettings.translationInpaintModelId
+    ) {
+        setOf(
+            appSettings.translationDetectorModelId,
+            appSettings.translationJaOcrModelId,
+            appSettings.translationKoOcrModelId,
+            appSettings.translationZhOcrModelId,
+            appSettings.translationJaMtModelId,
+            appSettings.translationKoMtModelId,
+            appSettings.translationZhMtModelId,
+            appSettings.translationInpaintModelId
+        )
+    }
+    val downloadedTrans = translationService?.modelManager?.catalog
+        ?.filter { translationStates[it.id] is TranslationModelState.Ready }
+        ?.map { spec ->
+            val ready = translationStates[spec.id] as? TranslationModelState.Ready
+            val mb = (ready?.sizeBytes ?: spec.expectedSizeBytes) / (1024.0 * 1024.0)
+            Triple(spec.name, "${"%.1f".format(mb)} MB • Translate", spec.id in activeTransIds)
+        }.orEmpty()
+
+    val downloadedPanels = buildList {
+        PanelModelVariant.entries.forEach { v ->
+            val st = panelStatuses[v]
+            if (st is ModelDownloadStatus.Installed) {
+                add(Triple(v.displayName, "${"%.1f".format(st.actualSizeMb)} MB • Panel", v.id == appSettings.selectedPanelModel))
+            }
+        }
+        appSettings.customPanelModels.filter { panelModelManager.isInstalled(it.toSpec()) }.forEach { custom ->
+            add(Triple(custom.displayName, "Custom • Panel", custom.id == appSettings.selectedPanelModel))
+        }
+    }
+
+    val downloadedEnhance = enhancementService?.modelManager?.availableModels
+        ?.filter { enhanceStates[it.id] is ModelDownloadState.Ready }
+        ?.map { spec ->
+            val mb = spec.expectedSizeBytes / (1024.0 * 1024.0)
+            Triple(spec.name, "${"%.1f".format(mb)} MB • Upscale", spec.id == appSettings.enhancementModelId)
+        }.orEmpty()
+
+    val allDownloaded = downloadedColor + downloadedTrans + downloadedPanels + downloadedEnhance
+    val activeModels = allDownloaded.filter { it.third }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Memory, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Column {
+                        Text(
+                            if (compact) "PC Hardware & AI Telemetry (Live)" else "Live PC Hardware Specs & Active AI Models",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "${hw.osName} (${hw.arch}) • DirectML ${if (hw.directMlAvailable) "Ready" else "CPU Mode"} • ${allDownloaded.size} model(s) installed",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (compact && onOpenDetails != null) {
+                    FilledTonalButton(onClick = onOpenDetails) {
+                        Text("Details")
+                    }
+                }
+            }
+
+            // CPU Bar
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        "CPU: ${hw.cpuName} (${hw.cpuCores} threads)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "${hw.cpuLoadPercent}% (App ${hw.processCpuLoadPercent}%)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { cpuProgress },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
+                )
+            }
+
+            // RAM Bar
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        "RAM: ${"%.1f".format(hw.usedRamMb / 1024.0)} / ${"%.1f".format(hw.totalRamMb / 1024.0)} GB • JVM ${hw.jvmUsedMb}/${hw.jvmMaxMb} MB",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "${(ramFrac * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { ramProgress },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
+                )
+            }
+
+            // GPU Spec & Live Bar
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    val vramLabel = if (hw.gpuVramMb > 0L) " (${"%.1f".format(hw.gpuVramMb / 1024.0)} GB VRAM)" else ""
+                    Text(
+                        "GPU: ${hw.gpuName}$vramLabel",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    val gpuRight = when {
+                        hw.gpuLoadPercent >= 0 && hw.gpuUsedVramMb >= 0L ->
+                            "${hw.gpuLoadPercent}% • ${hw.gpuUsedVramMb} MB"
+                        hw.gpuLoadPercent >= 0 -> "${hw.gpuLoadPercent}%"
+                        hw.directMlAvailable -> "DirectML Ready"
+                        else -> "CPU Fallback"
+                    }
+                    Text(
+                        gpuRight,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { gpuProgress },
+                    color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
+                )
+            }
+
+            if (!compact) {
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Downloaded AI Models (${allDownloaded.size}) • Active in Use (${activeModels.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        "Live",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                if (allDownloaded.isEmpty()) {
+                    Text(
+                        "No local ONNX AI models downloaded yet. Download Colorization, Translation, Panel, or Upscale models in Reader AI Tools or below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        allDownloaded.forEach { (name, meta, isActiveModel) ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isActiveModel) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                }
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            name,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isActiveModel) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (isActiveModel) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.primary
+                                            ) {
+                                                Text(
+                                                    "IN USE",
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onPrimary,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        meta,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isActiveModel) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (activeModels.isNotEmpty()) {
+                Text(
+                    "Active AI Models: ${activeModels.joinToString(" • ") { it.first }}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}

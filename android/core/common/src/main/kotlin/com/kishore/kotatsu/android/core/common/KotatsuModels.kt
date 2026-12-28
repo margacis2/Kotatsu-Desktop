@@ -78,6 +78,42 @@ enum class LibraryStatusFilter(val label: String) {
     COLORIZED("AI Colorized")
 }
 
+enum class AndroidTranslationMode(val label: String, val subtitle: String) {
+    HYBRID("Hybrid (Default)", "Local OCR & offline models first; falls back to consented Online or PC Server"),
+    OFFLINE("Offline Only", "100% on-device ONNX detection, OCR, OPUS-MT translation & LaMa inpainting"),
+    ONLINE("Online API", "Local OCR + user-configured cloud LLM/translation endpoint (requires API key)"),
+    PC_SERVER("PC / Local Server", "Delegates translation/inpainting to your local PC backend endpoint")
+}
+
+enum class AndroidTranslationStage(val label: String) {
+    NOT_TRANSLATED("Not translated"),
+    DETECTING_TEXT("Detecting text..."),
+    RECOGNIZING_TEXT("Recognizing text..."),
+    TRANSLATING("Translating..."),
+    REMOVING_TEXT("Removing original text..."),
+    RENDERING("Rendering..."),
+    COMPLETED("Completed"),
+    FAILED("Failed")
+}
+
+enum class AndroidPcAiOffloadMode(val label: String, val subtitle: String) {
+    AUTO("Auto (PC on Wi-Fi / Hotspot)", "Uses your paired PC's hardware when reachable, falls back to phone"),
+    PC_ONLY("Paired PC Hardware Only", "Runs Colorization & Translation on your paired Windows PC"),
+    PHONE_ONLY("On-Device Phone Only", "Always runs AI models locally on this Android device")
+}
+
+enum class AndroidSyncTargetMode(val label: String) {
+    ASK("Ask Each Time"),
+    PEER_DEVICE("Sync With Paired Device"),
+    LOCAL_ONLY("Save on This Device Only")
+}
+
+enum class AndroidFreeOnlineTranslator(val label: String) {
+    GOOGLE_FREE("Google Translate (Free Web)"),
+    LINGVA("Lingva / Libre Mirror (Free)"),
+    MYMEMORY("MyMemory Public API (Free)")
+}
+
 @Serializable
 data class AndroidSettings(
     // Preserved v1 Companion fields (do not rename for clean JSON migration)
@@ -183,8 +219,66 @@ data class AndroidSettings(
     val customCardColorHex: Long = 0xFF192030L,
     val customNavBarColorHex: Long = 0xFF101520L,
     val customReaderBgHex: Long = 0xFF000000L,
-    val customReaderControlsHex: Long = 0xD4000000L
+    val customReaderControlsHex: Long = 0xD4000000L,
+
+    // Hybrid AI Manga Translator (English) settings
+    val translationEnabled: Boolean = true,
+    val translationTargetLang: String = "en",
+    val translationModeName: String = AndroidTranslationMode.HYBRID.name,
+    val translationProfileName: String = AndroidAiPerformanceProfile.BALANCED.name,
+    val activeTextDetectorModelId: String = "rtdetr_bubble_v4_small_int8",
+    val preferredJaOcrModelId: String = "manga_ocr_kv_int8",
+    val preferredKoOcrModelId: String = "ppocr_v5_korean_mobile",
+    val preferredZhOcrModelId: String = "ppocr_v5_cjk_server",
+    val activeInpaintModelId: String = "lama_manga_int8",
+    val onlineTranslateEnabled: Boolean = false,
+    val onlineTranslateConsentGranted: Boolean = false,
+    val onlineTranslateEndpoint: String = "https://api.openai.com/v1/chat/completions",
+    val onlineTranslateModel: String = "gpt-4o-mini",
+    val onlineTranslateAllowOfflineFallback: Boolean = false,
+    val pcTranslateEnabled: Boolean = false,
+    val pcTranslateEndpoint: String = "",
+    val pcTranslateAllowOfflineFallback: Boolean = false,
+    val translationMaxParallelPages: Int = 1,
+    val translationFontScale: Float = 1.0f,
+    val translationTextMarginDp: Float = 6f,
+    val autoTranslateNewPages: Boolean = false,
+    val autoTranslateChapter: Boolean = false,
+    val showTranslatedInReader: Boolean = true,
+
+    // v1.0.0: Seamless PC Hardware AI Offloading, Free Online OCR Translator, Sync & Tutorial prefs
+    val pcAiOffloadModeName: String = AndroidPcAiOffloadMode.AUTO.name,
+    val freeOnlineTranslateEnabled: Boolean = false,
+    val freeOnlineTranslateProvider: String = AndroidFreeOnlineTranslator.GOOGLE_FREE.name,
+    val syncTargetModeName: String = AndroidSyncTargetMode.ASK.name,
+    val autoSyncEnabled: Boolean = true,
+    val cloudSyncEnabled: Boolean = false,
+    val cloudSyncServerUrl: String = "https://kotatsuredo.app",
+    val cloudSyncEmail: String = "",
+    val cloudSyncDeviceEncryptedShare: Boolean = true,
+    val showBrowseIncognitoButton: Boolean = true,
+    val hiddenStudioChapterIds: Set<Long> = emptySet()
 ) {
+    val pcAiOffloadMode: AndroidPcAiOffloadMode
+        get() = runCatching { AndroidPcAiOffloadMode.valueOf(pcAiOffloadModeName) }
+            .getOrDefault(AndroidPcAiOffloadMode.AUTO)
+
+    val syncTargetMode: AndroidSyncTargetMode
+        get() = runCatching { AndroidSyncTargetMode.valueOf(syncTargetModeName) }
+            .getOrDefault(AndroidSyncTargetMode.ASK)
+
+    val freeOnlineTranslator: AndroidFreeOnlineTranslator
+        get() = runCatching { AndroidFreeOnlineTranslator.valueOf(freeOnlineTranslateProvider) }
+            .getOrDefault(AndroidFreeOnlineTranslator.GOOGLE_FREE)
+
+    val translationMode: AndroidTranslationMode
+        get() = runCatching { AndroidTranslationMode.valueOf(translationModeName) }
+            .getOrDefault(AndroidTranslationMode.HYBRID)
+
+    val translationProfile: AndroidAiPerformanceProfile
+        get() = runCatching { AndroidAiPerformanceProfile.valueOf(translationProfileName) }
+            .getOrDefault(AndroidAiPerformanceProfile.BALANCED)
+
     val themeMode: AndroidThemeMode
         get() = runCatching { AndroidThemeMode.valueOf(themeModeName) }.getOrDefault(AndroidThemeMode.DARK)
 
@@ -365,6 +459,27 @@ data class AndroidColorizedPageRecord(
     val presetName: String,
     val styleName: String,
     val outputPath: String,
+    val createdAt: Long
+)
+
+data class AndroidTranslatedPageRecord(
+    val id: String,
+    val pageKey: String,
+    val mangaId: Long,
+    val chapterId: Long,
+    val pageIndex: Int,
+    val contentSha256: String,
+    val detectedLanguage: String,
+    val targetLanguage: String,
+    val ocrModelId: String,
+    val translationProviderId: String,
+    val inpaintModelId: String,
+    val inpaintingApplied: Boolean,
+    val translatedPath: String,
+    val inpaintedPath: String,
+    val metadataJsonPath: String,
+    val blockCount: Int,
+    val processingMs: Long,
     val createdAt: Long
 )
 
