@@ -109,6 +109,8 @@ import java.util.Base64
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.koitharu.kotatsu.parsers.DirectParsersAccess
 import org.koitharu.kotatsu.parsers.model.Manga
 import org.koitharu.kotatsu.parsers.model.MangaChapter
@@ -227,8 +229,21 @@ fun KotatsuApp(
             bookmarksList = userStore.getBookmarks()
         }
     }
+    val pcAiMutex = remember { Mutex() }
     val pcAiHandler = remember {
         object : PcAiOffloadHandler {
+            private fun trimIdleAiMemoryIfTight(keepColorizer: Boolean, keepTranslator: Boolean) {
+                val snap = DesktopHardwareMonitor.sampleSnapshotBlocking(userStore.getSettings().colorizationPreferGpu)
+                val freeRamMb = (snap.totalRamMb - snap.usedRamMb).coerceAtLeast(0L)
+                // Reclaim C++ ONNX session buffers from the inactive engine when host RAM headroom drops below 3.5 GB
+                if (snap.totalRamMb > 0L && freeRamMb < 3584L) {
+                    OnnxRuntimeLoader.releaseIdleAiMemory(
+                        keepColorization = keepColorizer,
+                        keepTranslation = keepTranslator
+                    )
+                }
+            }
+
             override fun capabilities(): PcAiCapabilitiesDto {
                 val s = userStore.getSettings()
                 val hw = DesktopHardwareMonitor.sampleSnapshotBlocking(s.colorizationPreferGpu)
@@ -290,12 +305,13 @@ fun KotatsuApp(
                 )
             }
 
-            override suspend fun colorizePage(req: PcColorizePageRequest): PcColorizePageResponse {
+            override suspend fun colorizePage(req: PcColorizePageRequest): PcColorizePageResponse = pcAiMutex.withLock {
                 val s = userStore.getSettings()
+                trimIdleAiMemoryIfTight(keepColorizer = true, keepTranslator = false)
                 val requestedModel = req.modelId.takeIf { it.isNotBlank() && colorizationService.modelManager.isModelReady(it) }
                     ?: s.colorizationModelId.takeIf { colorizationService.modelManager.isModelReady(it) }
                     ?: colorizationService.modelManager.availableModels.firstOrNull { colorizationService.modelManager.isModelReady(it.id) }?.id
-                    ?: return PcColorizePageResponse(
+                    ?: return@withLock PcColorizePageResponse(
                         success = false,
                         errorMessage = "No AI colorization model is installed on Windows PC yet. Download a model in PC Color Studio."
                     )
@@ -306,7 +322,7 @@ fun KotatsuApp(
                         runCatching { ColorizationStyle.valueOf(s.colorizationStyle) }.getOrDefault(ColorizationStyle.NATURAL_ANIME)
                     ),
                     contentPreset = runCatching { ColorizationContentPreset.valueOf(req.presetName) }.getOrDefault(ColorizationContentPreset.AUTO),
-                    cpuThreads = s.colorizationCpuThreads,
+                    cpuThreads = s.colorizationCpuThreads.coerceIn(1, 6),
                     preferGpuDirectMl = s.colorizationPreferGpu,
                     longSideResolution = req.longSideResolution.coerceIn(384, 768),
                     preserveLineArt = req.preserveLineArt,
@@ -322,12 +338,12 @@ fun KotatsuApp(
                     pageIndex = req.pageIndex,
                     sourceVariant = req.sourceVariant.ifBlank { ColorizationService.SOURCE_ORIGINAL }
                 ).getOrElse { err ->
-                    return PcColorizePageResponse(
+                    return@withLock PcColorizePageResponse(
                         success = false,
                         errorMessage = err.message ?: "PC AI colorization failed"
                     )
                 }
-                return PcColorizePageResponse(
+                return@withLock PcColorizePageResponse(
                     success = true,
                     modelUsed = requestedModel,
                     executionProvider = res.diagnostics.executionProvider,
@@ -338,8 +354,9 @@ fun KotatsuApp(
                 )
             }
 
-            override suspend fun translatePage(req: PcTranslatePageRequest): PcTranslatePageResponse {
+            override suspend fun translatePage(req: PcTranslatePageRequest): PcTranslatePageResponse = pcAiMutex.withLock {
                 val s = userStore.getSettings()
+                trimIdleAiMemoryIfTight(keepColorizer = false, keepTranslator = true)
                 val cfg = DesktopTranslationSettings(
                     mode = runCatching { DesktopTranslationMode.valueOf(s.translationMode) }.getOrDefault(DesktopTranslationMode.HYBRID),
                     sourceLanguageHint = req.sourceLanguageHint,
@@ -361,7 +378,7 @@ fun KotatsuApp(
                 val imgBytes = Base64.getDecoder().decode(req.imageBase64)
                 val key = "pc_${req.mangaId}_${req.chapterId}_${req.pageIndex}_${req.pageSha256.take(12)}"
                 val tr = translationService.translatePageBytes(key, imgBytes, cfg).getOrThrow()
-                return PcTranslatePageResponse(
+                return@withLock PcTranslatePageResponse(
                     success = true,
                     detectedLanguage = tr.meta.detectedLanguage,
                     imageWidth = tr.meta.imageWidth,

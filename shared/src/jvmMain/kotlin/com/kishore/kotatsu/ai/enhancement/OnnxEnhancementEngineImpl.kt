@@ -25,18 +25,31 @@ class OnnxEnhancementEngineImpl : EnhancementEngine {
 
     private fun buildOptions(cpuThreads: Int, preferDirectMl: Boolean): Pair<OrtSession.SessionOptions, String> {
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(cpuThreads.coerceIn(1, 16))
+            setIntraOpNumThreads(cpuThreads.coerceIn(1, 8))
             setInterOpNumThreads(1)
             setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            runCatching { setCPUArenaAllocator(false) }
         }
         var prov = "CPUExecutionProvider"
         if (preferDirectMl) {
-            val dml = runCatching {
+            val viaEp = runCatching {
+                val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
+                    "addExecutionProvider",
+                    String::class.java,
+                    Map::class.java
+                )
+                m.isAccessible = true
+                m.invoke(opts, "DML", mapOf("device_id" to "0"))
+            }
+            val ok = if (viaEp.isSuccess) true else runCatching {
                 val m = opts.javaClass.getMethod("addDirectML", Int::class.javaPrimitiveType)
                 m.invoke(opts, 0)
+            }.isSuccess
+            if (ok) {
+                runCatching { opts.setMemoryPatternOptimization(false) }
+                prov = "DirectMLExecutionProvider"
             }
-            if (dml.isSuccess) prov = "DirectMLExecutionProvider"
         }
         return opts to prov
     }

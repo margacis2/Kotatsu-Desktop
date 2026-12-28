@@ -1082,6 +1082,9 @@ class AndroidColorizationManager(
         _autoQueueState.value = AutoColorQueueState()
     }
 
+    fun isPcOffloadAvailable(s: AndroidSettings = db.settings.value): Boolean =
+        s.pcAiOffloadMode != AndroidPcAiOffloadMode.PHONE_ONLY && db.pairedPcs.value.any { it.isActive }
+
     fun enqueueReaderWindow(
         mangaId: Long,
         chapter: AndroidChapterEntity,
@@ -1092,7 +1095,8 @@ class AndroidColorizationManager(
     ) {
         val s = db.settings.value
         val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
-        if (!s.autoColorizeEnabled || !isSpecReadyOnDisk(spec) || totalPages <= 0) {
+        val hasLocalOrPc = isSpecReadyOnDisk(spec) || isPcOffloadAvailable(s)
+        if (!s.autoColorizeEnabled || !hasLocalOrPc || totalPages <= 0) {
             if (!s.autoColorizeEnabled) cancelAutoQueue()
             return
         }
@@ -1180,14 +1184,14 @@ class AndroidColorizationManager(
     ) {
         if (chapterJobs[chapterId]?.isActive == true) return
         val spec = SharedColorizationCatalog.getSpec(db.settings.value.activeColorModelId)
-        if (!isSpecReadyOnDisk(spec)) {
+        if (!isSpecReadyOnDisk(spec) && !isPcOffloadAvailable()) {
             updateChapterProgress(
                 chapterId,
                 AndroidChapterColorProgress(
                     completed = 0,
                     total = totalPages,
                     isRunning = false,
-                    errorMessage = "${spec.name} is not downloaded yet. Open AI Models to download."
+                    errorMessage = "${spec.name} is not downloaded yet and no paired PC is connected."
                 )
             )
             return
@@ -1211,7 +1215,7 @@ class AndroidColorizationManager(
         chapter: AndroidChapterEntity
     ): Boolean {
         val spec = SharedColorizationCatalog.getSpec(db.settings.value.activeColorModelId)
-        if (!isSpecReadyOnDisk(spec)) {
+        if (!isSpecReadyOnDisk(spec) && !isPcOffloadAvailable()) {
             updateChapterProgress(
                 chapter.chapterId,
                 AndroidChapterColorProgress(
@@ -1219,7 +1223,7 @@ class AndroidColorizationManager(
                     total = chapter.pageCount.coerceAtLeast(1),
                     isRunning = false,
                     isBackgroundWorker = true,
-                    errorMessage = "${spec.name} is not downloaded yet. Download it first."
+                    errorMessage = "${spec.name} is not downloaded yet and no paired PC is connected."
                 )
             )
             return false

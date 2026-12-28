@@ -214,17 +214,12 @@ class OnnxTranslationEngineImpl : DesktopTranslationEngine {
     // ==================== DETECTOR ====================
 
     private fun ensureDetSession(spec: SharedTranslationModelSpec, file: File, threads: Int): OrtSession {
-        val key = "${spec.id}|${file.absolutePath}|${threads.coerceIn(1, 8)}"
+        val key = "${spec.id}|${file.absolutePath}|${threads.coerceIn(1, 6)}"
         detSession?.takeIf { detKey == key }?.let { return it }
         runCatching { detSession?.close() }
-        val opts = createOpts(threads)
-        return try {
-            OrtEnvironment.getEnvironment().createSession(file.absolutePath, opts).also {
-                detSession = it
-                detKey = key
-            }
-        } finally {
-            runCatching { opts.close() }
+        return createSessionWithCpuFallback(file.absolutePath, threads, preferDml = true).also {
+            detSession = it
+            detKey = key
         }
     }
 
@@ -443,16 +438,16 @@ class OnnxTranslationEngineImpl : DesktopTranslationEngine {
         runCatching { mangaEncSession?.close() }
         runCatching { mangaKvSession?.close() }
         runCatching { mangaDecSession?.close() }
-        val env = OrtEnvironment.getEnvironment()
-        val opts = createOpts(threads)
+        mangaEncSession = createSessionWithCpuFallback(files.getValue("encoder").absolutePath, threads, preferDml = true)
+        val cpuOpts = createOpts(threads, preferDml = false)
         try {
-            mangaEncSession = env.createSession(files.getValue("encoder").absolutePath, opts)
-            mangaKvSession = env.createSession(files.getValue("cross_kv").absolutePath, opts)
-            mangaDecSession = env.createSession(files.getValue("decoder_step").absolutePath, opts)
+            val env = OrtEnvironment.getEnvironment()
+            mangaKvSession = env.createSession(files.getValue("cross_kv").absolutePath, cpuOpts)
+            mangaDecSession = env.createSession(files.getValue("decoder_step").absolutePath, cpuOpts)
             mangaVocab = files.getValue("vocab").readLines(Charsets.UTF_8)
             mangaOcrKey = key
         } finally {
-            runCatching { opts.close() }
+            runCatching { cpuOpts.close() }
         }
     }
 
@@ -546,14 +541,9 @@ class OnnxTranslationEngineImpl : DesktopTranslationEngine {
         val key = "${spec.id}|$threads"
         if (paddleKey == key && paddleSession != null) return
         runCatching { paddleSession?.close() }
-        val opts = createOpts(threads)
-        try {
-            paddleSession = OrtEnvironment.getEnvironment().createSession(files.getValue("rec").absolutePath, opts)
-            paddleDict = files.getValue("dict").readLines(Charsets.UTF_8).filter { it.isNotEmpty() }
-            paddleKey = key
-        } finally {
-            runCatching { opts.close() }
-        }
+        paddleSession = createSessionWithCpuFallback(files.getValue("rec").absolutePath, threads, preferDml = false)
+        paddleDict = files.getValue("dict").readLines(Charsets.UTF_8).filter { it.isNotEmpty() }
+        paddleKey = key
     }
 
     private fun runPaddleOcr(crop: BufferedImage, isVerticalHint: Boolean, spec: SharedTranslationModelSpec, files: Map<String, File>, threads: Int): Pair<String, Float> {
@@ -809,11 +799,47 @@ class OnnxTranslationEngineImpl : DesktopTranslationEngine {
 
     // ==================== HELPERS ====================
 
-    private fun createOpts(threads: Int): OrtSession.SessionOptions =
+    private fun createOpts(threads: Int, preferDml: Boolean = false): OrtSession.SessionOptions =
         OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(threads.coerceIn(1, 8))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            setIntraOpNumThreads(threads.coerceIn(1, 6))
+            setInterOpNumThreads(1)
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            runCatching { setCPUArenaAllocator(false) }
+            if (preferDml) {
+                val ok = runCatching {
+                    val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
+                        "addExecutionProvider",
+                        String::class.java,
+                        Map::class.java
+                    )
+                    m.isAccessible = true
+                    m.invoke(this, "DML", mapOf("device_id" to "0"))
+                }.isSuccess || runCatching {
+                    javaClass.getMethod("addDirectML", Int::class.javaPrimitiveType).invoke(this, 0)
+                }.isSuccess
+                if (ok) runCatching { setMemoryPatternOptimization(false) }
+            }
         }
+
+    private fun createSessionWithCpuFallback(modelPath: String, threads: Int, preferDml: Boolean): OrtSession {
+        val env = OrtEnvironment.getEnvironment()
+        val opts = createOpts(threads, preferDml)
+        return try {
+            env.createSession(modelPath, opts)
+        } catch (t: Throwable) {
+            if (!preferDml) throw t
+            runCatching { opts.close() }
+            val cpuOpts = createOpts(threads, preferDml = false)
+            try {
+                env.createSession(modelPath, cpuOpts)
+            } finally {
+                runCatching { cpuOpts.close() }
+            }
+        } finally {
+            runCatching { opts.close() }
+        }
+    }
 
     private fun scaleImage(src: BufferedImage, w: Int, h: Int): BufferedImage {
         if (src.width == w && src.height == h) return src

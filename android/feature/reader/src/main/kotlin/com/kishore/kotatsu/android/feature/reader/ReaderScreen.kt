@@ -114,6 +114,10 @@ fun ReaderScreen(
     val perMangaPrefsMap by db.perMangaPrefs.collectAsState()
     val bookmarks by db.bookmarks.collectAsState()
     val modelStates by colorManager.modelStates.collectAsState()
+    val pairedPcs by db.pairedPcs.collectAsState()
+    val hasActivePc = remember(pairedPcs, settings.pcAiOffloadModeName) {
+        settings.pcAiOffloadMode != AndroidPcAiOffloadMode.PHONE_ONLY && pairedPcs.any { it.isActive }
+    }
     val lastDiag by colorManager.lastDiagnostics.collectAsState()
 
     val manga = mangaList.firstOrNull { it.mangaId == mangaId }
@@ -453,6 +457,8 @@ fun ReaderScreen(
         currentPage,
         useTranslatedOverlay,
         useColorizedOverlay,
+        translationEpoch,
+        hasActivePc,
         settings.activeColorModelId,
         settings.colorPresetName,
         settings.colorStyleName
@@ -462,6 +468,7 @@ fun ReaderScreen(
         if (currentPage !in 0 until src.pageCount) return@LaunchedEffect
         val pIdx = currentPage
         val pageKey = src.pageStableKey(pIdx)
+        if (translationPageStates[pageKey]?.isRunning == true) return@LaunchedEffect
         val trSrc = resolvedTranslationManager.resolveTranslatedColorizeSource(pageKey) ?: return@LaunchedEffect
         val (baseFile, _) = trSrc
         val baseSha = resolvedTranslationManager.cachedFileSha256Hex(baseFile)
@@ -483,9 +490,9 @@ fun ReaderScreen(
         }
         if (attemptedAutoTransColor[attemptKey] == true) return@LaunchedEffect
 
-        val activeReady = modelStates[settings.activeColorModelId] is AndroidModelDownloadState.Installed
+        val activeReady = modelStates[settings.activeColorModelId] is AndroidModelDownloadState.Installed || hasActivePc
         if (!activeReady) {
-            showTransientStatus("Download an AI color model to use Translated + Color.")
+            showTransientStatus("Download an AI color model or connect PC to use Translated + Color.")
             return@LaunchedEffect
         }
         if (colorizeBusy) return@LaunchedEffect
@@ -1577,7 +1584,8 @@ fun ReaderScreen(
     // Dedicated Separated AI Colorizer Sheet
     if (showColorSheet) {
         val activeSpec = SharedColorizationCatalog.getSpec(settings.activeColorModelId)
-        val activeReady = modelStates[activeSpec.id] is AndroidModelDownloadState.Installed
+        val localModelReady = modelStates[activeSpec.id] is AndroidModelDownloadState.Installed
+        val activeReady = localModelReady || hasActivePc
         val chId = currentChapter?.chapterId ?: 0L
         val batchState = chapterProgressMap[chId]
         val downloadedModels = remember(modelStates) {
@@ -1650,7 +1658,11 @@ fun ReaderScreen(
                 EditorialCard {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "Model: ${activeSpec.name} (${if (activeReady) "Ready" else "Not Downloaded"})",
+                            "Model: ${activeSpec.name} (${when {
+                                localModelReady -> "Ready on Phone"
+                                hasActivePc -> "PC Offload Ready"
+                                else -> "Not Downloaded"
+                            }})",
                             style = MaterialTheme.typography.labelLarge,
                             color = if (activeReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                         )

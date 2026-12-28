@@ -29,10 +29,12 @@ sealed interface RuntimeDownloadStatus {
 }
 
 object OnnxRuntimeLoader {
-    private const val ORT_VERSION = "1.32.0"
-    private const val JAR_NAME = "onnxruntime-$ORT_VERSION-slim.jar"
+    private const val ORT_VERSION = "1.24.3"
+    private const val JAR_NAME = "onnxruntime-$ORT_VERSION-dml-slim.jar"
     private const val MAVEN_URL =
         "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime/$ORT_VERSION/onnxruntime-$ORT_VERSION.jar"
+    private const val DML_NUGET_URL =
+        "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/$ORT_VERSION/microsoft.ml.onnxruntime.directml.$ORT_VERSION.nupkg"
 
     private val mutex = Mutex()
 
@@ -63,6 +65,38 @@ object OnnxRuntimeLoader {
         if (isInstalled()) RuntimeDownloadStatus.Ready else RuntimeDownloadStatus.NotInstalled
     )
     val runtimeStatus = _runtimeStatus.asStateFlow()
+
+    fun isDirectMlSupported(): Boolean {
+        if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) return false
+        val bridge = sharedBridgeLoader
+        if (bridge != null) {
+            val providers = runCatching {
+                val envCls = bridge.loadClass("ai.onnxruntime.OrtEnvironment")
+                val avail = envCls.getMethod("getAvailableProviders").invoke(null) as? Iterable<*>
+                avail?.map { it?.toString().orEmpty() }.orEmpty()
+            }.getOrDefault(emptyList())
+            if (providers.any { it.contains("DIRECT_ML", ignoreCase = true) || it.contains("DML", ignoreCase = true) }) {
+                return true
+            }
+        }
+        return jarFile.exists() && jarFile.name.contains("-dml")
+    }
+
+    fun releaseColorizationMemory() {
+        runCatching { cachedColorizationEngine?.closeSession() }
+    }
+
+    fun releaseTranslationMemory() {
+        runCatching { cachedTranslationEngine?.closeAll() }
+    }
+
+    fun releaseIdleAiMemory(keepColorization: Boolean = false, keepTranslation: Boolean = false) {
+        if (!keepColorization) releaseColorizationMemory()
+        if (!keepTranslation) releaseTranslationMemory()
+        if (!keepColorization || !keepTranslation) {
+            runCatching { cachedEngine?.closeSession() }
+        }
+    }
 
     /**
      * Ensures the ONNX Runtime JAR is downloaded and returns the ready [PanelDetectorEngine].
@@ -303,8 +337,20 @@ object OnnxRuntimeLoader {
                 throw IOException("Incomplete runtime download ($downloaded / $total bytes)")
             }
 
-            // Keep only Java classes + native libraries for the user's current OS
+            // On Windows, overlay Microsoft.ML.OnnxRuntime.DirectML native DLLs so GPU offload works out of the box
             val keepPrefix = currentPlatformNativePrefix()
+            val dmlOverrides = if (keepPrefix.startsWith("ai/onnxruntime/native/win-")) {
+                fetchWindowsDirectMlNatives(keepPrefix) { p ->
+                    onProgress((0.55f + p * 0.25f).coerceIn(0f, 1f))
+                }
+            } else emptyMap()
+
+            // Remove stale legacy runtime jars once the new runtime is ready
+            runtimeDir.listFiles { f ->
+                f.isFile && f.name.startsWith("onnxruntime-") && f.name.endsWith(".jar") && f.name != JAR_NAME
+            }?.forEach { runCatching { it.delete() } }
+
+            // Keep only Java classes + native libraries for the user's current OS
             ZipInputStream(rawTemp.inputStream().buffered()).use { zin ->
                 ZipOutputStream(slimTemp.outputStream().buffered()).use { zout ->
                     var entry = zin.nextEntry
@@ -314,11 +360,28 @@ object OnnxRuntimeLoader {
                                 !entryName.startsWith(keepPrefix)
                         if (!isOtherOsNative) {
                             zout.putNextEntry(ZipEntry(entryName))
-                            if (!entry.isDirectory) zin.copyTo(zout)
+                            if (!entry.isDirectory) {
+                                val overrideBytes = dmlOverrides[entryName]
+                                if (overrideBytes != null) {
+                                    zout.write(overrideBytes)
+                                } else {
+                                    zin.copyTo(zout)
+                                }
+                            }
                             zout.closeEntry()
                         }
                         zin.closeEntry()
                         entry = zin.nextEntry
+                    }
+                    // Include any extra DirectML native binaries not present in base Maven jar
+                    dmlOverrides.forEach { (entryName, bytes) ->
+                        if (!entryName.endsWith("onnxruntime.dll") && !entryName.endsWith("onnxruntime_providers_shared.dll")) {
+                            runCatching {
+                                zout.putNextEntry(ZipEntry(entryName))
+                                zout.write(bytes)
+                                zout.closeEntry()
+                            }
+                        }
                     }
                 }
             }
@@ -334,6 +397,61 @@ object OnnxRuntimeLoader {
             throw e
         } finally {
             conn.disconnect()
+        }
+    }
+
+    private fun fetchWindowsDirectMlNatives(
+        keepPrefix: String,
+        onProgress: (Float) -> Unit
+    ): Map<String, ByteArray> {
+        val archFolder = if (keepPrefix.contains("arm64")) "win-arm64" else "win-x64"
+        val nupkgTemp = File(runtimeDir, "dml-$ORT_VERSION.nupkg.tmp")
+        nupkgTemp.delete()
+        return try {
+            val conn = (URI(DML_NUGET_URL).toURL().openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15_000
+                readTimeout = 60_000
+                setRequestProperty("User-Agent", "KotatsuDesktop")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return emptyMap()
+                val total = conn.contentLengthLong
+                var dl = 0L
+                conn.inputStream.use { input ->
+                    nupkgTemp.outputStream().buffered(64 * 1024).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r == -1) break
+                            output.write(buf, 0, r)
+                            dl += r
+                            if (total > 0L) onProgress((dl.toFloat() / total).coerceIn(0f, 1f))
+                        }
+                    }
+                }
+            } finally {
+                conn.disconnect()
+            }
+            val prefix = "runtimes/$archFolder/native/"
+            val result = linkedMapOf<String, ByteArray>()
+            ZipInputStream(nupkgTemp.inputStream().buffered()).use { zin ->
+                var entry = zin.nextEntry
+                while (entry != null) {
+                    val name = entry.name
+                    if (!entry.isDirectory && name.startsWith(prefix) && name.endsWith(".dll", ignoreCase = true)) {
+                        val fileName = name.substringAfterLast('/')
+                        result["$keepPrefix$fileName"] = zin.readBytes()
+                    }
+                    zin.closeEntry()
+                    entry = zin.nextEntry
+                }
+            }
+            result
+        } catch (_: Throwable) {
+            emptyMap()
+        } finally {
+            nupkgTemp.delete()
         }
     }
 }

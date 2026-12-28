@@ -70,27 +70,45 @@ class OnnxColorizationEngineImpl : ColorizationEngine {
         preferDirectMl: Boolean,
         disableMemArena: Boolean = false
     ): Pair<OrtSession.SessionOptions, String> {
+        val cappedThreads = cpuThreads.coerceIn(1, 8)
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(cpuThreads.coerceIn(1, 16))
+            setIntraOpNumThreads(cappedThreads)
             setInterOpNumThreads(1)
             setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            // Disable unbounded native arena pre-allocation to prevent multi-GB RAM spikes when
+            // translation + colorization sessions coexist.
+            runCatching { setCPUArenaAllocator(false) }
             if (disableMemArena) {
-                runCatching { setCPUArenaAllocator(false) }
                 runCatching { setMemoryPatternOptimization(false) }
             }
         }
         var usedProvider = "CPUExecutionProvider"
         if (preferDirectMl) {
-            val dmlResult = runCatching {
-                val method = opts.javaClass.getMethod("addDirectML", Int::class.javaPrimitiveType)
-                method.invoke(opts, 0)
-            }
-            if (dmlResult.isSuccess) {
+            val dmlResult = tryEnableDirectMl(opts)
+            if (dmlResult) {
+                runCatching { opts.setMemoryPatternOptimization(false) }
                 usedProvider = "DirectMLExecutionProvider"
             }
         }
         return opts to usedProvider
+    }
+
+    private fun tryEnableDirectMl(opts: OrtSession.SessionOptions): Boolean {
+        val viaEp = runCatching {
+            val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
+                "addExecutionProvider",
+                String::class.java,
+                Map::class.java
+            )
+            m.isAccessible = true
+            m.invoke(opts, "DML", mapOf("device_id" to "0"))
+        }
+        if (viaEp.isSuccess) return true
+        return runCatching {
+            val method = opts.javaClass.getMethod("addDirectML", Int::class.javaPrimitiveType)
+            method.invoke(opts, 0)
+        }.isSuccess
     }
 
     private fun createSessionWithCpuFallback(

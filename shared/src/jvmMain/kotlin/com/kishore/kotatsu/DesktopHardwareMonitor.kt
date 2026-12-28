@@ -46,7 +46,7 @@ object DesktopHardwareMonitor {
         val effectiveGpuVramMb = gpuMetrics?.third?.takeIf { it > 0L } ?: base.gpuVramMb
         val gpuLoadPct = gpuMetrics?.second ?: -1
         val gpuUsedVram = gpuMetrics?.fourth ?: -1L
-        val dmlReady = preferGpu && System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true) &&
+        val dmlReady = preferGpu && OnnxRuntimeLoader.isDirectMlSupported() &&
             effectiveGpuName.isNotBlank() && !effectiveGpuName.contains("Microsoft Basic", ignoreCase = true)
 
         base.copy(
@@ -77,7 +77,7 @@ object DesktopHardwareMonitor {
         val totalRamMb = (totalRamBytes / (1024L * 1024L)).coerceAtLeast(1L)
         val usedRamMb = ((totalRamBytes - freeRamBytes).coerceAtLeast(0L) / (1024L * 1024L)).coerceIn(0L, totalRamMb)
 
-        val dmlReady = preferGpu && System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true) &&
+        val dmlReady = preferGpu && OnnxRuntimeLoader.isDirectMlSupported() &&
             staticHw.gpuName.isNotBlank() && !staticHw.gpuName.contains("Microsoft Basic", ignoreCase = true)
         return DesktopHardwareSnapshot(
             cpuName = staticHw.cpuName,

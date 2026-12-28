@@ -90,11 +90,32 @@ class OnnxRuntimeEngineImpl : PanelDetectorEngine {
         if (existing != null && activeModelPath == path) return existing
 
         closeSession()
-        val opts = OrtSession.SessionOptions().apply {
+        val dmlOpts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(2)
+            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            runCatching { setCPUArenaAllocator(false) }
+            val ok = runCatching {
+                val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
+                    "addExecutionProvider",
+                    String::class.java,
+                    Map::class.java
+                )
+                m.isAccessible = true
+                m.invoke(this, "DML", mapOf("device_id" to "0"))
+            }.isSuccess || runCatching {
+                javaClass.getMethod("addDirectML", Int::class.javaPrimitiveType).invoke(this, 0)
+            }.isSuccess
+            if (ok) runCatching { setMemoryPatternOptimization(false) }
         }
 
-        val created = opts.use { environment.createSession(path, it) }
+        val created = try {
+            dmlOpts.use { environment.createSession(path, it) }
+        } catch (_: Throwable) {
+            OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(2)
+                runCatching { setCPUArenaAllocator(false) }
+            }.use { environment.createSession(path, it) }
+        }
         activeSession = created
         activeModelPath = path
         return created
