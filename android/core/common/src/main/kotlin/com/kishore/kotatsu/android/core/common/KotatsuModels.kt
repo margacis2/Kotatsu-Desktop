@@ -265,7 +265,11 @@ data class AndroidSettings(
     val autoAdvanceNextChapter: Boolean = false,
     val autoResumeAfterBackground: Boolean = false,
     val trackReadingActivity: Boolean = true,
-    val autoSyncTrackers: Boolean = false
+    val autoSyncTrackers: Boolean = false,
+    // Universal Hardware Profile Override & Artifact Sync
+    val capabilityProfileOverride: String = "AUTO",
+    val preferQuantizedAiModels: Boolean = true,
+    val syncProcessedArtifacts: Boolean = true
 ) {
     val pcAiOffloadMode: AndroidPcAiOffloadMode
         get() = runCatching { AndroidPcAiOffloadMode.valueOf(pcAiOffloadModeName) }

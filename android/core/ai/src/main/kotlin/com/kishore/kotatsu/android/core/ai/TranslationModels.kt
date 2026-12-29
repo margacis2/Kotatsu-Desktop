@@ -1,5 +1,6 @@
 package com.kishore.kotatsu.android.core.ai
 
+import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.graphics.Bitmap
 import com.kishore.kotatsu.android.core.common.AndroidAiPerformanceProfile
@@ -283,7 +284,7 @@ interface TypesetterEngine {
 }
 
 internal object OrtTranslationSupport {
-    fun createCpuSessionOptions(threads: Int): OrtSession.SessionOptions {
+    fun createCpuSessionOptions(threads: Int, preferXnnpack: Boolean = true): OrtSession.SessionOptions {
         val eff = threads.coerceIn(1, 4)
         return OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(eff)
@@ -291,6 +292,40 @@ internal object OrtTranslationSupport {
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
             runCatching { setCPUArenaAllocator(false) }
             runCatching { setMemoryPatternOptimization(false) }
+            if (preferXnnpack) {
+                runCatching { addXnnpack(mapOf("intra_op_num_threads" to eff.toString())) }
+            }
+        }
+    }
+
+    fun createSessionWithFallback(
+        env: OrtEnvironment,
+        modelPath: String,
+        modelId: String,
+        threads: Int
+    ): OrtSession {
+        val useXnn = !com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
+            modelId,
+            com.kishore.kotatsu.companion.core.AiBackendType.XNNPACK
+        )
+        if (useXnn) {
+            val opts = createCpuSessionOptions(threads, preferXnnpack = true)
+            try {
+                return env.createSession(modelPath, opts)
+            } catch (_: Throwable) {
+                com.kishore.kotatsu.companion.core.BackendFailureTracker.recordFailure(
+                    modelId,
+                    com.kishore.kotatsu.companion.core.AiBackendType.XNNPACK
+                )
+            } finally {
+                runCatching { opts.close() }
+            }
+        }
+        val cpuOpts = createCpuSessionOptions(threads, preferXnnpack = false)
+        return try {
+            env.createSession(modelPath, cpuOpts)
+        } finally {
+            runCatching { cpuOpts.close() }
         }
     }
 

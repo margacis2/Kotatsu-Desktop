@@ -842,4 +842,75 @@ class CompanionApiClient(
         ).onSuccess { (manga, chapter) ->
             db.upsertMangaAndChapter(manga, chapter)
         }
+
+    suspend fun fetchRemoteArtifactManifest(pc: PairedPcEntity, chapterId: Long? = null): Result<ProcessedArtifactManifestDto> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (base, client) = resolveBaseUrl(pc)
+                val q = if (chapterId != null) "?chapterId=$chapterId" else ""
+                val req = Request.Builder()
+                    .url("$base/api/v1/artifacts/manifest$q")
+                    .header("Authorization", "Bearer ${pc.bearerToken}")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("Artifact manifest failed: HTTP ${resp.code}")
+                    json.decodeFromString<ProcessedArtifactManifestDto>(resp.body.string())
+                }
+            }
+        }
+
+    suspend fun downloadRemoteArtifactBytes(
+        pc: PairedPcEntity,
+        descriptor: ProcessedArtifactDescriptorDto
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (base, client) = resolveBaseUrl(pc)
+            val req = Request.Builder()
+                .url("$base/api/v1/artifacts/download?artifactId=${Uri.encode(descriptor.artifactId)}")
+                .header("Authorization", "Bearer ${pc.bearerToken}")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Artifact download failed: HTTP ${resp.code}")
+                val lenHeader = resp.header("Content-Length")?.trim()?.toLongOrNull()
+                if (lenHeader != null && lenHeader > 24L * 1024L * 1024L) {
+                    error("Artifact exceeds 24 MB safety limit")
+                }
+                val bytes = resp.body.bytes()
+                if (bytes.size > 24 * 1024 * 1024) error("Artifact exceeds 24 MB safety limit")
+                ImageSecurityValidator.validateImageBytes(bytes)
+                val actualSha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                require(CompanionCrypto.constantTimeEquals(actualSha.lowercase(), descriptor.artifactSha256.lowercase())) {
+                    "Downloaded artifact SHA-256 mismatch"
+                }
+                bytes
+            }
+        }
+    }
+
+    suspend fun uploadProcessedArtifact(
+        pc: PairedPcEntity,
+        descriptor: ProcessedArtifactDescriptorDto,
+        imageBytes: ByteArray
+    ): Result<ArtifactUploadResponseDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            ImageSecurityValidator.validateImageBytes(imageBytes)
+            val (base, client) = resolveBaseUrl(pc)
+            val payload = kotlinx.serialization.json.buildJsonObject {
+                put("descriptor", json.encodeToJsonElement(ProcessedArtifactDescriptorDto.serializer(), descriptor))
+                put("imageBase64", kotlinx.serialization.json.JsonPrimitive(android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)))
+            }.toString()
+            val req = Request.Builder()
+                .url("$base/api/v1/artifacts/upload")
+                .header("Authorization", "Bearer ${pc.bearerToken}")
+                .post(payload.toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Artifact upload failed: HTTP ${resp.code}")
+                json.decodeFromString<ArtifactUploadResponseDto>(resp.body.string())
+            }
+        }
+    }
 }

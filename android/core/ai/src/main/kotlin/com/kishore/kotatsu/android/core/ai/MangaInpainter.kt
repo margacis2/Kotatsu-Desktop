@@ -149,15 +149,10 @@ class MangaInpainter(
         if (cur != null && activeKey == key) return cur
         closeSessionsLocked()
         val env = OrtEnvironment.getEnvironment()
-        val opts = OrtTranslationSupport.createCpuSessionOptions(eff)
-        return try {
-            val s = env.createSession(file.absolutePath, opts)
-            activeSession = s
-            activeKey = key
-            s
-        } finally {
-            runCatching { opts.close() }
-        }
+        val s = OrtTranslationSupport.createSessionWithFallback(env, file.absolutePath, spec.id, eff)
+        activeSession = s
+        activeKey = key
+        return s
     }
 
     private fun inpaintWindowInto(

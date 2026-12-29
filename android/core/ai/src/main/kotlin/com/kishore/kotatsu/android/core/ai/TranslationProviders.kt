@@ -151,16 +151,11 @@ class OpusMtOnnxTranslator(
         val vocabFile = modelManager.componentFile(spec, "vocab") ?: error("Missing ${spec.name} vocab.json")
 
         val env = OrtEnvironment.getEnvironment()
-        val opts = OrtTranslationSupport.createCpuSessionOptions(threads)
-        try {
-            encSession = env.createSession(encFile.absolutePath, opts)
-            decSession = env.createSession(decFile.absolutePath, opts)
-            tokenizer = SentencePieceUnigramTokenizer.load(srcSpm, tgtSpm, vocabFile)
-            activeSpec = spec
-            loadedModelId = spec.id
-        } finally {
-            runCatching { opts.close() }
-        }
+        encSession = OrtTranslationSupport.createSessionWithFallback(env, encFile.absolutePath, "${spec.id}_enc", threads)
+        decSession = OrtTranslationSupport.createSessionWithFallback(env, decFile.absolutePath, "${spec.id}_dec", threads)
+        tokenizer = SentencePieceUnigramTokenizer.load(srcSpm, tgtSpm, vocabFile)
+        activeSpec = spec
+        loadedModelId = spec.id
     }
 
     private fun runSingleMarianInference(

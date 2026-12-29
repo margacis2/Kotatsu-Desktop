@@ -994,6 +994,135 @@ fun SettingsScreen(
         }
 
         item {
+            var diagRefreshTick by remember { mutableIntStateOf(0) }
+            var benchmarkOutput by remember { mutableStateOf<String?>(null) }
+            var benchmarkRunning by remember { mutableStateOf(false) }
+            val hwCaps = remember(diagRefreshTick) { colorManager.inspectHardwareCapabilities() }
+            val execPlan = remember(settings.capabilityProfileOverride, settings.executionPref, settings.colorLongSide, diagRefreshTick) {
+                colorManager.buildExecutionPlan(settings)
+            }
+            val colorCompat = remember(settings.activeColorModelId, execPlan) {
+                com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.evaluateColorModelCompatibility(
+                    com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog.getSpec(settings.activeColorModelId),
+                    hwCaps,
+                    execPlan
+                )
+            }
+            val unsafeList = remember(diagRefreshTick) {
+                com.kishore.kotatsu.companion.core.BackendFailureTracker.listMarkedUnsafe()
+            }
+            EditorialCard {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Universal Hardware & Diagnostics", style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = { diagRefreshTick++ }) { Text("Refresh") }
+                    }
+                    Text(
+                        "${hwCaps.osVersionName} (API ${hwCaps.apiLevel}) • ${hwCaps.cpuArchitecture} (${hwCaps.cpuCores} cores)",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        "GPU: ${hwCaps.gpuName} (${hwCaps.gpuVendor.label}) • GL ${hwCaps.openGlEsVersion.ifBlank { "N/A" }} • Vulkan=${if (hwCaps.vulkanSupported) hwCaps.vulkanVersion.ifBlank { "Yes" } else "No"} • NNAPI=${if (hwCaps.nnapiSupported) "Yes" else "No"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "RAM: ${hwCaps.availableRamMb} MB free / ${hwCaps.totalRamMb} MB • Storage: ${hwCaps.availableStorageMb} MB free • ${hwCaps.screenWidthPx}x${hwCaps.screenHeightPx}@${hwCaps.refreshRateHz.toInt()}Hz (${hwCaps.densityDpi}dpi) • Thermal: ${hwCaps.thermalState.label}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "Profile: ${execPlan.effectiveProfile.label} (Detected: ${execPlan.detectedProfile.label}) • Backends: ${execPlan.preferredBackendOrder.joinToString { it.name }}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        "Adaptive Limits: Decode<=${execPlan.maxImageDecodeLongSidePx}px • MemCache=${execPlan.imageMemoryCacheMb}MB • DiskCache=${execPlan.imageDiskCacheMb}MB • Prefetch=${execPlan.prefetchPagesCount} • AI Side=${execPlan.aiColorLongSide}px/${execPlan.aiThreads}T",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text("Capability Profile Override", style = MaterialTheme.typography.labelLarge)
+                    val profOptions = listOf("AUTO") + com.kishore.kotatsu.companion.core.CapabilityProfile.entries.map { it.name }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(profOptions) { opt ->
+                            val label = if (opt == "AUTO") "Auto (${execPlan.detectedProfile.label})"
+                            else com.kishore.kotatsu.companion.core.CapabilityProfile.valueOf(opt).label
+                            FilterChip(
+                                selected = settings.capabilityProfileOverride.equals(opt, ignoreCase = true),
+                                onClick = { db.updateSettings(settings.copy(capabilityProfileOverride = opt)) },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    ToggleRow("Sync Processed Pages (Color / Translation) With PC", settings.syncProcessedArtifacts) {
+                        db.updateSettings(settings.copy(syncProcessedArtifacts = it))
+                    }
+                    if (!colorCompat.compatible || colorCompat.warnings.isNotEmpty() || execPlan.adaptationReasons.isNotEmpty() || unsafeList.isNotEmpty()) {
+                        val warns = buildList {
+                            colorCompat.blockingReason?.let { add(it) }
+                            addAll(colorCompat.warnings)
+                            addAll(execPlan.adaptationReasons)
+                            if (unsafeList.isNotEmpty()) add("Bypassed unstable backends: ${unsafeList.joinToString()}")
+                        }
+                        Text(
+                            warns.joinToString(" • "),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (!colorCompat.compatible) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = !benchmarkRunning,
+                            onClick = {
+                                scope.launch {
+                                    benchmarkRunning = true
+                                    val report = withContext(Dispatchers.Default) {
+                                        val startHeap = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
+                                        val (_, pngEncodeMs) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                            val bmp = android.graphics.Bitmap.createBitmap(1080, 1520, android.graphics.Bitmap.Config.ARGB_8888)
+                                            bmp.eraseColor(android.graphics.Color.WHITE)
+                                            val baos = java.io.ByteArrayOutputStream()
+                                            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, baos)
+                                            bmp.recycle()
+                                            baos.toByteArray()
+                                        }
+                                        val (rawBytes, _) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                            val bmp = android.graphics.Bitmap.createBitmap(1080, 1520, android.graphics.Bitmap.Config.ARGB_8888)
+                                            val baos = java.io.ByteArrayOutputStream()
+                                            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, baos)
+                                            bmp.recycle()
+                                            baos.toByteArray()
+                                        }
+                                        val (_, jpegDecodeMs) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                            android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)?.recycle()
+                                        }
+                                        val peakHeap = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
+                                        "Measured (1080x1520) • Decode=${"%.1f".format(jpegDecodeMs)}ms • Encode=${"%.1f".format(pngEncodeMs)}ms • Heap=${startHeap}->${peakHeap}MB • Model=${colorCompat.modelName} (${colorCompat.recommendedBackend.label})"
+                                    }
+                                    benchmarkOutput = report
+                                    benchmarkRunning = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (benchmarkRunning) "Benchmarking..." else "Run Benchmark")
+                        }
+                        if (unsafeList.isNotEmpty()) {
+                            OutlinedButton(onClick = {
+                                com.kishore.kotatsu.companion.core.BackendFailureTracker.reset()
+                                diagRefreshTick++
+                                statusBanner = "Reset backend circuit breakers."
+                            }) { Text("Reset Backends") }
+                        }
+                    }
+                    if (!benchmarkOutput.isNullOrBlank()) {
+                        Text(benchmarkOutput!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+
+        item {
             EditorialCard(onClick = { showAiTutorials = true }) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),

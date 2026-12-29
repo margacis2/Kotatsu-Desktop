@@ -128,15 +128,10 @@ class OnnxTextDetector(
         if (cur != null && activeKey == key) return cur
         closeSessionsLocked()
         val env = OrtEnvironment.getEnvironment()
-        val opts = OrtTranslationSupport.createCpuSessionOptions(effThreads)
-        return try {
-            val sess = env.createSession(modelFile.absolutePath, opts)
-            activeSession = sess
-            activeKey = key
-            sess
-        } finally {
-            runCatching { opts.close() }
-        }
+        val sess = OrtTranslationSupport.createSessionWithFallback(env, modelFile.absolutePath, spec.id, effThreads)
+        activeSession = sess
+        activeKey = key
+        return sess
     }
 
     private fun detectRtDetrPagedOrSliced(

@@ -27,6 +27,7 @@ import com.kishore.kotatsu.android.core.common.AndroidAiPerformanceProfile
 import com.kishore.kotatsu.android.core.common.AndroidChapterEntity
 import com.kishore.kotatsu.android.core.common.AndroidColorizedPageRecord
 import com.kishore.kotatsu.android.core.common.AndroidExecutionPreference
+import com.kishore.kotatsu.android.core.common.AndroidHardwareDetector
 import com.kishore.kotatsu.android.core.common.AndroidMangaEntity
 import com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode
 import com.kishore.kotatsu.android.core.common.AndroidSettings
@@ -341,97 +342,50 @@ class AndroidColorizationManager(
         _chapterProgress.value = _chapterProgress.value.toMutableMap().apply { put(chapterId, progress) }
     }
 
+    fun availableOrtProviderNames(): List<String> = runCatching {
+        OrtEnvironment.getAvailableProviders().map { it.name }
+    }.getOrDefault(emptyList())
+
+    fun inspectHardwareCapabilities(): UniversalHardwareCapabilities =
+        AndroidHardwareDetector.inspect(context, availableOrtProviderNames())
+
+    fun buildExecutionPlan(s: AndroidSettings = db.settings.value): AdaptiveExecutionPlan =
+        AndroidHardwareDetector.buildExecutionPlan(context, s, availableOrtProviderNames())
+
     fun inspectDeviceHardware(): DeviceHardwareCapability {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am?.getMemoryInfo(mi)
-        val totalRamMb = mi.totalMem / (1024L * 1024L)
-        val availRamMb = mi.availMem / (1024L * 1024L)
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val powerSave = pm?.isPowerSaveMode == true
-        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-        val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 } ?: 100
-        val isCharging = bm?.isCharging ?: false
-        val thermalLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            when (pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) {
-                PowerManager.THERMAL_STATUS_NONE -> "Nominal"
-                PowerManager.THERMAL_STATUS_LIGHT -> "Warm"
-                PowerManager.THERMAL_STATUS_MODERATE -> "Moderate Load"
-                PowerManager.THERMAL_STATUS_SEVERE -> "Hot (Throttled)"
-                PowerManager.THERMAL_STATUS_CRITICAL,
-                PowerManager.THERMAL_STATUS_EMERGENCY -> "Overheated"
-                else -> "Normal"
-            }
-        } else {
-            "Normal"
-        }
-        val rec = when {
-            powerSave || totalRamMb <= 4200L -> AndroidAiPerformanceProfile.BATTERY_SAVER
-            totalRamMb >= 7500L && availRamMb >= 2500L -> AndroidAiPerformanceProfile.PERFORMANCE
-            else -> AndroidAiPerformanceProfile.BALANCED
+        val caps = inspectHardwareCapabilities()
+        val plan = buildExecutionPlan()
+        val legacyRec = when (plan.detectedProfile) {
+            CapabilityProfile.LOW_RESOURCE, CapabilityProfile.ENTRY_LEVEL -> AndroidAiPerformanceProfile.BATTERY_SAVER
+            CapabilityProfile.HIGH_PERFORMANCE, CapabilityProfile.WORKSTATION_CLASS -> AndroidAiPerformanceProfile.PERFORMANCE
+            CapabilityProfile.BALANCED -> AndroidAiPerformanceProfile.BALANCED
         }
         return DeviceHardwareCapability(
-            totalRamMb = totalRamMb,
-            availRamMb = availRamMb,
-            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
-            supportsNnapi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1,
-            thermalStatusLabel = thermalLabel,
-            batteryPercent = batteryPct,
-            isCharging = isCharging,
-            isPowerSaveMode = powerSave,
-            recommendedProfile = rec
+            totalRamMb = caps.totalRamMb,
+            availRamMb = caps.availableRamMb,
+            cpuCores = caps.cpuCores,
+            supportsNnapi = caps.nnapiSupported,
+            thermalStatusLabel = caps.thermalState.label,
+            batteryPercent = caps.batteryPercent,
+            isCharging = caps.isCharging,
+            isPowerSaveMode = caps.isPowerSaveMode,
+            recommendedProfile = legacyRec
         )
     }
 
     fun resolveEffectiveAiBudget(s: AndroidSettings = db.settings.value): AiExecutionBudget {
-        val hw = inspectDeviceHardware()
-        val profile = runCatching { AndroidAiPerformanceProfile.valueOf(s.aiPerformanceProfileName) }
-            .getOrDefault(AndroidAiPerformanceProfile.BALANCED)
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val criticalThermal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            (pm?.currentThermalStatus ?: 0) >= PowerManager.THERMAL_STATUS_CRITICAL
-        val severeThermal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-            (pm?.currentThermalStatus ?: 0) >= PowerManager.THERMAL_STATUS_SEVERE
-
-        val criticallyLowMemory = hw.availRamMb in 1..140
-        val lowMemory = hw.availRamMb in 1..320
-        val lowBattery = !hw.isCharging && hw.batteryPercent <= 12
-
-        val baseSide = when (profile) {
-            AndroidAiPerformanceProfile.BATTERY_SAVER -> 384
-            AndroidAiPerformanceProfile.BALANCED -> (s.colorLongSide * s.colorizeQualityScale).toInt().coerceIn(384, 512)
-            AndroidAiPerformanceProfile.PERFORMANCE -> (s.colorLongSide * s.colorizeQualityScale).toInt().coerceIn(448, 768)
-        }
-        val safeSide = when {
-            lowMemory -> 352
-            hw.totalRamMb <= 4200L -> baseSide.coerceAtMost(512)
-            hw.availRamMb in 1..650 -> baseSide.coerceAtMost(512)
-            else -> baseSide
-        }
-        val threads = when (profile) {
-            AndroidAiPerformanceProfile.BATTERY_SAVER -> hw.cpuCores.coerceAtMost(2)
-            AndroidAiPerformanceProfile.BALANCED -> s.cpuThreads.coerceIn(1, hw.cpuCores.coerceAtMost(4))
-            AndroidAiPerformanceProfile.PERFORMANCE -> s.cpuThreads.coerceIn(2, hw.cpuCores.coerceAtMost(6))
-        }
-        val depth = when (profile) {
-            AndroidAiPerformanceProfile.BATTERY_SAVER -> 1
-            AndroidAiPerformanceProfile.BALANCED -> s.autoColorizeQueueDepth.coerceIn(1, 3)
-            AndroidAiPerformanceProfile.PERFORMANCE -> s.autoColorizeQueueDepth.coerceIn(1, 5)
-        }
+        val plan = buildExecutionPlan(s)
         val pauseNote = when {
             !s.backgroundAiEnabled -> "Background AI disabled"
-            criticalThermal -> "Device overheating — AI auto-queue paused"
-            criticallyLowMemory -> "Critically low RAM (${hw.availRamMb} MB) — AI auto-queue paused"
-            severeThermal && hw.isPowerSaveMode && !hw.isCharging -> "Thermal & power-saver active — AI auto-queue paused"
-            lowBattery && profile == AndroidAiPerformanceProfile.BATTERY_SAVER -> "Battery critical (${hw.batteryPercent}%)"
+            !plan.allowBackgroundWork && plan.adaptationReasons.isNotEmpty() -> plan.adaptationReasons.first()
             else -> null
         }
         return AiExecutionBudget(
-            longSide = safeSide,
-            threads = threads.coerceAtLeast(1),
-            queueDepth = depth,
+            longSide = plan.aiColorLongSide,
+            threads = plan.aiThreads,
+            queueDepth = s.autoColorizeQueueDepth.coerceIn(1, plan.maxConcurrentAiJobs + 2),
             pauseBackgroundQueue = pauseNote != null,
-            statusNote = pauseNote
+            statusNote = pauseNote ?: plan.adaptationReasons.firstOrNull()
         )
     }
 
@@ -791,6 +745,113 @@ class AndroidColorizationManager(
         return if (f.exists() && f.length() > 256L) f else null
     }
 
+    fun listLocalProcessedArtifacts(chapterIdFilter: Long? = null): List<ProcessedArtifactDescriptorDto> {
+        val byPage = db.colorizedPages.value
+        val mangaById = db.mangaList.value.associateBy { it.mangaId }
+        val chaptersById = db.chaptersByManga.value.values.flatten().associateBy { it.chapterId }
+        val devId = db.settings.value.deviceId.ifBlank { "android" }
+        val out = mutableListOf<ProcessedArtifactDescriptorDto>()
+
+        for ((pageKey, recs) in byPage) {
+            val latest = recs.maxByOrNull { it.createdAt } ?: continue
+            val f = File(latest.outputPath)
+            if (!f.exists() || f.length() <= 128L) continue
+            val parts = pageKey.split(':')
+            val chId = parts.firstNotNullOfOrNull { it.toLongOrNull()?.takeIf { id -> id in chaptersById } } ?: 0L
+            if (chapterIdFilter != null && chId != chapterIdFilter) continue
+            val ch = chaptersById[chId]
+            val mangaId = ch?.mangaId ?: 0L
+            val manga = mangaById[mangaId]
+            val idxPart = parts.getOrNull(parts.lastIndex - 1)?.toIntOrNull() ?: 0
+            val sha = runCatching {
+                val md = MessageDigest.getInstance("SHA-256")
+                FileInputStream(f).use { inp ->
+                    val buf = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                md.digest().joinToString("") { "%02x".format(it) }
+            }.getOrDefault("")
+            if (sha.isBlank()) continue
+            val variant = if (pageKey.endsWith("|${ColorizationTaskIdentity.SOURCE_TRANSLATED}")) {
+                ProcessedArtifactVariant.TRANSLATED_COLOR
+            } else {
+                ProcessedArtifactVariant.ORIGINAL_COLOR
+            }
+            val seriesKey = manga?.seriesKey ?: "manga_$mangaId"
+            out.add(
+                ProcessedArtifactDescriptorDto(
+                    artifactId = ProcessedArtifactSyncPlanner.buildStableArtifactId(
+                        seriesKey = seriesKey,
+                        chapterId = chId,
+                        pageIndex = idxPart,
+                        pageContentSha256 = "",
+                        variant = variant,
+                        targetLanguage = db.settings.value.translationTargetLang
+                    ),
+                    seriesKey = seriesKey,
+                    mangaId = mangaId,
+                    chapterId = chId,
+                    pageIndex = idxPart,
+                    pageContentSha256 = "",
+                    variant = variant,
+                    targetLanguage = db.settings.value.translationTargetLang,
+                    modelId = latest.modelId,
+                    presetName = latest.presetName,
+                    styleName = latest.styleName,
+                    artifactSha256 = sha,
+                    sizeBytes = f.length(),
+                    updatedAt = latest.createdAt,
+                    sourceDeviceId = devId
+                )
+            )
+        }
+        return out
+    }
+
+    fun installSyncedColorizedArtifact(
+        desc: ProcessedArtifactDescriptorDto,
+        bytes: ByteArray,
+        pageKey: String
+    ): Result<File> = runCatching {
+        ImageSecurityValidator.validateImageBytes(bytes)
+        val actualSha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        require(CompanionCrypto.constantTimeEquals(actualSha.lowercase(), desc.artifactSha256.lowercase())) {
+            "Synced colorized artifact failed SHA-256 verification"
+        }
+        val dir = pcSyncedDirForChapter(desc.chapterId).apply { mkdirs() }
+        val suffix = if (desc.variant == ProcessedArtifactVariant.TRANSLATED_COLOR) "_tr" else ""
+        val dest = File(dir, "p_${desc.pageIndex.toString().padStart(4, '0')}$suffix.png")
+        val existingLatest = db.colorizedPages.value[pageKey]?.maxByOrNull { it.createdAt }
+        if (existingLatest != null && existingLatest.createdAt > desc.updatedAt && File(existingLatest.outputPath).exists()) {
+            return@runCatching File(existingLatest.outputPath)
+        }
+        val tmp = File(dir, "${dest.name}.tmp")
+        tmp.writeBytes(bytes)
+        if (dest.exists()) dest.delete()
+        if (!tmp.renameTo(dest)) {
+            tmp.copyTo(dest, overwrite = true)
+            tmp.delete()
+        }
+        db.saveColorizedPageRecord(
+            AndroidColorizedPageRecord(
+                id = sha256Short("synced:${desc.artifactId}"),
+                pageKey = pageKey,
+                modelId = desc.modelId.ifBlank { "pc_synced" },
+                presetName = desc.presetName.ifBlank { "PC_SYNCED" },
+                styleName = desc.styleName.ifBlank { "PC_SYNCED" },
+                outputPath = dest.absolutePath,
+                createdAt = desc.updatedAt
+            )
+        )
+        db.markChapterHasColorizedLayer(desc.mangaId, desc.chapterId, true)
+        _completionEpoch.value = cacheEpochCounter.incrementAndGet()
+        dest
+    }
+
     fun pcSyncedDirForChapter(chapterId: Long): File =
         File(pcSyncedCacheDir, chapterId.toString())
 
@@ -838,9 +899,11 @@ class AndroidColorizationManager(
         // 1. Exact current model/style/preset/sourceVariant output takes top priority
         getCachedColorizedFile(pageKey, identity = identity)?.let { return it }
         if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
+            val pcTr = File(pcSyncedDirForChapter(chapter.chapterId), "p_${pageIndex.toString().padStart(4, '0')}_tr.png")
+            if (pcTr.exists() && pcTr.length() > 256L) return pcTr
             return null
         }
-        // 2. Check PC-synced colorized chapter page bundle for this chapter (ORIGINAL variant only)
+        // 2. Check PC-synced colorized chapter page bundle for this chapter (ORIGINAL variant)
         val pcFile = File(pcSyncedDirForChapter(chapter.chapterId), "p_${pageIndex.toString().padStart(4, '0')}.png")
         if (pcFile.exists() && pcFile.length() > 256L) return pcFile
         // 3. Optional fallback for chapter-wide CBZ export/sharing across models
@@ -2115,15 +2178,42 @@ class AndroidColorizationManager(
         ortSessionKey = ""
         val env = OrtEnvironment.getEnvironment()
 
-        val tryOrder = when (effectivePref) {
-            AndroidExecutionPreference.CPU_ONLY -> listOf(AndroidExecutionPreference.CPU_ONLY)
-            AndroidExecutionPreference.XNNPACK -> listOf(AndroidExecutionPreference.XNNPACK, AndroidExecutionPreference.CPU_ONLY)
-            AndroidExecutionPreference.NNAPI -> listOf(AndroidExecutionPreference.NNAPI, AndroidExecutionPreference.XNNPACK, AndroidExecutionPreference.CPU_ONLY)
-            AndroidExecutionPreference.AUTO -> listOf(AndroidExecutionPreference.XNNPACK, AndroidExecutionPreference.CPU_ONLY)
+        val caps = inspectHardwareCapabilities()
+        val plan = buildExecutionPlan()
+        val availProviders = availableOrtProviderNames()
+        val tryOrder = when {
+            forceSafeCpu -> listOf(AndroidExecutionPreference.CPU_ONLY)
+            effectivePref == AndroidExecutionPreference.CPU_ONLY -> listOf(AndroidExecutionPreference.CPU_ONLY)
+            effectivePref == AndroidExecutionPreference.NNAPI -> listOf(
+                AndroidExecutionPreference.NNAPI,
+                AndroidExecutionPreference.XNNPACK,
+                AndroidExecutionPreference.CPU_ONLY
+            )
+            else -> buildList {
+                val compat = AdaptivePerformanceEngine.evaluateColorModelCompatibility(spec, caps, plan)
+                for (b in compat.fallbackBackends) {
+                    when (b) {
+                        AiBackendType.XNNPACK -> add(AndroidExecutionPreference.XNNPACK)
+                        AiBackendType.NNAPI -> add(AndroidExecutionPreference.NNAPI)
+                        AiBackendType.CPU -> add(AndroidExecutionPreference.CPU_ONLY)
+                        else -> Unit
+                    }
+                }
+                if (AndroidExecutionPreference.XNNPACK !in this && availProviders.any { it.contains("XNNPACK", true) }) {
+                    add(AndroidExecutionPreference.XNNPACK)
+                }
+                if (AndroidExecutionPreference.CPU_ONLY !in this) add(AndroidExecutionPreference.CPU_ONLY)
+            }
         }
 
         var lastErr: Throwable? = null
         for (mode in tryOrder) {
+            val backendType = when (mode) {
+                AndroidExecutionPreference.NNAPI -> AiBackendType.NNAPI
+                AndroidExecutionPreference.XNNPACK -> AiBackendType.XNNPACK
+                else -> AiBackendType.CPU
+            }
+            if (!forceSafeCpu && BackendFailureTracker.isMarkedUnsafe(spec.id, backendType)) continue
             val (opts, label) = buildSessionOptionsFor(mode, threads, disableMemArena = heavyModel || forceSafeCpu)
             try {
                 val created = env.createSession(targetFile.absolutePath, opts)
@@ -2134,11 +2224,14 @@ class AndroidColorizationManager(
             } catch (t: Throwable) {
                 lastErr = t
                 if (mode == AndroidExecutionPreference.NNAPI) nnapiUnsafeModels.add(spec.id)
+                BackendFailureTracker.recordFailure(spec.id, backendType)
             } finally {
                 runCatching { opts.close() }
             }
         }
-        throw (lastErr ?: IllegalStateException("Unable to load ONNX session for ${spec.name}"))
+        val classified = AiErrorClassifier.classify(lastErr, contextHint = "colorize model load ${spec.id}")
+        _lastError.value = classified.userMessage
+        throw (lastErr ?: IllegalStateException(classified.userMessage))
     }
 
     private fun runOnnxInferenceWithFallback(
@@ -2171,12 +2264,19 @@ class AndroidColorizationManager(
             )
         } catch (err: Throwable) {
             if (err is CancellationException) throw err
-            // Evict any broken NNAPI/XNNPACK session cleanly and retry strictly on CPU
+            // Evict any broken NNAPI/XNNPACK session cleanly, record circuit-breaker failure & retry on CPU
             nnapiUnsafeModels.add(spec.id)
+            val failedBackend = when {
+                activeProviderLabel.contains("NNAPI", true) -> AiBackendType.NNAPI
+                activeProviderLabel.contains("XNNPACK", true) -> AiBackendType.XNNPACK
+                else -> AiBackendType.CPU
+            }
+            BackendFailureTracker.recordFailure(spec.id, failedBackend)
             runCatching { ortSession?.close() }
             ortSession = null
             ortSessionKey = ""
-            _lastProviderNote.value = "Switched ${spec.name} to safe CPU inference (${err.message?.take(48) ?: "EP fallback"})."
+            val classified = AiErrorClassifier.classify(err, contextHint = "${spec.id} $failedBackend")
+            _lastProviderNote.value = "Switched ${spec.name} to safe CPU inference (${classified.category.title})."
             runOnnxInferenceCore(
                 spec = spec,
                 prepared = prepared,

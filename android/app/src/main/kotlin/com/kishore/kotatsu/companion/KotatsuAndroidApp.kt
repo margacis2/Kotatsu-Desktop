@@ -18,6 +18,7 @@ import coil3.ImageLoader
 import com.kishore.kotatsu.android.core.ai.AndroidColorizationManager
 import com.kishore.kotatsu.android.core.ai.AndroidPanelDetector
 import com.kishore.kotatsu.android.core.ai.MangaTranslationManager
+import com.kishore.kotatsu.android.core.common.AndroidHardwareDetector
 import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.kishore.kotatsu.android.core.downloads.DownloadRepository
 import com.kishore.kotatsu.android.core.network.AndroidNetworkStack
@@ -77,6 +78,23 @@ class KotatsuAndroidApp : Application() {
         panelDetector = AndroidPanelDetector(database)
         imageLoader = networkStack.buildCoilImageLoader()
 
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            private var startedCount = 0
+            override fun onActivityCreated(a: android.app.Activity, b: android.os.Bundle?) = Unit
+            override fun onActivityStarted(a: android.app.Activity) {
+                startedCount++
+                AndroidHardwareDetector.setAppInBackground(false)
+            }
+            override fun onActivityResumed(a: android.app.Activity) = Unit
+            override fun onActivityPaused(a: android.app.Activity) = Unit
+            override fun onActivityStopped(a: android.app.Activity) {
+                startedCount = (startedCount - 1).coerceAtLeast(0)
+                if (startedCount == 0) AndroidHardwareDetector.setAppInBackground(true)
+            }
+            override fun onActivitySaveInstanceState(a: android.app.Activity, outState: android.os.Bundle) = Unit
+            override fun onActivityDestroyed(a: android.app.Activity) = Unit
+        })
+
         runCatching { scheduleBackgroundSync() }
         runCatching { scheduleFavoriteUpdatesCheck() }
     }
@@ -113,6 +131,10 @@ class KotatsuAndroidApp : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        AndroidHardwareDetector.recordTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            AndroidHardwareDetector.setAppInBackground(true)
+        }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {

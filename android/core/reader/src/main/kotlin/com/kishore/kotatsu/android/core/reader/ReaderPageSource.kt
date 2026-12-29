@@ -53,15 +53,18 @@ class ReaderPageSource private constructor(
     private val zipMutex = Any()
 
     private val memoryCache: LruCache<String, Bitmap> = run {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am?.getMemoryInfo(mi)
-        val totalMb = mi.totalMem / (1024L * 1024L)
-        val capKb = if (totalMb <= 4200L) 24 * 1024 else 52 * 1024
+        val caps = com.kishore.kotatsu.android.core.common.AndroidHardwareDetector.inspect(context)
+        val plan = com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(caps)
+        val capKb = (plan.imageMemoryCacheMb * 1024).coerceIn(12 * 1024, 96 * 1024)
         object : LruCache<String, Bitmap>(capKb) {
             override fun sizeOf(key: String, value: Bitmap): Int =
                 (value.allocationByteCount / 1024).coerceAtLeast(1)
         }
+    }
+
+    private fun adaptiveDecodePlan(): com.kishore.kotatsu.companion.core.AdaptiveExecutionPlan {
+        val caps = com.kishore.kotatsu.android.core.common.AndroidHardwareDetector.inspect(context)
+        return com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(caps)
     }
 
     fun pageStableKey(pageIndex: Int): String =
@@ -151,9 +154,10 @@ class ReaderPageSource private constructor(
         maxDimension: Int = 2048
     ): Bitmap? {
         if (pageIndex !in 0 until pageCount) return null
+        val effectiveMaxDim = minOf(maxDimension.coerceAtLeast(720), adaptiveDecodePlan().maxImageDecodeLongSidePx)
         val colorFile = colorizedOverrideFile?.takeIf { it.exists() && it.length() > 128L }
         val colorTag = if (colorFile != null) "${colorFile.name}:${colorFile.lastModified()}:${colorFile.length()}" else "orig"
-        val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$maxDimension"
+        val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$effectiveMaxDim"
         return memoryCache.get(cacheKey)?.takeIf { !it.isRecycled }
     }
 
@@ -166,18 +170,27 @@ class ReaderPageSource private constructor(
         if (pageIndex !in 0 until pageCount) return@withContext null
         currentCoroutineContext().ensureActive()
 
+        val plan = adaptiveDecodePlan()
+        val effectiveMaxDim = minOf(maxDimension.coerceAtLeast(720), plan.maxImageDecodeLongSidePx)
+        val preferCompact = plan.preferCompactBitmapFormat && colorizedOverrideFile == null
+
         val colorFile = colorizedOverrideFile?.takeIf { it.exists() && it.length() > 128L }
         val colorTag = if (colorFile != null) "${colorFile.name}:${colorFile.lastModified()}:${colorFile.length()}" else "orig"
-        val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$maxDimension"
+        val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$effectiveMaxDim"
         memoryCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
 
         val decoded = if (colorFile != null) {
-            decodeBoundedBitmap(colorFile, maxDimension)
+            decodeBoundedBitmap(colorFile, effectiveMaxDim, compactRgb565 = false)
+                ?: run {
+                    // Corrupted or unreadable processed file -> recover cleanly from original page bytes
+                    val origBytes = loadPageBytes(pageIndex)
+                    if (origBytes.isEmpty()) null else decodeBoundedBitmap(origBytes, effectiveMaxDim, compactRgb565 = preferCompact)
+                }
         } else {
             val bytes = loadPageBytes(pageIndex)
             if (bytes.isEmpty()) null else {
                 pageHashes.putIfAbsent(pageIndex, sha256Hex(bytes))
-                decodeBoundedBitmap(bytes, maxDimension)
+                decodeBoundedBitmap(bytes, effectiveMaxDim, compactRgb565 = preferCompact)
             }
         } ?: return@withContext null
 
@@ -263,34 +276,44 @@ class ReaderPageSource private constructor(
             if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
         }
 
-    private fun decodeBoundedBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+    private fun decodeBoundedBitmap(bytes: ByteArray, maxDim: Int, compactRgb565: Boolean = false): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val sample = computeSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (compactRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
-    private fun decodeBoundedBitmap(file: File, maxDim: Int): Bitmap? {
+    private fun decodeBoundedBitmap(file: File, maxDim: Int, compactRgb565: Boolean = false): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         val sample = computeSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (compactRgb565) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
         return BitmapFactory.decodeFile(file.absolutePath, opts)
     }
 
     private fun computeSampleSize(w: Int, h: Int, maxDim: Int): Int {
         var s = 1
-        while (maxOf(w / s, h / s) > maxDim) s *= 2
-        return s
+        val isTallWebtoon = h > w * 2.4f
+        val maxDecodeBytes = maxDim.toLong() * maxDim.toLong() * 4L
+        if (isTallWebtoon) {
+            // Preserve crisp horizontal width on tall Webtoon strips while capping total pixel memory
+            val maxW = maxDim.coerceAtMost(1440)
+            while ((w / s) > maxW || ((w / s).toLong() * (h / s).toLong() * 4L) > maxDecodeBytes) {
+                s *= 2
+            }
+        } else {
+            while (maxOf(w / s, h / s) > maxDim) s *= 2
+        }
+        return s.coerceAtLeast(1)
     }
 
     override fun close() {

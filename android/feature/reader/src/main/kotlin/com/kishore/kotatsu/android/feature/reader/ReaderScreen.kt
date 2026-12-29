@@ -429,7 +429,69 @@ fun ReaderScreen(
                 initialPageIndex.coerceIn(0, (src.pageCount - 1).coerceAtLeast(0))
             } else 0
             scrollRequestTick++
-            src.prefetchAround(currentPage, settings.preloadPagesCount)
+            val adaptPlan = com.kishore.kotatsu.android.core.common.AndroidHardwareDetector.buildExecutionPlan(context, settings)
+            src.prefetchAround(currentPage, minOf(settings.preloadPagesCount, adaptPlan.prefetchPagesCount))
+            if (settings.syncProcessedArtifacts) {
+                val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
+                if (activePc != null) {
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching {
+                            val api = com.kishore.kotatsu.android.core.sync.CompanionApiClient(context, db, networkStack)
+                            val remoteManifest = api.fetchRemoteArtifactManifest(activePc, src.chapter.chapterId).getOrNull()
+                                ?: return@runCatching
+                            val localAll = colorManager.listLocalProcessedArtifacts(src.chapter.chapterId) +
+                                resolvedTranslationManager.listLocalTranslatedArtifacts(src.chapter.chapterId)
+                            val planSync = com.kishore.kotatsu.companion.core.ProcessedArtifactSyncPlanner.planSync(
+                                localArtifacts = localAll,
+                                remoteArtifacts = remoteManifest.artifacts
+                            )
+                            var pulledAny = false
+                            for (desc in planSync.pullFromRemote) {
+                                if (desc.pageIndex !in 0 until src.pageCount) continue
+                                val bytes = api.downloadRemoteArtifactBytes(activePc, desc).getOrNull() ?: continue
+                                val baseKey = src.pageStableKey(desc.pageIndex)
+                                when (desc.variant) {
+                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.ORIGINAL_COLOR -> {
+                                        colorManager.installSyncedColorizedArtifact(desc, bytes, baseKey)
+                                        pulledAny = true
+                                    }
+                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR -> {
+                                        colorManager.installSyncedColorizedArtifact(
+                                            desc,
+                                            bytes,
+                                            "$baseKey|${ColorizationTaskIdentity.SOURCE_TRANSLATED}"
+                                        )
+                                        pulledAny = true
+                                    }
+                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED -> {
+                                        resolvedTranslationManager.installSyncedTranslatedArtifact(desc, bytes, baseKey)
+                                        pulledAny = true
+                                    }
+                                }
+                            }
+                            for (desc in planSync.pushToRemote) {
+                                val baseKey = src.pageStableKey(desc.pageIndex)
+                                val fileToSend = when (desc.variant) {
+                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.ORIGINAL_COLOR ->
+                                        colorManager.resolveBestColorizedFile(src.chapter, desc.pageIndex, baseKey, fallbackToAnyModel = true)
+                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR ->
+                                        db.colorizedPages.value["$baseKey|${ColorizationTaskIdentity.SOURCE_TRANSLATED}"]
+                                            ?.maxByOrNull { it.createdAt }?.outputPath?.let { p -> java.io.File(p) }
+                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED ->
+                                        resolvedTranslationManager.resolveBestTranslatedFile(baseKey)
+                                } ?: continue
+                                if (fileToSend.exists() && fileToSend.length() > 128L) {
+                                    api.uploadProcessedArtifact(activePc, desc, fileToSend.readBytes())
+                                }
+                            }
+                            if (pulledAny) {
+                                colorRefreshTick++
+                                translationRefreshTick++
+                            }
+                        }
+                    }
+                }
+            }
             if (settings.translationEnabled && settings.autoTranslateChapter) {
                 resolvedTranslationManager.startBackgroundChapterTranslation(
                     mangaId = mangaId,
@@ -592,7 +654,8 @@ fun ReaderScreen(
     }
 
     LaunchedEffect(currentPage, pageCount, readerMode) {
-        pageSource?.prefetchAround(currentPage, settings.preloadPagesCount)
+        val adaptPlan = com.kishore.kotatsu.android.core.common.AndroidHardwareDetector.buildExecutionPlan(context, settings)
+        pageSource?.prefetchAround(currentPage, minOf(settings.preloadPagesCount, adaptPlan.prefetchPagesCount))
         if (pageCount > 0) {
             delay(450L)
             persistProgress()

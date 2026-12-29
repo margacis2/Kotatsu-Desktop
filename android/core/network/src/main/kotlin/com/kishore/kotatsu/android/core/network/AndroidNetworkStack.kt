@@ -274,12 +274,12 @@ class AndroidNetworkStack(
         .build()
 
     fun buildCoilImageLoader(): ImageLoader {
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        am?.getMemoryInfo(mi)
-        val totalMb = mi.totalMem / (1024L * 1024L)
-        val memFraction = if (totalMb <= 4200L) 0.16 else 0.24
-        val diskBytes = if (totalMb <= 4200L) 160L * 1024L * 1024L else 300L * 1024L * 1024L
+        val plan = com.kishore.kotatsu.android.core.common.AndroidHardwareDetector.buildExecutionPlan(
+            context = context,
+            settings = db.settings.value
+        )
+        val memBytes = (plan.imageMemoryCacheMb.toLong().coerceIn(16L, 256L)) * 1024L * 1024L
+        val diskBytes = (plan.imageDiskCacheMb.toLong().coerceIn(64L, 1024L)) * 1024L * 1024L
 
         val cacheDir = File(context.cacheDir, "kotatsu_image_cache").apply { mkdirs() }
         return ImageLoader.Builder(context.applicationContext)
@@ -288,7 +288,7 @@ class AndroidNetworkStack(
             }
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizePercent(context.applicationContext, memFraction)
+                    .maxSizeBytes(memBytes)
                     .build()
             }
             .diskCache {

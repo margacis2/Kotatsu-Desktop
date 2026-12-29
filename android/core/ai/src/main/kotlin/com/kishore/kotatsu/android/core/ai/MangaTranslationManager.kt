@@ -510,19 +510,22 @@ class MangaTranslationManager(
         forceReprocess: Boolean
     ): Result<PageTranslationUiState> = pipelineMutex.withLock {
         val startedMs = System.currentTimeMillis()
-        val hw = AndroidColorizationManager.getInstance(context).inspectDeviceHardware()
-        val profile = settings.translationProfile
-        val maxDecodeDim = when {
-            hw.availRamMb in 1..420 -> 1024
-            profile == AndroidAiPerformanceProfile.BATTERY_SAVER -> 1120
-            profile == AndroidAiPerformanceProfile.BALANCED -> 1600
-            else -> 2048
+        val hwCaps = com.kishore.kotatsu.android.core.common.AndroidHardwareDetector.inspect(context)
+        val plan = com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(
+            caps = hwCaps,
+            profileOverride = settings.capabilityProfileOverride.takeUnless { it.equals("AUTO", true) }
+                ?: settings.translationProfileName,
+            preferGpuAcceleration = true
+        )
+        val profile = when (plan.effectiveProfile) {
+            com.kishore.kotatsu.companion.core.CapabilityProfile.LOW_RESOURCE,
+            com.kishore.kotatsu.companion.core.CapabilityProfile.ENTRY_LEVEL -> AndroidAiPerformanceProfile.BATTERY_SAVER
+            com.kishore.kotatsu.companion.core.CapabilityProfile.HIGH_PERFORMANCE,
+            com.kishore.kotatsu.companion.core.CapabilityProfile.WORKSTATION_CLASS -> AndroidAiPerformanceProfile.PERFORMANCE
+            com.kishore.kotatsu.companion.core.CapabilityProfile.BALANCED -> AndroidAiPerformanceProfile.BALANCED
         }
-        val threads = when (profile) {
-            AndroidAiPerformanceProfile.BATTERY_SAVER -> hw.cpuCores.coerceAtMost(2)
-            AndroidAiPerformanceProfile.BALANCED -> hw.cpuCores.coerceIn(2, 3)
-            AndroidAiPerformanceProfile.PERFORMANCE -> hw.cpuCores.coerceIn(2, 4)
-        }
+        val maxDecodeDim = minOf(plan.maxImageDecodeLongSidePx, 2048).coerceAtLeast(1024)
+        val threads = plan.aiThreads.coerceIn(1, 4)
 
         val pageBitmap = decodeBoundedBitmap(imageBytes, maxDecodeDim)
             ?: return@withLock failPage(pageKey, AndroidTranslationStage.DETECTING_TEXT, "Unable to decode manga page image.")
@@ -782,7 +785,7 @@ class MangaTranslationManager(
                 }
 
                 // Free detector weights before OCR in Battery Saver or Balanced so Peak RAM stays low
-                if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hw.availRamMb in 1..1400) {
+                if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hwCaps.availableRamMb in 1..1400) {
                     textDetector.closeSessions()
                 }
 
@@ -816,7 +819,7 @@ class MangaTranslationManager(
             )
 
             // Unload OCR sessions before OPUS-MT in Battery Saver / Balanced so peak native heap stays bounded
-            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hw.availRamMb in 1..1400) {
+            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hwCaps.availableRamMb in 1..1400) {
                 ocrEngine.closeSessions()
             }
 
@@ -880,7 +883,7 @@ class MangaTranslationManager(
                 )
             }
 
-            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hw.availRamMb in 1..1400) {
+            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hwCaps.availableRamMb in 1..1400) {
                 translatorRouter.closeSessions()
             }
 
@@ -914,7 +917,7 @@ class MangaTranslationManager(
                 }
             }
 
-            if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || hw.availRamMb in 1..900) {
+            if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || hwCaps.availableRamMb in 1..900) {
                 inpainter.closeSessions()
             }
 
@@ -1303,22 +1306,129 @@ class MangaTranslationManager(
 
     // ==================== HELPERS ====================
 
+    fun listLocalTranslatedArtifacts(chapterIdFilter: Long? = null): List<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto> {
+        val devId = db.settings.value.deviceId.ifBlank { "android" }
+        val mangaById = db.mangaList.value.associateBy { it.mangaId }
+        val out = mutableListOf<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto>()
+        for ((pageKey, rec) in db.translatedPages.value) {
+            if (chapterIdFilter != null && rec.chapterId != chapterIdFilter) continue
+            val f = File(rec.translatedPath)
+            if (!f.exists() || f.length() <= 128L) continue
+            val bytes = runCatching { f.readBytes() }.getOrNull() ?: continue
+            val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            val manga = mangaById[rec.mangaId]
+            val seriesKey = manga?.seriesKey ?: "manga_${rec.mangaId}"
+            val metaJsonStr = rec.metadataJsonPath.takeIf { it.isNotBlank() }?.let { path ->
+                runCatching { File(path).takeIf { it.exists() }?.readText() }.getOrNull()
+            }
+            out.add(
+                com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto(
+                    artifactId = com.kishore.kotatsu.companion.core.ProcessedArtifactSyncPlanner.buildStableArtifactId(
+                        seriesKey = seriesKey,
+                        chapterId = rec.chapterId,
+                        pageIndex = rec.pageIndex,
+                        pageContentSha256 = rec.contentSha256,
+                        variant = com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
+                        targetLanguage = rec.targetLanguage
+                    ),
+                    seriesKey = seriesKey,
+                    mangaId = rec.mangaId,
+                    chapterId = rec.chapterId,
+                    pageIndex = rec.pageIndex,
+                    pageContentSha256 = rec.contentSha256,
+                    variant = com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
+                    targetLanguage = rec.targetLanguage,
+                    modelId = rec.translationProviderId,
+                    artifactSha256 = sha,
+                    sizeBytes = bytes.size.toLong(),
+                    updatedAt = rec.createdAt,
+                    sourceDeviceId = devId,
+                    metadataJson = metaJsonStr
+                )
+            )
+        }
+        return out
+    }
+
+    fun installSyncedTranslatedArtifact(
+        desc: com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto,
+        imageBytes: ByteArray,
+        pageKey: String
+    ): Result<File> = runCatching {
+        com.kishore.kotatsu.companion.core.ImageSecurityValidator.validateImageBytes(imageBytes)
+        val actualSha = MessageDigest.getInstance("SHA-256").digest(imageBytes).joinToString("") { "%02x".format(it) }
+        require(com.kishore.kotatsu.companion.core.CompanionCrypto.constantTimeEquals(actualSha.lowercase(), desc.artifactSha256.lowercase())) {
+            "Synced translated artifact failed SHA-256 verification"
+        }
+        val existing = db.translatedPages.value[pageKey]
+        if (existing != null && existing.createdAt > desc.updatedAt && File(existing.translatedPath).exists()) {
+            return@runCatching File(existing.translatedPath)
+        }
+        val syncDir = File(cacheRoot, "pc_synced/${desc.chapterId}/${desc.targetLanguage.ifBlank { "en" }}").apply { mkdirs() }
+        val destImg = File(syncDir, "p_${desc.pageIndex.toString().padStart(4, '0')}.png")
+        val tmpImg = File(syncDir, "${destImg.name}.tmp")
+        tmpImg.writeBytes(imageBytes)
+        if (destImg.exists()) destImg.delete()
+        if (!tmpImg.renameTo(destImg)) {
+            tmpImg.copyTo(destImg, overwrite = true)
+            tmpImg.delete()
+        }
+        val metaFile = File(syncDir, "p_${desc.pageIndex.toString().padStart(4, '0')}.json")
+        val parsedMeta = desc.metadataJson?.takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { json.decodeFromString<PageTranslationMetadata>(raw) }.getOrNull()
+        } ?: PageTranslationMetadata(
+            mangaId = desc.mangaId,
+            chapterId = desc.chapterId,
+            pageIndex = desc.pageIndex,
+            contentSha256 = desc.pageContentSha256,
+            imageWidth = 0,
+            imageHeight = 0,
+            detectedLanguage = "auto",
+            targetLanguage = desc.targetLanguage.ifBlank { "en" },
+            detectorModelId = "synced",
+            ocrModelId = "synced",
+            translationProviderId = desc.modelId.ifBlank { "synced" },
+            inpaintModelId = "synced",
+            inpaintingApplied = true,
+            processingMs = 0L,
+            regions = emptyList(),
+            createdAt = desc.updatedAt
+        )
+        metaFile.writeText(json.encodeToString(parsedMeta))
+        persistDbRecord(pageKey, parsedMeta, destImg, null, metaFile)
+        updatePageState(
+            pageKey,
+            PageTranslationUiState(
+                pageKey = pageKey,
+                stage = AndroidTranslationStage.COMPLETED,
+                isRunning = false,
+                statusDetail = "Synced (${parsedMeta.targetLanguage.uppercase()})",
+                metadata = parsedMeta,
+                translatedImagePath = destImg.absolutePath
+            )
+        )
+        _completionEpoch.value = epochCounter.incrementAndGet()
+        destImg
+    }
+
     private fun failPage(
         pageKey: String,
         stage: AndroidTranslationStage,
         message: String,
         partialRegions: List<TranslatedTextRegion> = emptyList()
     ): Result<PageTranslationUiState> {
-        val failure = TranslationStageFailure(stage, message, partialRegions)
+        val classified = com.kishore.kotatsu.companion.core.AiErrorClassifier.classify(rawMessage = message, contextHint = stage.label)
+        val friendly = "${classified.category.title}: ${classified.userMessage}"
+        val failure = TranslationStageFailure(stage, friendly, partialRegions)
         val st = PageTranslationUiState(
             pageKey = pageKey,
             stage = AndroidTranslationStage.FAILED,
             isRunning = false,
-            statusDetail = message,
+            statusDetail = friendly,
             error = failure
         )
         updatePageState(pageKey, st)
-        return Result.failure(IllegalStateException("${stage.label}: $message"))
+        return Result.failure(IllegalStateException(friendly))
     }
 
     private fun persistDbRecord(
@@ -1374,13 +1484,22 @@ class MangaTranslationManager(
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
         var sample = 1
-        while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > maxDim) sample *= 2
+        val isTall = bounds.outHeight > bounds.outWidth * 2.4f
+        val maxBytes = maxDim.toLong() * maxDim.toLong() * 4L
+        if (isTall) {
+            val maxW = maxDim.coerceAtMost(1440)
+            while ((bounds.outWidth / sample) > maxW || ((bounds.outWidth / sample).toLong() * (bounds.outHeight / sample).toLong() * 4L) > maxBytes) {
+                sample *= 2
+            }
+        } else {
+            while (maxOf(bounds.outWidth / sample, bounds.outHeight / sample) > maxDim) sample *= 2
+        }
         return BitmapFactory.decodeByteArray(
             bytes,
             0,
             bytes.size,
             BitmapFactory.Options().apply {
-                inSampleSize = sample
+                inSampleSize = sample.coerceAtLeast(1)
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
         )
