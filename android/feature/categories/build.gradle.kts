@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.kishore.kotatsu.android.feature.categories"
+    namespace = "com.margacis2.kotatsu.android.feature.categories"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

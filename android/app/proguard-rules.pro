@@ -1,5 +1,6 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
--keep class com.kishore.kotatsu.** { *; }
+-keep class com.margacis2.kotatsu.** { *; }
+-keep class com.kishore.kotatsu.companion.core.** { *; }
 -keep class org.koitharu.kotatsu.parsers.** { *; }
 -keep class ai.onnxruntime.** { *; }
 -keep class com.google.zxing.** { *; }

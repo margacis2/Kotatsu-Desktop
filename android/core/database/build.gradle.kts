@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.kishore.kotatsu.android.core.database"
+    namespace = "com.margacis2.kotatsu.android.core.database"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

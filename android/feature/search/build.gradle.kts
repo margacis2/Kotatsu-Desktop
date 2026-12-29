@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.kishore.kotatsu.android.feature.search"
+    namespace = "com.margacis2.kotatsu.android.feature.search"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

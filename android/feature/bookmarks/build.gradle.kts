@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.kishore.kotatsu.android.feature.bookmarks"
+    namespace = "com.margacis2.kotatsu.android.feature.bookmarks"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

@@ -2,7 +2,7 @@
 
 **Repository:** `margacis2/Kotatsu-Desktop`  
 **Upstream Reference:** `Kotatsu-Redo/Kotatsu-Redo`  
-**Android Package Identity:** `com.kishore.kotatsu.companion` (Upgrading existing Companion DB & Keystore cleanly; branded **Kotatsu-Redo (Fork)**)  
+**Android Package Identity:** `com.margacis2.kotatsu.companion` (Upgrading existing Companion DB & Keystore cleanly; branded **Kotatsu-Redo (Fork)**)  
 **Minimum Android SDK:** API 26 (Android 8.0) • **Target SDK:** API 36 • **Compile SDK:** 37  
 
 > **Verification Summary (0.4.8 Android Port):** Verified via Gradle compilation across all 23 Android modules (`9 core + 13 feature + :android:app`), JVM unit tests (`CoreCommonUnitTest`, `ArchiveExtractorUnitTest`, `PanelAndDescreenUnitTest`, `ReaderGeometryUnitTest`, `KotatsuAppUnitTest`), release Lint & APK packaging (`assembleDebug` + `assembleRelease`), and live runtime execution on ARM64 device `SHRK425CB028608` (Home, live MangaTown Browse discovery grid, Fairy Tail 570-chapter MangaDetails, and 41-page live Reader). Hardware-specific flows not interactively executed during live device tests (e.g., CameraX QR scan against a live PC companion session, live ONNX model download + inference on-device) are noted truthfully below.

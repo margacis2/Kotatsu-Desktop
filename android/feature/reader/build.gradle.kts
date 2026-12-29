@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.kishore.kotatsu.android.feature.reader"
+    namespace = "com.margacis2.kotatsu.android.feature.reader"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

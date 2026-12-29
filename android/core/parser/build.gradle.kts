@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.kishore.kotatsu.android.core.parser"
+    namespace = "com.margacis2.kotatsu.android.core.parser"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

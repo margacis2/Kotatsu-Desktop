@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.kishore.kotatsu.android.core.sync"
+    namespace = "com.margacis2.kotatsu.android.core.sync"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

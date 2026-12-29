@@ -6,7 +6,7 @@ Kotatsu-Redo (Fork) supports **three** synchronization and sharing modes with An
 
 ## 1. Kotatsu-Redo Companion Native App (Cert-Pinned HTTPS / LAN v1)
 
-The built-in native Android Companion app (`:androidApp`, package `com.kishore.kotatsu.companion`) pairs directly with the Windows desktop application over local Wi-Fi or a mobile hotspot—**no cloud server, account login, or internet access required**.
+The built-in native Android Companion app (`:androidApp`, applicationId `com.margacis2.kotatsuredofork.companion`, namespace `com.margacis2.kotatsu.companion`) pairs directly with the Windows desktop application over local Wi-Fi or a mobile hotspot—**no cloud server, account login, or internet access required**.
 
 ### Architecture & Security
 - **Transport:** `HttpsServer` on desktop (`DEFAULT_COMPANION_HTTPS_PORT = 8443`, automatic fallback port if busy) using an ECDSA `secp256r1` (`SHA256withECDSA`) X.509 certificate generated per installation (`CompanionCrypto`).

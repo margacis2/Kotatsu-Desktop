@@ -68,7 +68,7 @@ compose.desktop {
                 TargetFormat.Rpm
             )
             packageName = "KotatsuDesktop"
-            packageVersion = "1.0.0"
+            packageVersion = "1.0.1"
             vendor = "margacis2 (Kotatsu-Redo Fork)"
             description = "Kotatsu-Redo (Fork) - Unofficial Desktop Manga & Manhwa Reader"
 

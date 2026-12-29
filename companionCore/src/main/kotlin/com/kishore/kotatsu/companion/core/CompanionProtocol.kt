@@ -158,7 +158,7 @@ data class PairExchangeRequest(
     val deviceId: String,
     val deviceName: String,
     val platform: String = "ANDROID",
-    val appVersion: String = "1.0.0"
+    val appVersion: String = "1.0.1"
 )
 
 @Serializable
