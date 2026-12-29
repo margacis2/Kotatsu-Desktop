@@ -267,7 +267,22 @@ data class PcColorizePageRequest(
     val sourceVariant: String = "ORIGINAL",
     val imageWidth: Int = 0,
     val imageHeight: Int = 0,
-    val imageBase64: String
+    val imageBase64: String,
+    val jobId: String = ""
+)
+
+@Serializable
+data class PcRemoteAiJobStatusDto(
+    val jobId: String,
+    val kind: String, // COLORIZE or TRANSLATE
+    val state: String, // QUEUED, RUNNING, COMPLETED, CANCELLED, FAILED
+    val stage: String = "",
+    val modelId: String = "",
+    val executionProvider: String = "",
+    val deviceName: String = "",
+    val progress: Float = 0f,
+    val errorMessage: String? = null,
+    val updatedAt: Long = System.currentTimeMillis()
 )
 
 @Serializable

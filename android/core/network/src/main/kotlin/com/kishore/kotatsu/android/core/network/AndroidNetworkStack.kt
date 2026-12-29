@@ -158,6 +158,7 @@ class AndroidNetworkStack(
         .writeTimeout(25, TimeUnit.SECONDS)
         .addInterceptor { chain ->
             val original = chain.request()
+            NetworkSecurityValidator.validateRemoteHttpUrl(original.url, allowPrivateLan = false)
             fun decorate(req: Request): Request {
                 val s = db.settings.value
                 val host = req.url.host.lowercase()
@@ -182,6 +183,19 @@ class AndroidNetworkStack(
             }
 
             var response = chain.proceed(decorate(original))
+            if (response.isRedirect) {
+                val loc = response.header("Location")
+                if (!loc.isNullOrBlank()) {
+                    val resolved = original.url.resolve(loc)
+                        ?: throw SecurityException("Blocked malformed redirect target.")
+                    NetworkSecurityValidator.validateRemoteHttpUrl(resolved, allowPrivateLan = false)
+                }
+            }
+            val contentLen = response.header("Content-Length")?.trim()?.toLongOrNull()
+            if (contentLen != null && contentLen > NetworkSecurityValidator.MAX_REMOTE_RESPONSE_BYTES) {
+                response.close()
+                throw SecurityException("Blocked oversized remote response ($contentLen bytes).")
+            }
             val s = db.settings.value
             if (s.flareSolverrEnabled && isCloudflareChallenge(response)) {
                 val solved = solveWithFlareSolverr(original.url, s.flareSolverrUrl)
@@ -191,6 +205,14 @@ class AndroidNetworkStack(
                 }
             }
             response
+        }
+        .addNetworkInterceptor { chain ->
+            val conn = chain.connection()
+            val remoteAddr = conn?.socket()?.inetAddress
+            if (remoteAddr != null && !db.settings.value.proxyEnabled && NetworkSecurityValidator.isPrivateOrLocalAddress(remoteAddr)) {
+                throw SecurityException("Blocked untrusted connection to local/private network IP.")
+            }
+            chain.proceed(chain.request())
         }
         .build()
 
@@ -204,6 +226,7 @@ class AndroidNetworkStack(
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
         .addInterceptor { chain ->
+            NetworkSecurityValidator.validateRemoteHttpUrl(chain.request().url, allowPrivateLan = false)
             val hook = imageRequestHook
             var response = if (hook != null) {
                 hook(chain)
@@ -216,6 +239,19 @@ class AndroidNetworkStack(
                 if (original.header("Referer") == null) b.header("Referer", "${original.url.scheme}://$host/")
                 chain.proceed(b.build())
             }
+            if (response.isRedirect) {
+                val loc = response.header("Location")
+                if (!loc.isNullOrBlank()) {
+                    val resolved = chain.request().url.resolve(loc)
+                        ?: throw SecurityException("Blocked malformed image redirect target.")
+                    NetworkSecurityValidator.validateRemoteHttpUrl(resolved, allowPrivateLan = false)
+                }
+            }
+            val imgLen = response.header("Content-Length")?.trim()?.toLongOrNull()
+            if (imgLen != null && imgLen > NetworkSecurityValidator.MAX_REMOTE_RESPONSE_BYTES) {
+                response.close()
+                throw SecurityException("Blocked oversized remote image response ($imgLen bytes).")
+            }
             val s = db.settings.value
             if (s.flareSolverrEnabled && isCloudflareChallenge(response)) {
                 val reqUrl = chain.request().url
@@ -226,6 +262,14 @@ class AndroidNetworkStack(
                 }
             }
             response
+        }
+        .addNetworkInterceptor { chain ->
+            val conn = chain.connection()
+            val remoteAddr = conn?.socket()?.inetAddress
+            if (remoteAddr != null && !db.settings.value.proxyEnabled && NetworkSecurityValidator.isPrivateOrLocalAddress(remoteAddr)) {
+                throw SecurityException("Blocked untrusted image request to local/private network IP.")
+            }
+            chain.proceed(chain.request())
         }
         .build()
 

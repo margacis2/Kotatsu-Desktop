@@ -53,7 +53,10 @@ data class SourceHealthRecord(
         get() = consecutiveFailures == 0 && lastSuccessAt > 0L
 }
 
-class MangaService {
+class MangaService internal constructor(
+    private val allowPrivateLanForTesting: Boolean
+) {
+    constructor() : this(allowPrivateLanForTesting = false)
     private val context = DesktopMangaContext()
     @OptIn(DirectParsersAccess::class)
     private val parserCache = ConcurrentHashMap<MangaParserSource, MangaParser>()
@@ -108,6 +111,7 @@ class MangaService {
         .writeTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
         val original = chain.request()
+        com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUri(original.url.toUri(), allowPrivateLan = allowPrivateLanForTesting)
         fun buildWithClearance(req: Request): Request {
             val isMangaDex = req.url.host.contains("mangadex", ignoreCase = true)
             val builder = req.newBuilder()
@@ -147,6 +151,19 @@ class MangaService {
         }
 
         var response = chain.proceed(buildWithClearance(original))
+        if (response.isRedirect) {
+            val loc = response.header("Location")
+            if (!loc.isNullOrBlank()) {
+                val resolved = original.url.resolve(loc)
+                    ?: throw SecurityException("Blocked malformed redirect target.")
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUri(resolved.toUri(), allowPrivateLan = allowPrivateLanForTesting)
+            }
+        }
+        val contentLen = response.header("Content-Length")?.trim()?.toLongOrNull()
+        if (contentLen != null && contentLen > com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.MAX_REMOTE_RESPONSE_BYTES) {
+            response.close()
+            throw SecurityException("Blocked oversized remote response ($contentLen bytes).")
+        }
         if (NetworkConfig.flareSolverrEnabled && FlareSolverrClient.isCloudflareChallenge(response)) {
             val solved = FlareSolverrClient.solveForUrl(original.url, NetworkConfig.flareSolverrUrl)
             if (solved.isSuccess) {
@@ -156,6 +173,15 @@ class MangaService {
         }
         response
     }
+        .addNetworkInterceptor { chain ->
+            val remoteAddr = chain.connection()?.socket()?.inetAddress
+            if (!allowPrivateLanForTesting && remoteAddr != null && NetworkConfig.activeProxy == Proxy.NO_PROXY &&
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.isPrivateOrLocalAddress(remoteAddr)
+            ) {
+                throw SecurityException("Blocked untrusted access to local/private IP address.")
+            }
+            chain.proceed(chain.request())
+        }
         .build()
 
     @OptIn(DirectParsersAccess::class)
@@ -429,7 +455,9 @@ class MangaService {
                 tags = selectedTags,
                 contentRating = emptySet()
             )
-            val results = parser.getList(offset = offset, order = sortOrder, filter = filter)
+            val results = withTimeoutOrNull(18_000L.milliseconds) {
+                parser.getList(offset = offset, order = sortOrder, filter = filter)
+            } ?: error("Source '${source.title}' timed out after 18s.")
             results.forEach { m ->
                 registerImageHost(m.coverUrl, source)
                 registerImageHost(m.largeCoverUrl, source)
@@ -496,7 +524,8 @@ class MangaService {
     @OptIn(DirectParsersAccess::class)
     suspend fun getMangaDetails(source: MangaParserSource, manga: Manga): Manga = withContext(Dispatchers.IO) {
         val parser = getParser(source)
-        val details = parser.getDetails(manga)
+        val details = withTimeoutOrNull(20_000L.milliseconds) { parser.getDetails(manga) }
+            ?: error("Timed out loading manga details from ${source.title}.")
         registerImageHost(details.coverUrl, source)
         registerImageHost(details.largeCoverUrl, source)
         val filteredChapters = filterChaptersByLanguage(source, details.chapters)
@@ -508,7 +537,8 @@ class MangaService {
         source: MangaParserSource,
         chapter: MangaChapter
     ): List<MangaPage> = withContext(Dispatchers.IO) {
-        val pages = getParser(source).getPages(chapter)
+        val pages = withTimeoutOrNull(18_000L.milliseconds) { getParser(source).getPages(chapter) }
+            ?: error("Timed out loading pages from ${source.title}.")
         pages.forEach { p ->
             registerImageHost(p.url, source)
             registerImageHost(p.preview, source)

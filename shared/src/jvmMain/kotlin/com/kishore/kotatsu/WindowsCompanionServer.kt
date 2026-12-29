@@ -18,6 +18,7 @@ import java.net.*
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLServerSocket
@@ -123,6 +124,8 @@ class WindowsCompanionServer(
     private val outgoingControlFlags = ConcurrentHashMap<String, String>() // ACTIVE, PAUSED, CANCELLED
     private val uploadSessions = ConcurrentHashMap<String, ActiveUploadSession>()
     private val transfersById = ConcurrentHashMap<String, DesktopCompanionTransferItem>()
+    private val aiJobs = ConcurrentHashMap<String, PcRemoteAiJobStatusDto>()
+    private val aiJobCoroutines = ConcurrentHashMap<String, Job>()
 
     private val _uiState = MutableStateFlow(CompanionServerUiState())
     val uiState: StateFlow<CompanionServerUiState> = _uiState.asStateFlow()
@@ -181,12 +184,15 @@ class WindowsCompanionServer(
                 srvSocket.enabledProtocols = preferredProtocols
             }
 
+            // Bounded synchronous-handoff pool for TLS socket relays (up + down pairs): avoids
+            // ArrayBlockingQueue deadlock where queued upstream tasks wait for blocked downstream
+            // threads, while still capping max concurrent relay workers at 128 via AbortPolicy.
             val executor = ThreadPoolExecutor(
                 4,
-                64,
+                128,
                 60L,
                 TimeUnit.SECONDS,
-                ArrayBlockingQueue(64),
+                SynchronousQueue(),
                 ThreadPoolExecutor.AbortPolicy()
             )
             httpBackend = backend
@@ -1004,8 +1010,48 @@ class WindowsCompanionServer(
             sendJson(ex, 200, json.encodeToString(merged))
         }
 
-        srv.createContext("/api/v1/ai/colorize/page") { ex ->
+        srv.createContext("/api/v1/ai/jobs") { ex ->
             requireAuthenticatedDevice(ex) ?: return@createContext
+            val path = ex.requestURI.path.trimEnd('/')
+            val segments = path.split('/').filter { it.isNotBlank() }
+            if (ex.requestMethod.equals("GET", ignoreCase = true)) {
+                if (segments.size == 4) {
+                    val list = aiJobs.values.sortedByDescending { it.updatedAt }.take(20)
+                    sendJson(ex, 200, json.encodeToString(list))
+                } else if (segments.size == 5) {
+                    val job = aiJobs[segments[4]]
+                    if (job == null) {
+                        sendJson(ex, 404, """{"error":"AI job not found"}""")
+                    } else {
+                        sendJson(ex, 200, json.encodeToString(job))
+                    }
+                } else {
+                    sendJson(ex, 404, """{"error":"Invalid AI jobs route"}""")
+                }
+                return@createContext
+            }
+            if (ex.requestMethod.equals("POST", ignoreCase = true) && segments.size == 6 && segments[5] == "cancel") {
+                val jobId = segments[4]
+                val existing = aiJobs[jobId]
+                if (existing == null) {
+                    sendJson(ex, 404, """{"error":"AI job not found"}""")
+                } else {
+                    aiJobCoroutines.remove(jobId)?.cancel()
+                    val cancelled = existing.copy(
+                        state = "CANCELLED",
+                        stage = "Cancelled by Android",
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    aiJobs[jobId] = cancelled
+                    sendJson(ex, 200, json.encodeToString(cancelled))
+                }
+                return@createContext
+            }
+            sendJson(ex, 405, """{"error":"Method not allowed"}""")
+        }
+
+        srv.createContext("/api/v1/ai/colorize/page") { ex ->
+            val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
                 sendJson(ex, 405, """{"error":"Method not allowed"}""")
                 return@createContext
@@ -1015,13 +1061,68 @@ class WindowsCompanionServer(
                 sendJson(ex, 503, json.encodeToString(PcColorizePageResponse(success = false, errorMessage = "PC AI colorizer unavailable.")))
                 return@createContext
             }
+            var trackedJobId = ""
             runCatching {
                 val reqBody = readBoundedBody(ex, 24 * 1024 * 1024) ?: return@createContext
                 val req = json.decodeFromString<PcColorizePageRequest>(reqBody)
-                val resp = runBlocking { handler.colorizePage(req) }
+                val decodedImg = runCatching { java.util.Base64.getDecoder().decode(req.imageBase64) }.getOrNull()
+                if (decodedImg == null) {
+                    sendJson(ex, 400, json.encodeToString(PcColorizePageResponse(success = false, errorMessage = "Invalid base64 image payload.")))
+                    return@createContext
+                }
+                runCatching { ImageSecurityValidator.validateImageBytes(decodedImg) }.onFailure { secErr ->
+                    sendJson(ex, 400, json.encodeToString(PcColorizePageResponse(success = false, errorMessage = secErr.message ?: "Rejected image payload.")))
+                    return@createContext
+                }
+                trackedJobId = req.jobId.ifBlank { "col_${System.currentTimeMillis()}" }
+                aiJobs[trackedJobId] = PcRemoteAiJobStatusDto(
+                    jobId = trackedJobId,
+                    kind = "COLORIZE",
+                    state = "RUNNING",
+                    stage = "Colorizing page ${req.pageIndex + 1}...",
+                    modelId = req.modelId,
+                    deviceName = dev.deviceName,
+                    progress = 0.25f
+                )
+                println("[CompanionAI] Colorize request from '${dev.deviceName}' (${dev.deviceId}) job=$trackedJobId page=${req.pageIndex + 1} requestedModel=${req.modelId.ifBlank { "auto" }}")
+                val resp = runBlocking {
+                    val j = serverScope.launch { }
+                    j.cancel()
+                    val deferred = serverScope.async { handler.colorizePage(req) }
+                    aiJobCoroutines[trackedJobId] = deferred
+                    try {
+                        deferred.await()
+                    } finally {
+                        aiJobCoroutines.remove(trackedJobId)
+                    }
+                }
+                aiJobs[trackedJobId] = PcRemoteAiJobStatusDto(
+                    jobId = trackedJobId,
+                    kind = "COLORIZE",
+                    state = if (resp.success) "COMPLETED" else "FAILED",
+                    stage = if (resp.success) "Completed" else "Failed",
+                    modelId = resp.modelUsed.ifBlank { req.modelId },
+                    executionProvider = resp.executionProvider,
+                    deviceName = dev.deviceName,
+                    progress = if (resp.success) 1f else 0f,
+                    errorMessage = resp.errorMessage
+                )
+                println("[CompanionAI] Colorize result job=$trackedJobId success=${resp.success} model=${resp.modelUsed} backend=${resp.executionProvider} ms=${resp.processingMs} err=${resp.errorMessage ?: "none"}")
                 sendJson(ex, if (resp.success) 200 else 500, json.encodeToString(resp))
             }.onFailure { err ->
-                sendJson(ex, 500, json.encodeToString(PcColorizePageResponse(success = false, errorMessage = err.message ?: "PC colorization failed")))
+                val isCancel = err is CancellationException
+                if (trackedJobId.isNotBlank()) {
+                    aiJobs[trackedJobId] = PcRemoteAiJobStatusDto(
+                        jobId = trackedJobId,
+                        kind = "COLORIZE",
+                        state = if (isCancel) "CANCELLED" else "FAILED",
+                        stage = if (isCancel) "Cancelled" else "Failed",
+                        deviceName = dev.deviceName,
+                        errorMessage = err.message
+                    )
+                }
+                println("[CompanionAI] Colorize failed job=$trackedJobId cancelled=$isCancel err=${err.message}")
+                sendJson(ex, if (isCancel) 499 else 500, json.encodeToString(PcColorizePageResponse(success = false, errorMessage = err.message ?: "PC colorization failed")))
             }
         }
 
@@ -1041,7 +1142,7 @@ class WindowsCompanionServer(
         }
 
         srv.createContext("/api/v1/translate/page") { ex ->
-            requireAuthenticatedDevice(ex) ?: return@createContext
+            val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
                 sendJson(ex, 405, """{"error":"Method not allowed"}""")
                 return@createContext
@@ -1051,13 +1152,65 @@ class WindowsCompanionServer(
                 sendJson(ex, 503, json.encodeToString(PcTranslatePageResponse(success = false, errorMessage = "PC translation engine unavailable.")))
                 return@createContext
             }
+            var trackedJobId = ""
             runCatching {
                 val reqBody = readBoundedBody(ex, 24 * 1024 * 1024) ?: return@createContext
                 val req = json.decodeFromString<PcTranslatePageRequest>(reqBody)
-                val resp = runBlocking { handler.translatePage(req) }
+                val decodedImg = runCatching { java.util.Base64.getDecoder().decode(req.imageBase64) }.getOrNull()
+                if (decodedImg == null) {
+                    sendJson(ex, 400, json.encodeToString(PcTranslatePageResponse(success = false, errorMessage = "Invalid base64 image payload.")))
+                    return@createContext
+                }
+                runCatching { ImageSecurityValidator.validateImageBytes(decodedImg) }.onFailure { secErr ->
+                    sendJson(ex, 400, json.encodeToString(PcTranslatePageResponse(success = false, errorMessage = secErr.message ?: "Rejected image payload.")))
+                    return@createContext
+                }
+                trackedJobId = req.jobId.ifBlank { "tr_${System.currentTimeMillis()}" }
+                aiJobs[trackedJobId] = PcRemoteAiJobStatusDto(
+                    jobId = trackedJobId,
+                    kind = "TRANSLATE",
+                    state = "RUNNING",
+                    stage = "Detecting & translating page ${req.pageIndex + 1}...",
+                    deviceName = dev.deviceName,
+                    progress = 0.25f
+                )
+                println("[CompanionAI] Translate request from '${dev.deviceName}' (${dev.deviceId}) job=$trackedJobId page=${req.pageIndex + 1} lang=${req.sourceLanguageHint}->${req.targetLanguage}")
+                val resp = runBlocking {
+                    val deferred = serverScope.async { handler.translatePage(req) }
+                    aiJobCoroutines[trackedJobId] = deferred
+                    try {
+                        deferred.await()
+                    } finally {
+                        aiJobCoroutines.remove(trackedJobId)
+                    }
+                }
+                aiJobs[trackedJobId] = PcRemoteAiJobStatusDto(
+                    jobId = trackedJobId,
+                    kind = "TRANSLATE",
+                    state = if (resp.success) "COMPLETED" else "FAILED",
+                    stage = if (resp.success) "Completed (${resp.blocks.size} blocks)" else "Failed",
+                    modelId = resp.providerName,
+                    executionProvider = resp.executionProvider,
+                    deviceName = dev.deviceName,
+                    progress = if (resp.success) 1f else 0f,
+                    errorMessage = resp.errorMessage
+                )
+                println("[CompanionAI] Translate result job=$trackedJobId success=${resp.success} blocks=${resp.blocks.size} provider=${resp.providerName} backend=${resp.executionProvider} ms=${resp.processingMs} err=${resp.errorMessage ?: "none"}")
                 sendJson(ex, if (resp.success) 200 else 500, json.encodeToString(resp))
             }.onFailure { err ->
-                sendJson(ex, 500, json.encodeToString(PcTranslatePageResponse(success = false, errorMessage = err.message ?: "PC translation failed")))
+                val isCancel = err is CancellationException
+                if (trackedJobId.isNotBlank()) {
+                    aiJobs[trackedJobId] = PcRemoteAiJobStatusDto(
+                        jobId = trackedJobId,
+                        kind = "TRANSLATE",
+                        state = if (isCancel) "CANCELLED" else "FAILED",
+                        stage = if (isCancel) "Cancelled" else "Failed",
+                        deviceName = dev.deviceName,
+                        errorMessage = err.message
+                    )
+                }
+                println("[CompanionAI] Translate failed job=$trackedJobId cancelled=$isCancel err=${err.message}")
+                sendJson(ex, if (isCancel) 499 else 500, json.encodeToString(PcTranslatePageResponse(success = false, errorMessage = err.message ?: "PC translation failed")))
             }
         }
 
@@ -1128,6 +1281,8 @@ class WindowsCompanionServer(
                     }
                 }.onFailure {
                     runCatching { client.close() }
+                }.onFailure {
+                    runCatching { client.close() }
                 }
             }
         }
@@ -1196,6 +1351,7 @@ class WindowsCompanionServer(
     private fun readBoundedBody(ex: HttpExchange, maxBytes: Int): String? {
         val len = ex.requestHeaders.getFirst("Content-Length")?.trim()?.toLongOrNull()
         if (len != null && len > maxBytes.toLong()) {
+            ex.responseHeaders.set("Connection", "close")
             sendJson(ex, 413, """{"error":"Payload too large"}""")
             return null
         }
@@ -1208,6 +1364,7 @@ class WindowsCompanionServer(
                 if (n <= 0) break
                 total += n
                 if (total > maxBytes.toLong()) {
+                    ex.responseHeaders.set("Connection", "close")
                     sendJson(ex, 413, """{"error":"Payload too large"}""")
                     return null
                 }

@@ -482,9 +482,9 @@ class CompanionApiClient(
         candidates.add("192.168.137.1") // Windows Mobile Hotspot gateway
         candidates.add("192.168.43.1")  // Android Hotspot gateway
 
-        fun tryHosts(hostList: Collection<String>): String? {
+        fun tryHosts(hostList: Collection<String>, portToTry: Int = pc.port): String? {
             for (h in hostList.map { it.trim() }.filter { it.isNotBlank() }.distinct()) {
-                val base = "https://$h:${pc.port}"
+                val base = "https://$h:$portToTry"
                 val req = Request.Builder()
                     .url("$base/api/v1/status")
                     .header("Authorization", "Bearer ${pc.bearerToken}")
@@ -495,8 +495,15 @@ class CompanionApiClient(
                 }.getOrDefault(false)
                 if (reachable) {
                     val updatedHosts = (listOf(h) + pc.hosts).distinct().take(8)
-                    if (h != pc.primaryHost || updatedHosts != pc.hosts) {
-                        db.upsertPairedPc(pc.copy(primaryHost = h, hosts = updatedHosts, lastSeenAt = System.currentTimeMillis()))
+                    if (h != pc.primaryHost || portToTry != pc.port || updatedHosts != pc.hosts) {
+                        db.upsertPairedPc(
+                            pc.copy(
+                                primaryHost = h,
+                                port = portToTry,
+                                hosts = updatedHosts,
+                                lastSeenAt = System.currentTimeMillis()
+                            )
+                        )
                     }
                     return base
                 }
@@ -504,18 +511,23 @@ class CompanionApiClient(
             return null
         }
 
-        tryHosts(candidates)?.let { return it to client }
+        tryHosts(candidates, pc.port)?.let { return it to client }
 
-        // Last resort when switching Wi-Fi <-> Hotspot: quick UDP broadcast matched by pinned certFingerprint
-        val discoveredIp = runCatching {
+        if (pc.port != DEFAULT_COMPANION_HTTPS_PORT) {
+            tryHosts(candidates, DEFAULT_COMPANION_HTTPS_PORT)?.let { return it to client }
+        }
+
+        // Last resort when switching Wi-Fi <-> Hotspot or PC restarted on another port:
+        // quick UDP broadcast matched by pinned certFingerprint
+        val discoveredBeacon = runCatching {
             kotlinx.coroutines.runBlocking {
                 discoverLanPcs(timeoutMs = 700)
                     .firstOrNull { it.fingerprint.equals(pc.certFingerprint, ignoreCase = true) }
-                    ?.host
             }
         }.getOrNull()
-        if (!discoveredIp.isNullOrBlank()) {
-            tryHosts(listOf(discoveredIp))?.let { return it to client }
+        if (discoveredBeacon != null) {
+            val beaconHosts = listOf(discoveredBeacon.host) + candidates
+            tryHosts(beaconHosts, discoveredBeacon.port)?.let { return it to client }
         }
         return "https://${pc.primaryHost}:${pc.port}" to client
     }
@@ -688,8 +700,41 @@ class CompanionApiClient(
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
+                if (resp.code == 401) error("PC authentication failed (HTTP 401). Please re-pair.")
                 if (!resp.isSuccessful) error("PC AI capabilities failed: HTTP ${resp.code}")
-                json.decodeFromString<PcAiCapabilitiesDto>(resp.body.string())
+                val dto = json.decodeFromString<PcAiCapabilitiesDto>(resp.body.string())
+                db.upsertPairedPc(pc.copy(pcName = dto.pcName.ifBlank { pc.pcName }, lastSeenAt = System.currentTimeMillis()))
+                dto
+            }
+        }
+    }
+
+    suspend fun fetchAiJobStatus(pc: PairedPcEntity, jobId: String): Result<PcRemoteAiJobStatusDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (base, client) = resolveBaseUrl(pc)
+            val req = Request.Builder()
+                .url("$base/api/v1/ai/jobs/$jobId")
+                .header("Authorization", "Bearer ${pc.bearerToken}")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Job status HTTP ${resp.code}")
+                json.decodeFromString<PcRemoteAiJobStatusDto>(resp.body.string())
+            }
+        }
+    }
+
+    suspend fun cancelAiJob(pc: PairedPcEntity, jobId: String): Result<PcRemoteAiJobStatusDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (base, client) = resolveBaseUrl(pc)
+            val req = Request.Builder()
+                .url("$base/api/v1/ai/jobs/$jobId/cancel")
+                .header("Authorization", "Bearer ${pc.bearerToken}")
+                .post("{}".toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Cancel job HTTP ${resp.code}")
+                json.decodeFromString<PcRemoteAiJobStatusDto>(resp.body.string())
             }
         }
     }
