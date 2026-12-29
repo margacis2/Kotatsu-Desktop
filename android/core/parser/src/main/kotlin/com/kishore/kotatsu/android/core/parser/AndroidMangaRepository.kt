@@ -88,6 +88,7 @@ class AndroidMangaRepository(
     private val loaderContext = AndroidMangaContext(context.applicationContext, networkStack)
     private val parserCache = ConcurrentHashMap<MangaParserSource, MangaParser>()
     private val imageHostOrigins = ConcurrentHashMap<String, Pair<MangaParserSource, String>>()
+    private val browseInFlight = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<MangaBrowsePage>>()
 
     private val _healthRecords = MutableStateFlow<Map<String, SourceHealthRecord>>(emptyMap())
     val healthRecords: StateFlow<Map<String, SourceHealthRecord>> = _healthRecords.asStateFlow()
@@ -353,43 +354,132 @@ class AndroidMangaRepository(
         return if (raw.isEmpty()) listOf(SortOrder.POPULARITY, SortOrder.UPDATED) else raw.distinct()
     }
 
+    fun classifySourceError(t: Throwable, sourceName: String): String {
+        val raw = t.message.orEmpty()
+        val low = raw.lowercase()
+        val rootCause = t.cause ?: t
+        return when {
+            t is kotlinx.coroutines.TimeoutCancellationException || low.contains("timed out") || rootCause is java.net.SocketTimeoutException ->
+                "Timeout connecting to $sourceName. Server took too long to respond."
+            rootCause is java.net.UnknownHostException || rootCause is java.net.NoRouteToHostException || low.contains("failed to connect") || low.contains("unable to resolve host") ->
+                "Offline or DNS unreachable for $sourceName. Check Wi-Fi or mobile data."
+            rootCause is javax.net.ssl.SSLException || low.contains("ssl") || low.contains("certificate") ->
+                "TLS/SSL error from $sourceName. Check network proxy or DoH settings."
+            low.contains("403") || low.contains("cloudflare") ->
+                "Access blocked (HTTP 403 / Cloudflare) by $sourceName."
+            low.contains("401") ->
+                "Authentication required (HTTP 401) for $sourceName."
+            low.contains("429") ->
+                "Rate limited (HTTP 429) by $sourceName. Wait a moment and retry."
+            Regex("\\b5\\d{2}\\b").containsMatchIn(low) ->
+                "Server error on $sourceName (${raw.take(60)})."
+            t is kotlinx.serialization.SerializationException || t is IndexOutOfBoundsException || t is NullPointerException || low.contains("parse") || low.contains("selector") ->
+                "Parsing error from $sourceName: site layout may have changed."
+            raw.isNotBlank() -> "$sourceName: ${raw.take(120)}"
+            else -> "$sourceName failed (${t.javaClass.simpleName})"
+        }
+    }
+
     suspend fun browseManga(
         source: MangaParserSource,
         offset: Int = 0,
         sortOrder: SortOrder? = null,
         filter: MangaListFilter = MangaListFilter.EMPTY,
         hideNsfw: Boolean = db.settings.value.hideNsfw
-    ): MangaBrowsePage = withContext(Dispatchers.IO) {
-        val startedAt = System.currentTimeMillis()
-        try {
-            val parser = getParser(source)
-            val orders = runCatching { parser.availableSortOrders }.getOrDefault(emptySet())
-            val effectiveOrder = when {
-                sortOrder != null && sortOrder in orders -> sortOrder
-                SortOrder.POPULARITY in orders -> SortOrder.POPULARITY
-                SortOrder.UPDATED in orders -> SortOrder.UPDATED
-                else -> orders.firstOrNull() ?: SortOrder.POPULARITY
+    ): MangaBrowsePage {
+        val filterKey = "${filter.query.orEmpty()}|${filter.tags.joinToString(",") { it.key }}|${filter.states.joinToString(",")}|${filter.types.joinToString(",")}"
+        val reqKey = "${source.name}|$offset|${sortOrder?.name.orEmpty()}|$hideNsfw|$filterKey"
+        browseInFlight[reqKey]?.let { existing ->
+            if (!existing.isCompleted && !existing.isCancelled) {
+                return existing.await()
             }
-            val list = withTimeoutOrNull(18_000L) {
-                parser.getList(offset = offset, order = effectiveOrder, filter = filter)
-            } ?: error("Source '${source.title}' timed out after 18s.")
-
-            val safeList = list.filter { it.title.isNotBlank() || it.url.isNotBlank() }.distinctBy { it.id }
-            safeList.forEach { m ->
-                registerImageHost(m.coverUrl, source)
-                registerImageHost(m.largeCoverUrl, source)
-            }
-            val filtered = if (hideNsfw) safeList.filterNot { isNsfwManga(it) } else safeList
-            val elapsed = System.currentTimeMillis() - startedAt
-            recordHealth(source.name, success = true, latencyMs = elapsed, err = null)
-            MangaBrowsePage(items = filtered, sourceError = null, latencyMs = elapsed)
-        } catch (t: Throwable) {
-            if (t is CancellationException) throw t
-            val elapsed = System.currentTimeMillis() - startedAt
-            val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-            recordHealth(source.name, success = false, latencyMs = elapsed, err = msg)
-            MangaBrowsePage(items = emptyList(), sourceError = msg, latencyMs = elapsed)
         }
+        val deferred = kotlinx.coroutines.CompletableDeferred<MangaBrowsePage>()
+        val prev = browseInFlight.putIfAbsent(reqKey, deferred)
+        if (prev != null && !prev.isCompleted && !prev.isCancelled) {
+            return prev.await()
+        }
+        return try {
+            val page = withContext(Dispatchers.IO) {
+                val startedAt = System.currentTimeMillis()
+                try {
+                    val parser = getParser(source)
+                    val orders = runCatching { parser.availableSortOrders }.getOrDefault(emptySet())
+                    val effectiveOrder = when {
+                        sortOrder != null && sortOrder in orders -> sortOrder
+                        SortOrder.POPULARITY in orders -> SortOrder.POPULARITY
+                        SortOrder.UPDATED in orders -> SortOrder.UPDATED
+                        else -> orders.firstOrNull() ?: SortOrder.POPULARITY
+                    }
+                    val list = withTimeoutOrNull(18_000L) {
+                        parser.getList(offset = offset, order = effectiveOrder, filter = filter)
+                    } ?: error("Source '${source.title}' timed out after 18s.")
+
+                    val safeList = list.filter { it.title.isNotBlank() || it.url.isNotBlank() }.distinctBy { it.id }
+                    safeList.forEach { m ->
+                        registerImageHost(m.coverUrl, source)
+                        registerImageHost(m.largeCoverUrl, source)
+                    }
+                    val filtered = if (hideNsfw) safeList.filterNot { isNsfwManga(it) } else safeList
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    recordHealth(source.name, success = true, latencyMs = elapsed, err = null)
+                    MangaBrowsePage(items = filtered, sourceError = null, latencyMs = elapsed)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    val msg = classifySourceError(t, source.title)
+                    android.util.Log.w("KotatsuBrowse", "browseManga(${source.name}, offset=$offset) failed in ${elapsed}ms: ${t.javaClass.simpleName}: ${t.message?.take(120)}")
+                    recordHealth(source.name, success = false, latencyMs = elapsed, err = msg)
+                    MangaBrowsePage(items = emptyList(), sourceError = msg, latencyMs = elapsed)
+                }
+            }
+            deferred.complete(page)
+            page
+        } catch (t: Throwable) {
+            deferred.cancel()
+            throw t
+        } finally {
+            browseInFlight.remove(reqKey, deferred)
+        }
+    }
+
+    suspend fun checkSignedParserManifest(): Result<com.kishore.kotatsu.companion.core.ParserUpdateStateRecord> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val stateFile = java.io.File(db.appFilesDir, "parsers_state.json")
+                val prev = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
+                val url = "https://github.com/Kotatsu-Redo/kotatsu-parsers-redo/releases/download/parsers-bundle/parsers-v2.json"
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Kotatsu-Redo-Fork-Android")
+                    .get()
+                    .build()
+                val bodyBytes = networkStack.okHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) error("Parser manifest HTTP ${resp.code}")
+                    resp.body.bytes()
+                }
+                val manifest = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.verifyAndParse(
+                    envelopeBytes = bodyBytes,
+                    androidSdkInt = android.os.Build.VERSION.SDK_INT
+                ).getOrThrow()
+                val next = prev.copy(
+                    bundledRevision = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.BUNDLED_PARSER_REVISION,
+                    previousGoodRevision = prev.activeRevision,
+                    lastKnownGoodManifestVersion = manifest.version,
+                    lastCheckedAtMs = System.currentTimeMillis(),
+                    lastError = ""
+                )
+                com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.saveState(stateFile, next)
+                next
+            }
+        }
+
+    fun getParserDiagnosticsSummary(): String {
+        val stateFile = java.io.File(db.appFilesDir, "parsers_state.json")
+        val st = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
+        val total = MangaParserSource.entries.distinctBy { it.name }.size
+        val unhealthy = _healthRecords.value.values.count { it.consecutiveFailures > 0 }
+        return "Bundled rev: ${st.bundledRevision} • Sources: $total ($unhealthy unhealthy)"
     }
 
     suspend fun testSourceHealth(source: MangaParserSource): SourceHealthRecord = withContext(Dispatchers.IO) {
@@ -440,7 +530,8 @@ class AndroidMangaRepository(
                         send(SourceSearchResult(source = source, results = safeList))
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                        val msg = classifySourceError(t, source.title)
+                        android.util.Log.w("KotatsuBrowse", "search(${source.name}) failed: ${t.javaClass.simpleName}: ${t.message?.take(120)}")
                         recordHealth(source.name, success = false, latencyMs = System.currentTimeMillis() - t0, err = msg)
                         send(SourceSearchResult(source = source, results = emptyList(), errorMessage = msg))
                     }

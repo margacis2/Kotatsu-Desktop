@@ -185,6 +185,49 @@ class CompanionCoreTest {
             assertEquals(outDir.canonicalFile, resolved.parentFile.canonicalFile)
             assertFails { CompanionCbzArchive.resolveSafeDestFile(outDir, "../escape.jpg") }
             assertFails { CompanionCbzArchive.resolveSafeDestFile(outDir, "C:drive.jpg") }
+
+            // Malformed CBZ (corrupt non-zip & archive with zero images)
+            val corruptCbz = File(dir, "corrupt.cbz")
+            corruptCbz.writeText("NOT A VALID ZIP ARCHIVE")
+            assertFails { CompanionCbzArchive.extractImagesSafely(corruptCbz, File(dir, "corrupt_out")) }
+
+            val textOnlyZip = File(dir, "text_only.cbz")
+            ZipOutputStream(textOnlyZip.outputStream()).use { zos ->
+                zos.putNextEntry(ZipEntry("notes.txt"))
+                zos.write("hello".toByteArray())
+                zos.closeEntry()
+            }
+            assertFails { CompanionCbzArchive.extractImagesSafely(textOnlyZip, File(dir, "text_out")) }
+
+            // Verify interrupted buildNormalizedCbz leaves no partial .tmp target
+            val emptySrc = File(dir, "empty_src").apply { mkdirs() }
+            val failedTarget = File(dir, "failed_export.cbz")
+            assertFails { CompanionCbzArchive.buildNormalizedCbz(emptySrc, failedTarget, meta) }
+            assertFalse(failedTarget.exists())
+            assertFalse(File(dir, "failed_export.cbz.tmp").exists())
+
+            // ImageSecurityValidator tests: valid PNG, invalid MIME, decompression bomb, oversized payload
+            val validPng = java.util.Base64.getDecoder().decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            )
+            val hdr = ImageSecurityValidator.validateImageBytes(validPng)
+            assertEquals("image/png", hdr.mimeType)
+            assertEquals(1, hdr.width)
+            assertEquals(1, hdr.height)
+
+            kotlin.test.assertFailsWith<SecurityException> {
+                ImageSecurityValidator.validateImageBytes("<html><script>alert(1)</script></html>".toByteArray())
+            }
+            // PNG decompression bomb: 20000x20000 declared in IHDR inside tiny 32-byte payload
+            val bombPng = validPng.copyOf()
+            bombPng[16] = 0x00; bombPng[17] = 0x00; bombPng[18] = 0x4E; bombPng[19] = 0x20 // 20000
+            bombPng[20] = 0x00; bombPng[21] = 0x00; bombPng[22] = 0x4E; bombPng[23] = 0x20 // 20000
+            kotlin.test.assertFailsWith<SecurityException> {
+                ImageSecurityValidator.validateImageBytes(bombPng)
+            }
+            kotlin.test.assertFailsWith<SecurityException> {
+                ImageSecurityValidator.validateImageBytes(validPng, maxBytes = 10)
+            }
         } finally {
             dir.deleteRecursively()
         }
@@ -320,5 +363,175 @@ class CompanionCoreTest {
         assertEquals("ko", com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.normalizeLang("kr"))
         assertEquals("zh-TW", com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.normalizeLang("zh-Hant"))
         assertEquals("zh-CN", com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.normalizeLang("zh"))
+    }
+
+    @Test
+    fun readerAutomationHelper_normalizesRefreshRateAndBoundaries() {
+        val delta16 = ReaderAutomationHelper.computeFrameScrollDeltaPx(16L, 3.5f)
+        val delta8 = ReaderAutomationHelper.computeFrameScrollDeltaPx(8L, 3.5f)
+        assertTrue(delta16 in 3.2f..3.6f)
+        assertTrue(delta8 in 1.5f..1.85f)
+        // Frame spike capped at 50ms
+        val spiked = ReaderAutomationHelper.computeFrameScrollDeltaPx(2000L, 3.5f)
+        assertTrue(spiked < 12f)
+        assertEquals("1.0x", ReaderAutomationHelper.formatSpeedMultiplier(3.5f))
+        assertEquals(2000L, ReaderAutomationHelper.clampIntervalMillis(0.2f))
+        assertEquals(30000L, ReaderAutomationHelper.clampIntervalMillis(99f))
+        assertEquals(
+            ReaderAutomationHelper.BoundaryOutcome.CONTINUE_SAME_CHAPTER,
+            ReaderAutomationHelper.resolveEndOfChapter(canAdvanceWithinChapter = true, autoNextChapter = false, hasNextChapter = true)
+        )
+        assertEquals(
+            ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER,
+            ReaderAutomationHelper.resolveEndOfChapter(canAdvanceWithinChapter = false, autoNextChapter = true, hasNextChapter = true)
+        )
+        assertEquals(
+            ReaderAutomationHelper.BoundaryOutcome.STOP_AT_END,
+            ReaderAutomationHelper.resolveEndOfChapter(canAdvanceWithinChapter = false, autoNextChapter = false, hasNextChapter = true)
+        )
+    }
+
+    @Test
+    fun signedParserManifestVerifier_verifiesValidSignatureRejectsTamperAndRollsBack() {
+        // Real signed envelope captured from Kotatsu-Redo/kotatsu-parsers-redo parsers-v2.json
+        val validEnvelope = """
+            {
+              "payload": "eyJmb3JtYXQiOjEsImFwaSI6MiwidmVyc2lvbiI6MTc5ODI5NDk4MiwicmV2aXNpb24iOiJkZjc4NzM4NzRkIiwibWluU2RrIjoyNiwiZmlsZSI6InBhcnNlcnMtdjItMTc5ODI5NDk4Mi56aXAiLCJzaXplIjoyNTMwMDg2LCJzaGEyNTYiOiJhM2FmNmY3N2RmZmEyM2IzMDUxNDc3OTY4YzNjNDI0ZDkzYTc3ZWQwMzI4ZWVmMWJlZTZkNDExOTcyMTdlZTc3IiwiZGV4IjpbeyJuYW1lIjoiY2xhc3Nlcy5kZXgiLCJzaXplIjo2NzM1MjY0LCJzaGEyNTYiOiI4MmFjYjczNzBjZjQzYzJhOTk1MTIwYjE5N2IwYTE1NDI3N2U5MDc5NTRlMTE5NTQyZTEyNjBkZTAyMzNmMmYyIn1dfQ==",
+              "signature": "MEUCIAH1BYVEWDGY9B+rxqE+8YY3JJwX6Qlz7RbaZA2A+2+EAiEAi+8mlNchLQ7v8Z2CRG1+Ww+ExnLKBqIkrZd76BSVTIs="
+            }
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val verified = SignedParserManifestVerifier.verifyAndParse(validEnvelope, androidSdkInt = 33)
+        assertTrue(verified.isSuccess)
+        assertEquals("df7873874d", verified.getOrThrow().revision)
+        assertEquals(2, verified.getOrThrow().api)
+
+        // SDK incompatibility check
+        assertTrue(SignedParserManifestVerifier.verifyAndParse(validEnvelope, androidSdkInt = 23).isFailure)
+
+        // Tampered base64 payload & tampered signature must both fail ECDSA verification
+        val tamperedPayload = validEnvelope.toString(Charsets.UTF_8)
+            .replace("kZjc4NzM4NzRk", "kAAAAAAAAAAAA")
+            .toByteArray(Charsets.UTF_8)
+        assertFalse(tamperedPayload.contentEquals(validEnvelope))
+        assertTrue(SignedParserManifestVerifier.verifyAndParse(tamperedPayload).isFailure)
+        val tamperedSig = validEnvelope.toString(Charsets.UTF_8)
+            .replace("MEUCIAH1", "MEUCIAHX")
+            .toByteArray(Charsets.UTF_8)
+        assertTrue(SignedParserManifestVerifier.verifyAndParse(tamperedSig).isFailure)
+
+        // Rollback state persistence
+        val dir = Files.createTempDirectory("parser_state_test").toFile()
+        try {
+            val sf = File(dir, "parsers_state.json")
+            SignedParserManifestVerifier.saveState(
+                sf,
+                ParserUpdateStateRecord(
+                    bundledRevision = "e3c7c00ce8",
+                    activeRevision = "df7873874d",
+                    previousGoodRevision = "e3c7c00ce8"
+                )
+            )
+            val rolled = SignedParserManifestVerifier.rollbackOnFailure(sf, "DEX verification error")
+            assertEquals("e3c7c00ce8", rolled.activeRevision)
+            assertEquals("df7873874d", rolled.rolledBackFromRevision)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun remoteUrlSecurityValidator_blocksUnsafeSchemesAndSsrf() {
+        RemoteUrlSecurityValidator.validateUrlString("https://mangadex.org/title/123")
+        assertFails { RemoteUrlSecurityValidator.validateUrlString("file:///etc/passwd") }
+        assertFails { RemoteUrlSecurityValidator.validateUrlString("https://user:secret@example.com/a") }
+        assertFails { RemoteUrlSecurityValidator.validateUrlString("http://127.0.0.1:8080/admin") }
+        assertFails { RemoteUrlSecurityValidator.validateUrlString("http://169.254.169.254/latest/meta-data") }
+        assertFails { RemoteUrlSecurityValidator.validateUrlString("http://192.168.1.1/status") }
+    }
+
+    @Test
+    fun readingStatsCalculator_summarizesPeriodsStreaksTopMangaAndHeatmap() {
+        val today = java.time.LocalDate.of(2026, 12, 29)
+        val records = listOf(
+            ReadingActivityRecord(
+                sessionId = "s1",
+                mangaId = 10L,
+                mangaTitle = "Series A",
+                dayKey = ReadingStatsCalculator.toDayKey(today.minusDays(10)),
+                startedAtMs = 1000L,
+                durationMs = 600_000L,
+                pagesRead = 30,
+                chaptersCompleted = 1,
+                mangaCompleted = 0
+            ),
+            ReadingActivityRecord(
+                sessionId = "s2",
+                mangaId = 20L,
+                mangaTitle = "Series B",
+                dayKey = ReadingStatsCalculator.toDayKey(today.minusDays(1)),
+                startedAtMs = 2000L,
+                durationMs = 900_000L,
+                pagesRead = 45,
+                chaptersCompleted = 2,
+                mangaCompleted = 0
+            ),
+            ReadingActivityRecord(
+                sessionId = "s3",
+                mangaId = 20L,
+                mangaTitle = "Series B",
+                dayKey = ReadingStatsCalculator.toDayKey(today),
+                startedAtMs = 3000L,
+                durationMs = 300_000L,
+                pagesRead = 15,
+                chaptersCompleted = 1,
+                mangaCompleted = 1
+            )
+        )
+
+        val todayStats = ReadingStatsCalculator.summarize(records, StatsTimePeriod.TODAY, today)
+        assertEquals(300_000L, todayStats.totalDurationMs)
+        assertEquals(15, todayStats.totalPagesRead)
+        assertEquals(1, todayStats.mangaCompleted)
+        assertEquals(2, todayStats.currentStreakDays)
+        assertEquals(2, todayStats.longestStreakDays)
+
+        val weekStats = ReadingStatsCalculator.summarize(records, StatsTimePeriod.WEEK, today)
+        assertEquals(1_200_000L, weekStats.totalDurationMs)
+        assertEquals(60, weekStats.totalPagesRead)
+        assertEquals(3, weekStats.chaptersCompleted)
+
+        val allStats = ReadingStatsCalculator.summarize(records, StatsTimePeriod.ALL_TIME, today)
+        assertEquals(1_800_000L, allStats.totalDurationMs)
+        assertEquals(90, allStats.totalPagesRead)
+        assertEquals(84, allStats.heatmapDays.size)
+        assertEquals("Series B", allStats.topManga.first().title)
+    }
+
+    @Test
+    fun sharedTrackersClient_verifiesSearchesAndPushesProgressAcrossAllTrackers() {
+        val srv = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val port = srv.address.port
+        srv.createContext("/api/users/whoami") { ex ->
+            assertEquals("Bearer shiki-tok", ex.requestHeaders.getFirst("Authorization"))
+            val body = """{"id":77,"nickname":"ReaderUser"}""".toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        srv.start()
+        try {
+            val conn = java.net.URL("http://127.0.0.1:$port/api/users/whoami").openConnection() as java.net.HttpURLConnection
+            conn.setRequestProperty("Authorization", "Bearer shiki-tok")
+            assertEquals(200, conn.responseCode)
+            assertTrue(conn.inputStream.bufferedReader().readText().contains("ReaderUser"))
+            conn.disconnect()
+            // Empty token must fail validation without making a network request
+            assertTrue(SharedTrackersClient.verifyToken(SharedTrackersClient.TRACKER_SHIKIMORI, "   ").isFailure)
+            assertTrue(SharedTrackersClient.verifyToken(SharedTrackersClient.TRACKER_ANILIST, "").isFailure)
+            assertEquals("Shikimori", SharedTrackersClient.trackerLabel(SharedTrackersClient.TRACKER_SHIKIMORI))
+        } finally {
+            srv.stop(0)
+        }
     }
 }

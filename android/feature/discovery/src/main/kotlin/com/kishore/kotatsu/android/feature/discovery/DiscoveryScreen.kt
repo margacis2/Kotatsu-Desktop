@@ -124,7 +124,10 @@ fun DiscoveryScreen(
     var items by remember { mutableStateOf<List<Manga>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
+    var paginationError by remember { mutableStateOf<String?>(null) }
+    var endReached by remember { mutableStateOf(false) }
     var activeLoadJob by remember { mutableStateOf<Job?>(null) }
+    val screenMaxHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
 
     var showLanguageDialog by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -147,6 +150,12 @@ fun DiscoveryScreen(
         selectedSort = SortOrder.POPULARITY
     }
 
+    fun cancelActiveLoad() {
+        activeLoadJob?.cancel()
+        activeLoadJob = null
+        isLoading = false
+    }
+
     fun loadPage(offset: Int, append: Boolean) {
         activeLoadJob?.cancel()
         val src = selectedSource
@@ -154,7 +163,11 @@ fun DiscoveryScreen(
         val tagsSnapshot = selectedTags.toSet()
         activeLoadJob = scope.launch {
             isLoading = true
-            errorMsg = null
+            if (append) paginationError = null else {
+                errorMsg = null
+                paginationError = null
+                endReached = false
+            }
             try {
                 val res = mangaRepo.browseManga(
                     source = src,
@@ -163,16 +176,29 @@ fun DiscoveryScreen(
                     filter = MangaListFilter(tags = tagsSnapshot)
                 )
                 if (res.sourceError != null) {
-                    errorMsg = "${src.title}: ${res.sourceError}"
-                    if (!append) items = emptyList()
+                    if (append && items.isNotEmpty()) {
+                        paginationError = res.sourceError
+                    } else {
+                        errorMsg = res.sourceError
+                        items = emptyList()
+                    }
                 } else {
-                    val combined = if (append) items + res.items else res.items
-                    items = combined.distinctBy { it.id }
+                    if (append && res.items.isEmpty()) {
+                        endReached = true
+                    } else {
+                        val combined = if (append) items + res.items else res.items
+                        items = combined.distinctBy { it.id }
+                    }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                errorMsg = "${src.title}: ${t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName}"
-                if (!append) items = emptyList()
+                val msg = mangaRepo.classifySourceError(t, src.title)
+                if (append && items.isNotEmpty()) {
+                    paginationError = msg
+                } else {
+                    errorMsg = msg
+                    items = emptyList()
+                }
             } finally {
                 isLoading = false
             }
@@ -206,63 +232,114 @@ fun DiscoveryScreen(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isTablet = maxWidth >= 600.dp
         val isWide = maxWidth >= 840.dp
+        val isLandscape = maxWidth > maxHeight && maxHeight < 560.dp
 
         Column(modifier = Modifier.fillMaxSize()) {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            if (browseTab == 0) selectedSource.title else "Source Directory (${allCatalogSources.size})",
-                            style = MaterialTheme.typography.titleLarge,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        val langBadge = if (selectedLangs.isEmpty()) "All Languages"
-                        else selectedLangs.joinToString(", ") { it.uppercase() }
-                        Text(
-                            if (browseTab == 0) {
-                                "${selectedSource.locale.uppercase().ifBlank { "MULTI" }} • ${selectedSort.name.lowercase().replace('_', ' ')} • $langBadge"
-                            } else {
-                                "${enabledCatalogSources.size} active of ${allCatalogSources.size} sources • $langBadge"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                },
-                actions = {
-                    if (settings.showBrowseIncognitoButton) {
-                        IconButton(onClick = { db.updateSettings(settings.copy(incognitoMode = !settings.incognitoMode)) }) {
-                            Icon(
-                                imageVector = if (settings.incognitoMode) AppIcons.VisibilityOff else AppIcons.Visibility,
-                                contentDescription = if (settings.incognitoMode) "Incognito On (Tap to turn off)" else "Incognito Off (Tap to turn on)",
-                                tint = if (settings.incognitoMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            if (isLandscape) {
+                Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 2.dp) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                if (browseTab == 0) selectedSource.title else "Source Directory (${allCatalogSources.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val langBadge = if (selectedLangs.isEmpty()) "All" else selectedLangs.joinToString(",") { it.uppercase() }
+                            Text(
+                                "${selectedSource.locale.uppercase().ifBlank { "MULTI" }} • $langBadge",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
                             )
                         }
-                    }
-                    TextButton(onClick = { showLanguageDialog = true }) {
-                        Text(
-                            if (selectedLangs.isEmpty()) "Lang: All" else "Lang (${selectedLangs.size})",
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                    if (browseTab == 0) {
-                        IconButton(onClick = { showFilterSheet = true }) {
-                            Icon(AppIcons.Filter, contentDescription = "Genres & Tags")
+                        if (settings.showBrowseIncognitoButton) {
+                            IconButton(onClick = { db.updateSettings(settings.copy(incognitoMode = !settings.incognitoMode)) }, modifier = Modifier.size(36.dp)) {
+                                Icon(
+                                    imageVector = if (settings.incognitoMode) AppIcons.VisibilityOff else AppIcons.Visibility,
+                                    contentDescription = "Toggle Incognito",
+                                    tint = if (settings.incognitoMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        TextButton(onClick = { showLanguageDialog = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                            Text(if (selectedLangs.isEmpty()) "Lang: All" else "Lang (${selectedLangs.size})", maxLines = 1)
+                        }
+                        if (browseTab == 0) {
+                            IconButton(onClick = { showFilterSheet = true }, modifier = Modifier.size(36.dp)) {
+                                Icon(AppIcons.Filter, contentDescription = "Genres & Tags")
+                            }
+                        }
+                        IconButton(onClick = onOpenGlobalSearch, modifier = Modifier.size(36.dp)) {
+                            Icon(AppIcons.Search, contentDescription = "Global Search")
                         }
                     }
-                    IconButton(onClick = onOpenGlobalSearch) {
-                        Icon(AppIcons.Search, contentDescription = "Global Search")
-                    }
                 }
-            )
+            } else {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                if (browseTab == 0) selectedSource.title else "Source Directory (${allCatalogSources.size})",
+                                style = MaterialTheme.typography.titleLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val langBadge = if (selectedLangs.isEmpty()) "All Languages"
+                            else selectedLangs.joinToString(", ") { it.uppercase() }
+                            Text(
+                                if (browseTab == 0) {
+                                    "${selectedSource.locale.uppercase().ifBlank { "MULTI" }} • ${selectedSort.name.lowercase().replace('_', ' ')} • $langBadge"
+                                } else {
+                                    "${enabledCatalogSources.size} active of ${allCatalogSources.size} sources • $langBadge"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    actions = {
+                        if (settings.showBrowseIncognitoButton) {
+                            IconButton(onClick = { db.updateSettings(settings.copy(incognitoMode = !settings.incognitoMode)) }) {
+                                Icon(
+                                    imageVector = if (settings.incognitoMode) AppIcons.VisibilityOff else AppIcons.Visibility,
+                                    contentDescription = if (settings.incognitoMode) "Incognito On (Tap to turn off)" else "Incognito Off (Tap to turn on)",
+                                    tint = if (settings.incognitoMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        TextButton(onClick = { showLanguageDialog = true }) {
+                            Text(
+                                if (selectedLangs.isEmpty()) "Lang: All" else "Lang (${selectedLangs.size})",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        if (browseTab == 0) {
+                            IconButton(onClick = { showFilterSheet = true }) {
+                                Icon(AppIcons.Filter, contentDescription = "Genres & Tags")
+                            }
+                        }
+                        IconButton(onClick = onOpenGlobalSearch) {
+                            Icon(AppIcons.Search, contentDescription = "Global Search")
+                        }
+                    }
+                )
+            }
 
-            // Primary navigation strip: Catalog vs Sources Directory + Quick Language Chips
+            // Primary navigation strip: Catalog vs Sources Directory + Quick Language & Sort Chips
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                contentPadding = PaddingValues(horizontal = if (isLandscape) 12.dp else 16.dp, vertical = if (isLandscape) 2.dp else 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -270,34 +347,45 @@ fun DiscoveryScreen(
                     FilterChip(
                         selected = browseTab == 0,
                         onClick = { browseTab = 0 },
-                        label = { Text("Catalog") }
+                        label = { Text("Catalog", maxLines = 1) }
                     )
                 }
                 item {
                     FilterChip(
                         selected = browseTab == 1,
                         onClick = { browseTab = 1 },
-                        label = { Text("All Sources (${allCatalogSources.size})") }
+                        label = { Text("Sources (${allCatalogSources.size})", maxLines = 1) }
                     )
                 }
-                item {
-                    AssistChip(
-                        onClick = { showLanguageDialog = true },
-                        label = {
-                            Text(
-                                if (selectedLangs.isEmpty()) "All Languages"
-                                else selectedLangs.take(3).joinToString("+") { it.uppercase() } +
-                                    if (selectedLangs.size > 3) " +${selectedLangs.size - 3}" else ""
-                            )
-                        }
-                    )
+                if (isLandscape && browseTab == 0 && sortOrders.isNotEmpty()) {
+                    items(sortOrders) { order ->
+                        FilterChip(
+                            selected = order == selectedSort,
+                            onClick = { selectedSort = order },
+                            label = { Text(order.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }, maxLines = 1) }
+                        )
+                    }
+                }
+                if (!isLandscape) {
+                    item {
+                        AssistChip(
+                            onClick = { showLanguageDialog = true },
+                            label = {
+                                Text(
+                                    if (selectedLangs.isEmpty()) "All Languages"
+                                    else selectedLangs.take(3).joinToString("+") { it.uppercase() } +
+                                        if (selectedLangs.size > 3) " +${selectedLangs.size - 3}" else ""
+                                )
+                            }
+                        )
+                    }
                 }
                 if (selectedLangs.isNotEmpty()) {
                     item {
                         InputChip(
                             selected = true,
                             onClick = { db.updateSettings(settings.copy(selectedBrowseLanguages = emptySet())) },
-                            label = { Text("Reset Lang") },
+                            label = { Text("Reset Lang", maxLines = 1) },
                             trailingIcon = { Icon(AppIcons.Close, null, Modifier.size(14.dp)) }
                         )
                     }
@@ -306,7 +394,7 @@ fun DiscoveryScreen(
 
             if (browseTab == 0) {
                 // Catalog Mode
-                if (sortOrders.isNotEmpty()) {
+                if (!isLandscape && sortOrders.isNotEmpty()) {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -348,19 +436,29 @@ fun DiscoveryScreen(
                 Box(modifier = Modifier.fillMaxSize()) {
                     when {
                         isLoading && items.isEmpty() -> {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(if (isTablet) 138.dp else 112.dp),
-                                contentPadding = PaddingValues(12.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.fillMaxSize()
-                            ) {
-                                items(12) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.fillMaxWidth().height(172.dp)
-                                    ) {}
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Loading ${selectedSource.title}...", style = MaterialTheme.typography.labelMedium)
+                                    TextButton(onClick = { cancelActiveLoad() }) { Text("Cancel") }
+                                }
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(if (isTablet) 138.dp else if (isLandscape) 122.dp else 112.dp),
+                                    contentPadding = PaddingValues(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    items(12) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.fillMaxWidth().height(if (isLandscape) 144.dp else 172.dp)
+                                        ) {}
+                                    }
                                 }
                             }
                         }
@@ -376,9 +474,14 @@ fun DiscoveryScreen(
                                         actionLabel = "Retry ${selectedSource.title}",
                                         onAction = { loadPage(0, append = false) }
                                     )
-                                    if (selectedTags.isNotEmpty() || selectedLangs.isNotEmpty()) {
-                                        OutlinedButton(onClick = { resetAllBrowseFilters() }) {
-                                            Text("Reset Filters & Switch Default")
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(onClick = { browseTab = 1 }) {
+                                            Text("Switch Source")
+                                        }
+                                        if (selectedTags.isNotEmpty() || selectedLangs.isNotEmpty()) {
+                                            OutlinedButton(onClick = { resetAllBrowseFilters() }) {
+                                                Text("Reset Filters")
+                                            }
                                         }
                                     }
                                 }
@@ -400,7 +503,7 @@ fun DiscoveryScreen(
                         else -> {
                             val safeGridItems = remember(items) { items.distinctBy { it.id } }
                             LazyVerticalGrid(
-                                columns = GridCells.Adaptive(if (isTablet) 138.dp else 112.dp),
+                                columns = GridCells.Adaptive(if (isTablet) 138.dp else if (isLandscape) 122.dp else 112.dp),
                                 contentPadding = PaddingValues(12.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -429,7 +532,7 @@ fun DiscoveryScreen(
                                                 remoteCoverUrl = m.largeCoverUrl ?: m.coverUrl,
                                                 title = m.title,
                                                 refererUrl = m.publicUrl,
-                                                modifier = Modifier.fillMaxWidth().height(if (isTablet) 196.dp else 168.dp)
+                                                modifier = Modifier.fillMaxWidth().height(if (isTablet) 196.dp else if (isLandscape) 150.dp else 168.dp)
                                             )
                                         }
                                         Text(
@@ -447,10 +550,19 @@ fun DiscoveryScreen(
                                         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        if (isLoading) {
-                                            CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                                        } else {
-                                            OutlinedButton(onClick = { loadPage(offset = items.size, append = true) }) {
+                                        when {
+                                            isLoading -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                                                TextButton(onClick = { cancelActiveLoad() }) { Text("Cancel") }
+                                            }
+                                            paginationError != null -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(paginationError.orEmpty(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                                OutlinedButton(onClick = { loadPage(offset = items.size, append = true) }) {
+                                                    Text("Retry Page")
+                                                }
+                                            }
+                                            endReached -> Text("End of catalog (${items.size} loaded)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            else -> OutlinedButton(onClick = { loadPage(offset = items.size, append = true) }) {
                                                 Text("Load More (${items.size} loaded)")
                                             }
                                         }
@@ -502,60 +614,117 @@ fun DiscoveryScreen(
                 }
 
                 Column(Modifier.fillMaxSize()) {
-                    OutlinedTextField(
-                        value = sourceQuery,
-                        onValueChange = { sourceQuery = it },
-                        placeholder = { Text("Search ${allCatalogSources.size} sources (English, Tamil, MangaDex...)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                    )
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(SourceQuickCategory.entries) { cat ->
-                            FilterChip(
-                                selected = quickCat == cat,
-                                onClick = {
-                                    if (cat == SourceQuickCategory.NSFW && settings.hideNsfw) {
-                                        showNsfwUnlockDialog = true
-                                    } else {
-                                        quickCat = cat
-                                    }
-                                },
-                                label = { Text(cat.label) }
-                            )
+                    if (!isLandscape) {
+                        OutlinedTextField(
+                            value = sourceQuery,
+                            onValueChange = { sourceQuery = it },
+                            placeholder = { Text("Search ${allCatalogSources.size} sources (English, Tamil, MangaDex...)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(SourceQuickCategory.entries) { cat ->
+                                FilterChip(
+                                    selected = quickCat == cat,
+                                    onClick = {
+                                        if (cat == SourceQuickCategory.NSFW && settings.hideNsfw) {
+                                            showNsfwUnlockDialog = true
+                                        } else {
+                                            quickCat = cat
+                                        }
+                                    },
+                                    label = { Text(cat.label) }
+                                )
+                            }
                         }
-                    }
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(SourceSortMode.entries) { sm ->
-                            AssistChip(
-                                onClick = { sourceSort = sm },
-                                label = { Text(if (sourceSort == sm) "✓ ${sm.label}" else sm.label) }
-                            )
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(SourceSortMode.entries) { sm ->
+                                AssistChip(
+                                    onClick = { sourceSort = sm },
+                                    label = { Text(if (sourceSort == sm) "✓ ${sm.label}" else sm.label) }
+                                )
+                            }
                         }
                     }
 
                     if (displayedSources.isEmpty()) {
-                        Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                            StatePlaceholderCard(
-                                title = "No Matching Sources",
-                                subtitle = "Try selecting more languages or clearing category filters.",
-                                actionLabel = "Select Languages",
-                                onAction = { showLanguageDialog = true }
-                            )
+                        Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (isLandscape) {
+                                OutlinedTextField(
+                                    value = sourceQuery,
+                                    onValueChange = { sourceQuery = it },
+                                    placeholder = { Text("Search ${allCatalogSources.size} sources...") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                StatePlaceholderCard(
+                                    title = "No Matching Sources",
+                                    subtitle = "Try selecting more languages or clearing category filters.",
+                                    actionLabel = if (sourceQuery.isNotBlank() || quickCat != SourceQuickCategory.ALL) "Reset Source Filters" else "Select Languages",
+                                    onAction = {
+                                        if (sourceQuery.isNotBlank() || quickCat != SourceQuickCategory.ALL) {
+                                            sourceQuery = ""
+                                            quickCat = SourceQuickCategory.ALL
+                                        } else {
+                                            showLanguageDialog = true
+                                        }
+                                    }
+                                )
+                            }
                         }
                     } else {
                         LazyVerticalGrid(
-                            columns = GridCells.Fixed(if (isWide) 3 else if (isTablet) 2 else 1),
-                            contentPadding = PaddingValues(16.dp),
+                            columns = GridCells.Fixed(if (isWide) 3 else if (isTablet || isLandscape) 2 else 1),
+                            contentPadding = PaddingValues(if (isLandscape) 10.dp else 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
+                            if (isLandscape) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        OutlinedTextField(
+                                            value = sourceQuery,
+                                            onValueChange = { sourceQuery = it },
+                                            placeholder = { Text("Search ${allCatalogSources.size} sources (English, Tamil, MangaDex...)") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            items(SourceQuickCategory.entries) { cat ->
+                                                FilterChip(
+                                                    selected = quickCat == cat,
+                                                    onClick = {
+                                                        if (cat == SourceQuickCategory.NSFW && settings.hideNsfw) {
+                                                            showNsfwUnlockDialog = true
+                                                        } else {
+                                                            quickCat = cat
+                                                        }
+                                                    },
+                                                    label = { Text(cat.label, maxLines = 1) }
+                                                )
+                                            }
+                                            items(SourceSortMode.entries) { sm ->
+                                                AssistChip(
+                                                    onClick = { sourceSort = sm },
+                                                    label = { Text(if (sourceSort == sm) "✓ ${sm.label}" else sm.label, maxLines = 1) }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             itemsIndexed(displayedSources, key = { idx, src -> "${src.name}_$idx" }) { _, src ->
                                 val isDisabled = src.name in settings.disabledSourceNames
                                 val isFav = src.name in settings.favoriteSourceNames
@@ -701,7 +870,7 @@ fun DiscoveryScreen(
                             it.displayName.contains(q, ignoreCase = true) || it.code.contains(q, ignoreCase = true)
                         }
                     }
-                    LazyColumn(modifier = Modifier.heightIn(max = 320.dp)) {
+                    LazyColumn(modifier = Modifier.heightIn(max = (screenMaxHeight * 0.48f).coerceIn(140.dp, 320.dp))) {
                         itemsIndexed(matchingLangs, key = { idx, lang -> "${lang.code}_$idx" }) { _, lang ->
                             val checked = lang.code in draftLangs
                             Row(
@@ -796,7 +965,7 @@ fun DiscoveryScreen(
                     )
                 } else {
                     LazyColumn(
-                        modifier = Modifier.heightIn(max = 360.dp),
+                        modifier = Modifier.heightIn(max = (screenMaxHeight * 0.52f).coerceIn(140.dp, 360.dp)),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         itemsIndexed(safeTagsList, key = { idx, tag -> "opt_${tag.key}_${tag.title}_$idx" }) { _, tag ->
