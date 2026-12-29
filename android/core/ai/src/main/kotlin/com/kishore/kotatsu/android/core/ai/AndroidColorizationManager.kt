@@ -141,6 +141,41 @@ data class AndroidChapterColorProgress(
     val errorMessage: String? = null
 )
 
+data class TranslateAndColorProgress(
+    val chapterId: Long,
+    val completed: Int,
+    val failed: Int,
+    val total: Int,
+    val currentPage: Int,
+    val isRunning: Boolean,
+    val currentStage: String = "",
+    val failedPageIndices: Set<Int> = emptySet(),
+    val errorMessage: String? = null
+)
+
+data class ChapterExportProgress(
+    val chapterId: Long,
+    val completed: Int,
+    val total: Int,
+    val isRunning: Boolean,
+    val stage: String = "",
+    val errorMessage: String? = null
+)
+
+enum class ChapterExportMode(val label: String, val fileSuffix: String) {
+    COLORIZED("AI Colorized", "AI_Colored"),
+    TRANSLATED("Translated", "Translated"),
+    TRANSLATED_AND_COLORIZED("Translated + Colorized", "Translated_Colored")
+}
+
+data class ChapterExportReadiness(
+    val totalPages: Int,
+    val translatedAndColoredCount: Int,
+    val coloredOnlyCount: Int,
+    val translatedOnlyCount: Int,
+    val missingPages: List<Int> // 1-based page numbers
+)
+
 data class DeviceHardwareCapability(
     val totalRamMb: Long,
     val availRamMb: Long,
@@ -228,6 +263,15 @@ class AndroidColorizationManager(
     private val _chapterProgress = MutableStateFlow<Map<Long, AndroidChapterColorProgress>>(emptyMap())
     val chapterProgress: StateFlow<Map<Long, AndroidChapterColorProgress>> = _chapterProgress.asStateFlow()
 
+    private val _translateColorProgress = MutableStateFlow<Map<Long, TranslateAndColorProgress>>(emptyMap())
+    val translateColorProgress: StateFlow<Map<Long, TranslateAndColorProgress>> = _translateColorProgress.asStateFlow()
+
+    private val _exportProgress = MutableStateFlow<Map<Long, ChapterExportProgress>>(emptyMap())
+    val exportProgress: StateFlow<Map<Long, ChapterExportProgress>> = _exportProgress.asStateFlow()
+
+    private val translateColorJobs = ConcurrentHashMap<Long, Job>()
+    private val exportJobs = ConcurrentHashMap<Long, Job>()
+
     private val _autoQueueState = MutableStateFlow(AutoColorQueueState())
     val autoQueueState: StateFlow<AutoColorQueueState> = _autoQueueState.asStateFlow()
 
@@ -239,6 +283,55 @@ class AndroidColorizationManager(
 
     private val _lastProviderNote = MutableStateFlow<String?>(null)
     val lastProviderNote: StateFlow<String?> = _lastProviderNote.asStateFlow()
+
+    private val _lastError = MutableStateFlow<String?>(null)
+    val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    private val _pcCapabilities = MutableStateFlow<PcAiCapabilitiesDto?>(null)
+    val pcCapabilities: StateFlow<PcAiCapabilitiesDto?> = _pcCapabilities.asStateFlow()
+
+    private val _pcConnected = MutableStateFlow(false)
+    val pcConnected: StateFlow<Boolean> = _pcConnected.asStateFlow()
+
+    private val _pcStatusError = MutableStateFlow<String?>(null)
+    val pcStatusError: StateFlow<String?> = _pcStatusError.asStateFlow()
+
+    private val _activePcJobStatus = MutableStateFlow<PcRemoteAiJobStatusDto?>(null)
+    val activePcJobStatus: StateFlow<PcRemoteAiJobStatusDto?> = _activePcJobStatus.asStateFlow()
+
+    @Volatile
+    private var lastPcCapCheckedAtMs: Long = 0L
+
+    suspend fun refreshPcCapabilities(force: Boolean = false): PcAiCapabilitiesDto? {
+        val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
+        if (activePc == null) {
+            _pcConnected.value = false
+            _pcCapabilities.value = null
+            _pcStatusError.value = "No paired Windows PC connected"
+            return null
+        }
+        val now = System.currentTimeMillis()
+        if (!force && now - lastPcCapCheckedAtMs < 5000L && _pcCapabilities.value != null) {
+            return _pcCapabilities.value
+        }
+        val res = companionApi.fetchPcAiCapabilities(activePc)
+        lastPcCapCheckedAtMs = System.currentTimeMillis()
+        return res.onSuccess { cap ->
+            _pcCapabilities.value = cap
+            _pcConnected.value = true
+            _pcStatusError.value = null
+        }.onFailure { err ->
+            _pcConnected.value = false
+            _pcStatusError.value = err.message ?: "PC unreachable"
+        }.getOrNull()
+    }
+
+    suspend fun cancelActivePcJob() {
+        val activePc = db.pairedPcs.value.firstOrNull { it.isActive } ?: return
+        val jobId = _activePcJobStatus.value?.jobId?.takeIf { it.isNotBlank() } ?: return
+        companionApi.cancelAiJob(activePc, jobId)
+        _activePcJobStatus.value = _activePcJobStatus.value?.copy(state = "CANCELLED", stage = "Cancelled")
+    }
 
     private fun updateModelState(id: String, state: AndroidModelDownloadState) {
         _modelStates.value = _modelStates.value.toMutableMap().apply { put(id, state) }
@@ -778,8 +871,10 @@ class AndroidColorizationManager(
         forceReprocess: Boolean = false,
         identity: ColorizationTaskIdentity? = null
     ): Result<File> = withContext(Dispatchers.IO) {
+        _lastError.value = null
         runCatching {
             currentCoroutineContext().ensureActive()
+            ImageSecurityValidator.validateImageBytes(imageBytes)
             val s = db.settings.value
             val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
             val offloadMode = s.pcAiOffloadMode
@@ -893,85 +988,150 @@ class AndroidColorizationManager(
 
                 // Seamless LAN / Hotspot PC Hardware Offloading when paired PC is reachable
                 if (offloadMode != AndroidPcAiOffloadMode.PHONE_ONLY && activePc != null) {
-                    val reqDto = PcColorizePageRequest(
-                        mangaId = identity?.mangaId ?: 0L,
-                        chapterId = identity?.chapterId ?: 0L,
-                        pageIndex = identity?.pageIndex ?: 0,
-                        pageSha256 = contentSha,
-                        modelId = s.activeColorModelId,
-                        presetName = s.colorPresetName,
-                        styleName = s.colorStyleName,
-                        longSideResolution = budget.longSide.coerceIn(384, 768),
-                        preserveLineArt = s.colorPreserveLineArt,
-                        descreenBeforeColorize = s.descreenBeforeColorize,
-                        sourceVariant = identity?.sourceVariant ?: ColorizationTaskIdentity.SOURCE_ORIGINAL,
-                        imageWidth = origW,
-                        imageHeight = origH,
-                        imageBase64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
-                    )
-                    val pcRes = companionApi.remoteColorizePage(activePc, reqDto)
-                    if (pcRes.isSuccess) {
-                        val resp = pcRes.getOrThrow()
-                        val coloredBytes = android.util.Base64.decode(resp.colorizedImageBase64, android.util.Base64.DEFAULT)
-                        val coloredBmp = BitmapFactory.decodeByteArray(coloredBytes, 0, coloredBytes.size)
-                        if (coloredBmp != null) {
-                            val genPixels = IntArray(coloredBmp.width * coloredBmp.height)
-                            coloredBmp.getPixels(genPixels, 0, coloredBmp.width, 0, 0, coloredBmp.width, coloredBmp.height)
-                            val scaledGen = if (coloredBmp.width != origW || coloredBmp.height != origH) {
-                                ColorizationPixelCore.resizeBilinearArgb(genPixels, coloredBmp.width, coloredBmp.height, origW, origH)
-                            } else genPixels
-                            outFile.parentFile?.mkdirs()
-                            val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
-                            FileOutputStream(tmp).use { coloredBmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
-                            coloredBmp.recycle()
-                            if (outFile.exists()) outFile.delete()
-                            tmp.renameTo(outFile)
-
-                            val diag = ColorizationPixelCore.computeDiagnostics(
-                                origArgb = rawOrigPixels,
-                                genArgb = scaledGen,
-                                w = origW,
-                                h = origH,
-                                modelName = resp.modelUsed.ifBlank { spec.name },
-                                styleName = style.label,
-                                presetName = resolvedPreset.label,
-                                executionProvider = "PC Hardware (${activePc.pcName} • ${resp.executionProvider})",
-                                processedW = origW,
-                                processedH = origH,
-                                inputShape = longArrayOf(1, 3, origH.toLong(), origW.toLong()),
-                                outputShape = longArrayOf(1, 3, origH.toLong(), origW.toLong()),
-                                inferenceMs = resp.processingMs
-                            )
-                            _lastDiagnostics.value = diag
-                            _lastProviderNote.value = "Colorized on ${activePc.pcName} (${resp.executionProvider})"
-                            val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
-                                "$pageKey|${identity.sourceVariant}"
-                            } else {
-                                pageKey
-                            }
-                            db.saveColorizedPageRecord(
-                                AndroidColorizedPageRecord(
-                                    id = sha256Short("${outFile.absolutePath}|$contentSha"),
-                                    pageKey = recordKey,
-                                    modelId = resp.modelUsed.ifBlank { spec.id },
-                                    presetName = s.colorPresetName,
-                                    styleName = s.colorStyleName,
-                                    outputPath = outFile.absolutePath,
-                                    createdAt = System.currentTimeMillis()
-                                )
-                            )
-                            _completionEpoch.value = cacheEpochCounter.incrementAndGet()
-                            return@runCatching outFile
+                    val pcCap = refreshPcCapabilities(force = offloadMode == AndroidPcAiOffloadMode.PC_ONLY)
+                    if (pcCap == null) {
+                        if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
+                            error(_pcStatusError.value ?: "Paired Windows PC (${activePc.pcName}) is unreachable.")
                         }
-                    } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
-                        error("PC Colorization failed (${activePc.pcName}): ${pcRes.exceptionOrNull()?.message ?: "unreachable"}")
+                    } else if (!pcCap.colorizationReady) {
+                        if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
+                            error("Windows PC (${pcCap.pcName}) has no AI colorization model installed.")
+                        }
+                    } else {
+                        val transferBytes = if (imageBytes.size > 4 * 1024 * 1024) {
+                            val baos = java.io.ByteArrayOutputStream()
+                            sourceBitmap.compress(Bitmap.CompressFormat.JPEG, 92, baos)
+                            baos.toByteArray()
+                        } else {
+                            imageBytes
+                        }
+                        val remoteJobId = "col_${identity?.chapterId ?: 0L}_${identity?.pageIndex ?: 0}_${System.currentTimeMillis()}"
+                        _activePcJobStatus.value = PcRemoteAiJobStatusDto(
+                            jobId = remoteJobId,
+                            kind = "COLORIZE",
+                            state = "RUNNING",
+                            stage = "Sending page to ${pcCap.pcName}...",
+                            modelId = pcCap.activeColorModelId.ifBlank { s.activeColorModelId },
+                            deviceName = pcCap.pcName,
+                            progress = 0.15f
+                        )
+                        val pollJob = scope.launch {
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                delay(600)
+                                companionApi.fetchAiJobStatus(activePc, remoteJobId).onSuccess { st ->
+                                    _activePcJobStatus.value = st
+                                    _lastProviderNote.value = "${pcCap.pcName}: ${st.stage}"
+                                }
+                            }
+                        }
+                        val reqDto = PcColorizePageRequest(
+                            mangaId = identity?.mangaId ?: 0L,
+                            chapterId = identity?.chapterId ?: 0L,
+                            pageIndex = identity?.pageIndex ?: 0,
+                            pageSha256 = contentSha,
+                            modelId = s.activeColorModelId,
+                            presetName = s.colorPresetName,
+                            styleName = s.colorStyleName,
+                            longSideResolution = budget.longSide.coerceIn(384, 768),
+                            preserveLineArt = s.colorPreserveLineArt,
+                            descreenBeforeColorize = s.descreenBeforeColorize,
+                            sourceVariant = identity?.sourceVariant ?: ColorizationTaskIdentity.SOURCE_ORIGINAL,
+                            imageWidth = origW,
+                            imageHeight = origH,
+                            imageBase64 = android.util.Base64.encodeToString(transferBytes, android.util.Base64.NO_WRAP),
+                            jobId = remoteJobId
+                        )
+                        val pcRes = try {
+                            companionApi.remoteColorizePage(activePc, reqDto)
+                        } finally {
+                            pollJob.cancel()
+                        }
+                        if (pcRes.isSuccess) {
+                            val resp = pcRes.getOrThrow()
+                            val coloredBytes = android.util.Base64.decode(resp.colorizedImageBase64, android.util.Base64.DEFAULT)
+                            val coloredBmp = BitmapFactory.decodeByteArray(coloredBytes, 0, coloredBytes.size)
+                            if (coloredBmp != null) {
+                                val genPixels = IntArray(coloredBmp.width * coloredBmp.height)
+                                coloredBmp.getPixels(genPixels, 0, coloredBmp.width, 0, 0, coloredBmp.width, coloredBmp.height)
+                                val scaledGen = if (coloredBmp.width != origW || coloredBmp.height != origH) {
+                                    ColorizationPixelCore.resizeBilinearArgb(genPixels, coloredBmp.width, coloredBmp.height, origW, origH)
+                                } else genPixels
+                                outFile.parentFile?.mkdirs()
+                                val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
+                                FileOutputStream(tmp).use { coloredBmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+                                coloredBmp.recycle()
+                                if (outFile.exists()) outFile.delete()
+                                tmp.renameTo(outFile)
+
+                                val diag = ColorizationPixelCore.computeDiagnostics(
+                                    origArgb = rawOrigPixels,
+                                    genArgb = scaledGen,
+                                    w = origW,
+                                    h = origH,
+                                    modelName = resp.modelUsed.ifBlank { spec.name },
+                                    styleName = style.label,
+                                    presetName = resolvedPreset.label,
+                                    executionProvider = "PC Hardware (${activePc.pcName} • ${resp.executionProvider})",
+                                    processedW = origW,
+                                    processedH = origH,
+                                    inputShape = longArrayOf(1, 3, origH.toLong(), origW.toLong()),
+                                    outputShape = longArrayOf(1, 3, origH.toLong(), origW.toLong()),
+                                    inferenceMs = resp.processingMs
+                                )
+                                _lastDiagnostics.value = diag
+                                _lastProviderNote.value = "Colorized on ${activePc.pcName} (${resp.executionProvider})"
+                                _activePcJobStatus.value = PcRemoteAiJobStatusDto(
+                                    jobId = remoteJobId,
+                                    kind = "COLORIZE",
+                                    state = "COMPLETED",
+                                    stage = "Completed (${resp.executionProvider})",
+                                    modelId = resp.modelUsed,
+                                    executionProvider = resp.executionProvider,
+                                    deviceName = pcCap.pcName,
+                                    progress = 1f
+                                )
+                                val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
+                                    "$pageKey|${identity.sourceVariant}"
+                                } else {
+                                    pageKey
+                                }
+                                db.saveColorizedPageRecord(
+                                    AndroidColorizedPageRecord(
+                                        id = sha256Short("${outFile.absolutePath}|$contentSha"),
+                                        pageKey = recordKey,
+                                        modelId = resp.modelUsed.ifBlank { spec.id },
+                                        presetName = s.colorPresetName,
+                                        styleName = s.colorStyleName,
+                                        outputPath = outFile.absolutePath,
+                                        createdAt = System.currentTimeMillis()
+                                    )
+                                )
+                                _completionEpoch.value = cacheEpochCounter.incrementAndGet()
+                                return@runCatching outFile
+                            }
+                        } else {
+                            val pcErr = pcRes.exceptionOrNull()?.message ?: "unreachable"
+                            _activePcJobStatus.value = PcRemoteAiJobStatusDto(
+                                jobId = remoteJobId,
+                                kind = "COLORIZE",
+                                state = "FAILED",
+                                stage = "Failed",
+                                deviceName = pcCap.pcName,
+                                errorMessage = pcErr
+                            )
+                            if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY || !isSpecReadyOnDisk(spec)) {
+                                error("PC Colorization failed (${activePc.pcName}): $pcErr")
+                            }
+                        }
                     }
                 } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
-                    error("No active paired PC connected. Pair on Wi-Fi / Hotspot or switch to Auto / On-Device mode.")
+                    error("No active paired PC connected. Pair on Wi-Fi / Hotspot or switch to Auto / Phone mode.")
                 }
 
                 if (!isSpecReadyOnDisk(spec)) {
-                    error("${spec.name} is not downloaded yet on this phone (and no paired PC with colorization ready responded).")
+                    val pcHint = _pcStatusError.value?.let { " (PC status: $it)" } ?: ""
+                    error("${spec.name} is not downloaded on phone$pcHint.")
                 }
 
                 val prepared = ColorizationPixelCore.prepareInputs(
@@ -1370,6 +1530,209 @@ class AndroidColorizationManager(
         updateChapterProgress(chapterId, prev.copy(isRunning = false, errorMessage = "Stopped"))
     }
 
+    fun cancelChapterTranslateAndColor(chapterId: Long) {
+        translateColorJobs[chapterId]?.cancel()
+        val prev = _translateColorProgress.value[chapterId] ?: return
+        _translateColorProgress.value = _translateColorProgress.value.toMutableMap().apply {
+            put(chapterId, prev.copy(isRunning = false, currentStage = "Cancelled", errorMessage = "Cancelled"))
+        }
+    }
+
+    /**
+     * Unified, resumable Translate + Color chapter pipeline:
+     * For every page in reading order:
+     * 1. Loads original page (immutable).
+     * 2. Translates text + generates inpainted text-free layer (reusing valid cache).
+     * 3. Reuses existing SOURCE_ORIGINAL colorized artwork if already on disk; otherwise colorizes
+     *    the inpainted artwork via PC / Auto / Phone mode.
+     * 4. Composites erased text-boxes + crisp English text into translated_colorized_<configKey>.png.
+     */
+    fun startChapterTranslateAndColor(
+        mangaId: Long,
+        chapter: AndroidChapterEntity,
+        totalPages: Int,
+        sourceLangHint: String,
+        readingDirection: com.kishore.kotatsu.android.core.common.AndroidReadingDirection,
+        translationManager: MangaTranslationManager,
+        pageKeyProvider: (Int) -> String,
+        pageBytesAndHashLoader: suspend (Int) -> Pair<ByteArray, String>,
+        retryFailedOnly: Boolean = false,
+        onPageCompleted: (suspend (Int, File) -> Unit)? = null
+    ) {
+        val chId = chapter.chapterId
+        if (translateColorJobs[chId]?.isActive == true) return
+        val prevFailed = _translateColorProgress.value[chId]?.failedPageIndices.orEmpty()
+        val job = scope.launch {
+            var completed = 0
+            val failedSet = linkedSetOf<Int>()
+            var lastErr: String? = null
+            val contextLines = ArrayDeque<String>(6)
+
+            fun emitProg(pageIdx: Int, running: Boolean, stage: String, err: String? = lastErr) {
+                _translateColorProgress.value = _translateColorProgress.value.toMutableMap().apply {
+                    put(
+                        chId,
+                        TranslateAndColorProgress(
+                            chapterId = chId,
+                            completed = completed,
+                            failed = failedSet.size,
+                            total = totalPages,
+                            currentPage = pageIdx,
+                            isRunning = running,
+                            currentStage = stage,
+                            failedPageIndices = failedSet.toSet(),
+                            errorMessage = err
+                        )
+                    )
+                }
+            }
+
+            emitProg(0, true, "Starting Translate + Color...")
+            try {
+                for (i in 0 until totalPages) {
+                    currentCoroutineContext().ensureActive()
+                    if (retryFailedOnly && prevFailed.isNotEmpty() && i !in prevFailed) {
+                        completed++
+                        continue
+                    }
+                    val s = db.settings.value
+                    val pageKey = pageKeyProvider(i)
+                    val (origBytes, origSha) = runCatching { pageBytesAndHashLoader(i) }.getOrDefault(ByteArray(0) to "")
+                    if (origBytes.isEmpty()) {
+                        failedSet.add(i)
+                        if (lastErr == null) lastErr = "Page ${i + 1}: failed to load image"
+                        emitProg(i, true, "Page ${i + 1} load failed")
+                        continue
+                    }
+
+                    val origColorId = buildTaskIdentity(
+                        mangaId, chapter, i, origSha, s,
+                        sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL
+                    )
+                    val existingOrigColor = resolveBestColorizedFile(
+                        chapter,
+                        i,
+                        pageKey,
+                        identity = origColorId,
+                        fallbackToAnyModel = true
+                    )
+
+                    // Check if final Translated + Colorized page already exists on disk (resume support)
+                    if (!retryFailedOnly) {
+                        val existingTrSrc = translationManager.resolveTranslatedColorizeSource(pageKey)
+                        val trCfgKey = if (existingOrigColor != null) {
+                            origColorId.configDirKey()
+                        } else if (existingTrSrc != null) {
+                            val bSha = translationManager.cachedFileSha256Hex(existingTrSrc.first)
+                            buildTaskIdentity(mangaId, chapter, i, bSha, s, sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED).configDirKey()
+                        } else null
+                        if (trCfgKey != null && translationManager.resolveCachedTranslatedColorizedFile(pageKey, trCfgKey) != null) {
+                            completed++
+                            emitProg(i, true, "Page ${i + 1} cached")
+                            continue
+                        }
+                    }
+
+                    emitProg(i, true, "Translating page ${i + 1}/$totalPages...")
+                    val trRes = translationManager.translatePage(
+                        mangaId = mangaId,
+                        chapter = chapter,
+                        pageIndex = i,
+                        pageKey = pageKey,
+                        imageBytes = origBytes,
+                        contentSha256 = origSha,
+                        sourceLangHint = sourceLangHint,
+                        readingDirection = readingDirection,
+                        chapterContext = contextLines.toList(),
+                        forceReprocess = retryFailedOnly && i in prevFailed
+                    )
+                    if (trRes.isFailure) {
+                        val err = trRes.exceptionOrNull()
+                        if (err is CancellationException) throw err
+                        failedSet.add(i)
+                        if (lastErr == null) lastErr = "p.${i + 1} translate: ${err?.message ?: "error"}"
+                        emitProg(i, true, "Page ${i + 1} translation failed")
+                        continue
+                    }
+                    trRes.getOrNull()?.metadata?.regions?.takeLast(4)?.forEach { r ->
+                        if (r.sourceText.isNotBlank()) {
+                            if (contextLines.size >= 6) contextLines.removeFirst()
+                            contextLines.addLast(r.sourceText)
+                        }
+                    }
+
+                    // Reuse existing colorized artwork if present; otherwise colorize inpainted/original
+                    val trSrc = translationManager.resolveTranslatedColorizeSource(pageKey)
+                    val inpaintedFile = translationManager.resolveInpaintedArtworkFile(pageKey)
+                    val finalResult: Result<File> = if (existingOrigColor != null) {
+                        emitProg(i, true, "Compositing English onto colorized page ${i + 1}/$totalPages...")
+                        if (translationManager.getMetadataForPage(pageKey) != null) {
+                            translationManager.compositeTranslatedTextOntoColorizedFile(
+                                pageKey = pageKey,
+                                colorizedBaseFile = existingOrigColor,
+                                colorConfigKey = origColorId.configDirKey(),
+                                settings = s,
+                                inpaintedArtworkFile = inpaintedFile
+                            )
+                        } else {
+                            Result.success(existingOrigColor)
+                        }
+                    } else {
+                        emitProg(i, true, "Colorizing page ${i + 1}/$totalPages...")
+                        val baseFile = trSrc?.first
+                        val baseBytes = baseFile?.takeIf { it.exists() }?.readBytes() ?: origBytes
+                        val baseSha = if (baseFile != null && baseFile.exists()) {
+                            translationManager.cachedFileSha256Hex(baseFile)
+                        } else origSha
+                        val trColorId = buildTaskIdentity(
+                            mangaId, chapter, i, baseSha, s,
+                            sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED
+                        )
+                        colorizePage(
+                            pageKey = pageKey,
+                            imageBytes = baseBytes,
+                            forceReprocess = retryFailedOnly && i in prevFailed,
+                            identity = trColorId
+                        ).mapCatching { coloredBase ->
+                            if (translationManager.getMetadataForPage(pageKey) != null) {
+                                translationManager.compositeTranslatedTextOntoColorizedFile(
+                                    pageKey = pageKey,
+                                    colorizedBaseFile = coloredBase,
+                                    colorConfigKey = trColorId.configDirKey(),
+                                    settings = s,
+                                    inpaintedArtworkFile = null
+                                ).getOrThrow()
+                            } else coloredBase
+                        }
+                    }
+
+                    finalResult.onSuccess { outFile ->
+                        completed++
+                        runCatching { onPageCompleted?.invoke(i, outFile) }
+                        emitProg(i, true, "Completed page ${i + 1}/$totalPages")
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        failedSet.add(i)
+                        if (lastErr == null) lastErr = "p.${i + 1} colorize: ${err.message ?: "error"}"
+                        emitProg(i, true, "Page ${i + 1} colorization failed")
+                    }
+                }
+                val summary = when {
+                    failedSet.isEmpty() -> null
+                    completed > 0 -> "$completed/$totalPages ready (${failedSet.size} failed: ${lastErr ?: "error"})"
+                    else -> lastErr ?: "Translate + Color failed"
+                }
+                emitProg(totalPages - 1, false, if (failedSet.isEmpty()) "Completed" else "Finished with errors", summary)
+            } catch (ce: CancellationException) {
+                emitProg(-1, false, "Cancelled", "Cancelled")
+                throw ce
+            } catch (t: Throwable) {
+                emitProg(-1, false, "Failed", t.message ?: "Translate + Color failed")
+            }
+        }
+        translateColorJobs[chId] = job
+    }
+
     fun exportPageToGallery(sourceFile: File, displayTitle: String): Result<String> = runCatching {
         require(sourceFile.exists()) { "Colorized file not found." }
         val fileName = "${displayTitle.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(50)}_${System.currentTimeMillis()}.png"
@@ -1424,6 +1787,190 @@ class AndroidColorizationManager(
                 tmpFile.delete()
             }
         }
+    }
+
+    fun cancelChapterExport(chapterId: Long) {
+        exportJobs[chapterId]?.cancel()
+        _exportProgress.value = _exportProgress.value.toMutableMap().apply {
+            remove(chapterId)
+        }
+    }
+
+    /**
+     * Checks which pages have final Translated+Colorized / Colorized / Translated files on disk
+     * before exporting CBZ so incomplete chapters can be flagged cleanly.
+     */
+    suspend fun inspectChapterExportReadiness(
+        chapter: AndroidChapterEntity,
+        totalPages: Int,
+        translationManager: MangaTranslationManager?,
+        preferTranslatedAndColorized: Boolean = true,
+        pageKeyProvider: (Int) -> String,
+        pageShaProvider: suspend (Int) -> String,
+        exportMode: ChapterExportMode = if (preferTranslatedAndColorized) {
+            ChapterExportMode.TRANSLATED_AND_COLORIZED
+        } else {
+            ChapterExportMode.COLORIZED
+        }
+    ): ChapterExportReadiness = withContext(Dispatchers.IO) {
+        val s = db.settings.value
+        var trColCount = 0
+        var colOnlyCount = 0
+        var trOnlyCount = 0
+        val missing = mutableListOf<Int>()
+        for (i in 0 until totalPages) {
+            val key = pageKeyProvider(i)
+            val origSha = runCatching { pageShaProvider(i) }.getOrDefault("")
+            val origId = if (origSha.isNotBlank()) buildTaskIdentity(chapter.mangaId, chapter, i, origSha, s, sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL) else null
+            val origColor = resolveBestColorizedFile(chapter, i, key, identity = origId, fallbackToAnyModel = true)
+            val trSrc = translationManager?.resolveTranslatedColorizeSource(key)
+            val trColorId = trSrc?.let { (bf, _) ->
+                val bSha = translationManager.cachedFileSha256Hex(bf)
+                buildTaskIdentity(chapter.mangaId, chapter, i, bSha, s, sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED)
+            }
+            val trColor = when {
+                translationManager != null && origId != null && translationManager.resolveCachedTranslatedColorizedFile(key, origId.configDirKey()) != null ->
+                    translationManager.resolveCachedTranslatedColorizedFile(key, origId.configDirKey())
+                translationManager != null && trColorId != null && translationManager.resolveCachedTranslatedColorizedFile(key, trColorId.configDirKey()) != null ->
+                    translationManager.resolveCachedTranslatedColorizedFile(key, trColorId.configDirKey())
+                trColorId != null -> resolveBestColorizedFile(chapter, i, key, identity = trColorId, fallbackToAnyModel = false)
+                else -> null
+            }
+            val trOnly = translationManager?.resolveBestTranslatedFile(key)
+            if (trColor != null || (origColor != null && trOnly != null)) trColCount++
+            if (origColor != null) colOnlyCount++
+            if (trOnly != null) trOnlyCount++
+
+            val readyForMode = when (exportMode) {
+                ChapterExportMode.COLORIZED -> origColor != null
+                ChapterExportMode.TRANSLATED -> trOnly != null
+                ChapterExportMode.TRANSLATED_AND_COLORIZED -> trColor != null || (origColor != null && trOnly != null)
+            }
+            if (!readyForMode) missing.add(i + 1)
+        }
+        ChapterExportReadiness(
+            totalPages = totalPages,
+            translatedAndColoredCount = trColCount,
+            coloredOnlyCount = colOnlyCount,
+            translatedOnlyCount = trOnlyCount,
+            missingPages = missing
+        )
+    }
+
+    suspend fun buildFinishedChapterShareCbz(
+        manga: AndroidMangaEntity,
+        chapter: AndroidChapterEntity,
+        totalPages: Int,
+        translationManager: MangaTranslationManager?,
+        preferTranslatedAndColorized: Boolean = true,
+        pageKeyProvider: (Int) -> String,
+        pageBytesLoader: suspend (Int) -> ByteArray,
+        identityProvider: (suspend (Int, ByteArray) -> ColorizationTaskIdentity)? = null,
+        exportMode: ChapterExportMode = if (preferTranslatedAndColorized) {
+            ChapterExportMode.TRANSLATED_AND_COLORIZED
+        } else {
+            ChapterExportMode.COLORIZED
+        }
+    ): Result<Pair<File, Int>> = withContext(Dispatchers.IO) {
+        val chId = chapter.chapterId
+        val deferred = kotlinx.coroutines.CompletableDeferred<Result<Pair<File, Int>>>()
+        val job = scope.launch {
+            val res = runCatching {
+                val shareDir = File(context.cacheDir, "shared_cbz").apply { mkdirs() }
+                // Clean old temporary share CBZs older than 24h
+                val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
+                shareDir.listFiles()?.filter { it.isFile && it.lastModified() < cutoff }?.forEach { runCatching { it.delete() } }
+
+                val safeManga = manga.title.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(36).ifBlank { "manga" }
+                val safeCh = chapter.title.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(28).ifBlank { "ch_${chapter.chapterId}" }
+                val suffix = exportMode.fileSuffix
+                val outCbz = CompanionCbzArchive.resolveSafeDestFile(shareDir, "${safeManga}_${safeCh}_$suffix.cbz")
+
+                val exportDir = File(context.cacheDir, "cbz_export_${chapter.chapterId}_${System.currentTimeMillis()}").apply { mkdirs() }
+                val s = db.settings.value
+                var processedCount = 0
+                try {
+                    for (i in 0 until totalPages) {
+                        currentCoroutineContext().ensureActive()
+                        _exportProgress.value = _exportProgress.value.toMutableMap().apply {
+                            put(chId, ChapterExportProgress(chId, i, totalPages, true, "Packing page ${i + 1}/$totalPages..."))
+                        }
+                        val key = pageKeyProvider(i)
+                        val orig = runCatching { pageBytesLoader(i) }.getOrDefault(ByteArray(0))
+                        val origId = if (identityProvider != null && orig.isNotEmpty()) identityProvider(i, orig) else null
+                        val origColor = resolveBestColorizedFile(chapter, i, key, identity = origId, fallbackToAnyModel = true)
+
+                        var chosenFile: File? = when (exportMode) {
+                            ChapterExportMode.COLORIZED -> origColor
+                            ChapterExportMode.TRANSLATED -> translationManager?.resolveBestTranslatedFile(key)
+                            ChapterExportMode.TRANSLATED_AND_COLORIZED -> {
+                                if (translationManager != null) {
+                                    val trSrc = translationManager.resolveTranslatedColorizeSource(key)
+                                    val trColorId = trSrc?.let { (bf, _) ->
+                                        val bSha = translationManager.cachedFileSha256Hex(bf)
+                                        buildTaskIdentity(manga.mangaId, chapter, i, bSha, s, sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED)
+                                    }
+                                    var combined = listOfNotNull(
+                                        origId?.let { translationManager.resolveCachedTranslatedColorizedFile(key, it.configDirKey()) },
+                                        trColorId?.let { translationManager.resolveCachedTranslatedColorizedFile(key, it.configDirKey()) },
+                                        trColorId?.let { resolveBestColorizedFile(chapter, i, key, identity = it, fallbackToAnyModel = false) }
+                                    ).firstOrNull { it.exists() && it.length() > 256L }
+
+                                    if (combined == null && origColor != null && origId != null && translationManager.getMetadataForPage(key) != null) {
+                                        combined = translationManager.compositeTranslatedTextOntoColorizedFile(
+                                            pageKey = key,
+                                            colorizedBaseFile = origColor,
+                                            colorConfigKey = origId.configDirKey(),
+                                            settings = s,
+                                            inpaintedArtworkFile = translationManager.resolveInpaintedArtworkFile(key)
+                                        ).getOrNull()
+                                    }
+                                    combined ?: origColor ?: translationManager.resolveBestTranslatedFile(key)
+                                } else {
+                                    origColor
+                                }
+                            }
+                        }
+
+                        val padded = (i + 1).toString().padStart(4, '0')
+                        if (chosenFile != null && chosenFile.exists() && chosenFile.length() > 256L) {
+                            chosenFile.copyTo(File(exportDir, "$padded.png"), overwrite = true)
+                            processedCount++
+                        } else if (orig.isNotEmpty()) {
+                            File(exportDir, "$padded.jpg").writeBytes(orig)
+                        }
+                    }
+                    _exportProgress.value = _exportProgress.value.toMutableMap().apply {
+                        put(chId, ChapterExportProgress(chId, totalPages, totalPages, true, "Writing CBZ archive..."))
+                    }
+                    val meta = CbzPackageMeta(
+                        manga = CompanionMangaMetaDto(
+                            mangaId = manga.mangaId,
+                            title = manga.title,
+                            authors = manga.authors,
+                            sourceName = manga.sourceName,
+                            url = manga.url,
+                            publicUrl = manga.publicUrl
+                        ),
+                        chapter = CompanionChapterMetaDto(
+                            chapterId = chapter.chapterId,
+                            title = "${chapter.title} [${exportMode.label}]",
+                            number = chapter.number,
+                            pageCount = totalPages,
+                            sourceName = chapter.sourceName
+                        )
+                    )
+                    CompanionCbzArchive.buildNormalizedCbz(exportDir, outCbz, meta)
+                    outCbz to processedCount
+                } finally {
+                    runCatching { exportDir.deleteRecursively() }
+                    _exportProgress.value = _exportProgress.value.toMutableMap().apply { remove(chId) }
+                }
+            }
+            deferred.complete(res)
+        }
+        exportJobs[chId] = job
+        deferred.await()
     }
 
     suspend fun buildColorizedChapterShareCbz(

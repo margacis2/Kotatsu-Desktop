@@ -99,14 +99,26 @@ object DesktopOnlineApiTranslator {
         sourceLanguage: String,
         endpoint: String,
         model: String,
-        apiKey: String
+        apiKey: String,
+        targetLanguage: String = "en"
     ): Result<Map<Int, String>> = withContext(Dispatchers.IO) {
         runCatching {
             if (items.isEmpty()) return@runCatching emptyMap()
             val url = normalizeEndpoint(endpoint)
+            val normTarget = targetLanguage.trim().lowercase().ifBlank { "en" }
+            val targetName = when (normTarget) {
+                "es" -> "Spanish"
+                "fr" -> "French"
+                "de" -> "German"
+                "pt" -> "Portuguese"
+                "id" -> "Indonesian"
+                "ru" -> "Russian"
+                "ar" -> "Arabic"
+                else -> "English"
+            }
             val linesPayload = buildJsonObject {
                 put("sourceLanguage", sourceLanguage)
-                put("targetLanguage", "en")
+                put("targetLanguage", normTarget)
                 putJsonArray("items") {
                     items.forEach { (idx, txt) ->
                         add(buildJsonObject {
@@ -122,7 +134,7 @@ object DesktopOnlineApiTranslator {
                 putJsonArray("messages") {
                     add(buildJsonObject {
                         put("role", "system")
-                        put("content", "You are a professional manga translator. Translate each speech bubble into natural, concise English preserving speaker tone and names. Return ONLY valid JSON: {\"translations\":[{\"index\":0,\"text\":\"...\"}]}")
+                        put("content", "You are a professional manga translator. Translate each speech bubble into natural, concise $targetName preserving speaker tone and names. Return ONLY valid JSON: {\"translations\":[{\"index\":0,\"text\":\"...\"}]}")
                     })
                     add(buildJsonObject {
                         put("role", "user")

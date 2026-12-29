@@ -44,6 +44,13 @@ import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+enum class PageProcessingStage(val label: String) {
+    ORIGINAL("Original"),
+    COLORIZED("Colorized"),
+    TRANSLATED("Translated"),
+    TRANSLATED_AND_COLORIZED("Translated + Colorized")
+}
+
 /**
  * Coordinates the modular Hybrid AI Manga Translation pipeline:
  * Detect Text Regions -> OCR -> Language Detection & Cleanup -> Translate (Offline/Hybrid/Online/PC)
@@ -94,6 +101,52 @@ class MangaTranslationManager(
 
     private val _completionEpoch = MutableStateFlow(0L)
     val completionEpoch: StateFlow<Long> = _completionEpoch.asStateFlow()
+
+    private val _pcCapabilities = MutableStateFlow<com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto?>(null)
+    val pcCapabilities: StateFlow<com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto?> = _pcCapabilities.asStateFlow()
+
+    private val _pcConnected = MutableStateFlow(false)
+    val pcConnected: StateFlow<Boolean> = _pcConnected.asStateFlow()
+
+    private val _pcStatusError = MutableStateFlow<String?>(null)
+    val pcStatusError: StateFlow<String?> = _pcStatusError.asStateFlow()
+
+    private val _activePcJobStatus = MutableStateFlow<com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto?>(null)
+    val activePcJobStatus: StateFlow<com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto?> = _activePcJobStatus.asStateFlow()
+
+    @Volatile
+    private var lastPcCapCheckedAtMs: Long = 0L
+
+    suspend fun refreshPcCapabilities(force: Boolean = false): com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto? {
+        val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
+        if (activePc == null) {
+            _pcConnected.value = false
+            _pcCapabilities.value = null
+            _pcStatusError.value = "No paired Windows PC connected"
+            return null
+        }
+        val now = System.currentTimeMillis()
+        if (!force && now - lastPcCapCheckedAtMs < 5000L && _pcCapabilities.value != null) {
+            return _pcCapabilities.value
+        }
+        val res = companionApi.fetchPcAiCapabilities(activePc)
+        lastPcCapCheckedAtMs = System.currentTimeMillis()
+        return res.onSuccess { cap ->
+            _pcCapabilities.value = cap
+            _pcConnected.value = true
+            _pcStatusError.value = null
+        }.onFailure { err ->
+            _pcConnected.value = false
+            _pcStatusError.value = err.message ?: "PC unreachable"
+        }.getOrNull()
+    }
+
+    suspend fun cancelActivePcJob() {
+        val activePc = db.pairedPcs.value.firstOrNull { it.isActive } ?: return
+        val jobId = _activePcJobStatus.value?.jobId?.takeIf { it.isNotBlank() } ?: return
+        companionApi.cancelAiJob(activePc, jobId)
+        _activePcJobStatus.value = _activePcJobStatus.value?.copy(state = "CANCELLED", stage = "Cancelled")
+    }
 
     private fun updatePageState(pageKey: String, state: PageTranslationUiState) {
         _pageStates.value = _pageStates.value.toMutableMap().apply { put(pageKey, state) }
@@ -238,16 +291,37 @@ class MangaTranslationManager(
         return null
     }
 
+    fun resolvePageProcessingStage(
+        pageKey: String,
+        hasOriginalColor: Boolean,
+        colorConfigKey: String
+    ): PageProcessingStage {
+        if (resolveCachedTranslatedColorizedFile(pageKey, colorConfigKey) != null) {
+            return PageProcessingStage.TRANSLATED_AND_COLORIZED
+        }
+        val hasTrans = resolveBestTranslatedFile(pageKey) != null || getMetadataForPage(pageKey) != null
+        return when {
+            hasTrans && hasOriginalColor -> PageProcessingStage.TRANSLATED_AND_COLORIZED
+            hasTrans -> PageProcessingStage.TRANSLATED
+            hasOriginalColor -> PageProcessingStage.COLORIZED
+            else -> PageProcessingStage.ORIGINAL
+        }
+    }
+
     /**
-     * Composites crisp English dialogue from [PageTranslationMetadata] over a colorized text-free
-     * base image (or returns null when no metadata/inpainted layer exists). Never modifies the
-     * original page, translated.png, or the base colorized artwork file.
+     * Composites crisp English dialogue from [PageTranslationMetadata] over a colorized base
+     * image. When [inpaintedArtworkFile] is provided (e.g. when reusing an existing
+     * SOURCE_ORIGINAL colorized image that still has Japanese text inside bubbles), it patches
+     * only the text-box pixels from [inpaintedArtworkFile] before rendering English text so
+     * surrounding colors stay 100% intact. Never modifies the original page, translated.png,
+     * or the base colorized artwork file.
      */
     suspend fun compositeTranslatedTextOntoColorizedFile(
         pageKey: String,
         colorizedBaseFile: File,
         colorConfigKey: String,
-        settings: AndroidSettings
+        settings: AndroidSettings,
+        inpaintedArtworkFile: File? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val meta = getMetadataForPage(pageKey) ?: error("No translation metadata available for page.")
@@ -256,17 +330,27 @@ class MangaTranslationManager(
             val baseBmp = BitmapFactory.decodeFile(colorizedBaseFile.absolutePath)
                 ?: error("Unable to decode colorized base image.")
             try {
-                val rendered = typesetter.renderTranslatedPage(
-                    baseBitmap = baseBmp,
-                    regions = meta.regions,
-                    fontScale = settings.translationFontScale,
-                    marginDp = settings.translationTextMarginDp,
-                    drawBubbleBackgroundIfUnpainted = !meta.inpaintingApplied
-                ).getOrThrow()
+                val preparedBase = if (inpaintedArtworkFile != null && inpaintedArtworkFile.exists() && meta.regions.isNotEmpty()) {
+                    patchTextBoxesFromInpainted(baseBmp, inpaintedArtworkFile, meta.regions)
+                } else {
+                    baseBmp
+                }
+                val needBubbleFill = !meta.inpaintingApplied || (inpaintedArtworkFile == null && !colorizedBaseFile.absolutePath.contains("srcTRANSLATED"))
                 try {
-                    savePngAtomically(rendered, outFile)
+                    val rendered = typesetter.renderTranslatedPage(
+                        baseBitmap = preparedBase,
+                        regions = meta.regions,
+                        fontScale = settings.translationFontScale,
+                        marginDp = settings.translationTextMarginDp,
+                        drawBubbleBackgroundIfUnpainted = needBubbleFill
+                    ).getOrThrow()
+                    try {
+                        savePngAtomically(rendered, outFile)
+                    } finally {
+                        if (!rendered.isRecycled) rendered.recycle()
+                    }
                 } finally {
-                    if (!rendered.isRecycled) rendered.recycle()
+                    if (preparedBase !== baseBmp && !preparedBase.isRecycled) preparedBase.recycle()
                 }
             } finally {
                 if (!baseBmp.isRecycled) baseBmp.recycle()
@@ -274,6 +358,80 @@ class MangaTranslationManager(
             _completionEpoch.value = epochCounter.incrementAndGet()
             outFile
         }
+    }
+
+    private fun patchTextBoxesFromInpainted(
+        colorizedBmp: Bitmap,
+        inpaintedFile: File,
+        regions: List<TranslatedTextRegion>
+    ): Bitmap {
+        val rawInp = BitmapFactory.decodeFile(inpaintedFile.absolutePath) ?: return colorizedBmp
+        val scaledInp = if (rawInp.width != colorizedBmp.width || rawInp.height != colorizedBmp.height) {
+            Bitmap.createScaledBitmap(rawInp, colorizedBmp.width, colorizedBmp.height, true).also {
+                if (it !== rawInp && !rawInp.isRecycled) rawInp.recycle()
+            }
+        } else rawInp
+        val out = colorizedBmp.copy(Bitmap.Config.ARGB_8888, true)
+        try {
+            val w = out.width
+            val h = out.height
+            val canvas = android.graphics.Canvas(out)
+            val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            val dilate = (maxOf(w, h) / 360).coerceIn(2, 6)
+            for (reg in regions) {
+                val pL = if (reg.isBubble) (reg.bubbleBox.left * w).toInt() + 3 else 0
+                val pT = if (reg.isBubble) (reg.bubbleBox.top * h).toInt() + 3 else 0
+                val pR = if (reg.isBubble) (reg.bubbleBox.right * w).toInt() - 3 else w
+                val pB = if (reg.isBubble) (reg.bubbleBox.bottom * h).toInt() - 3 else h
+                val boxes = if (reg.textBoxes.isNotEmpty()) reg.textBoxes else listOf(reg.bubbleBox)
+                for (tb in boxes) {
+                    var x1 = (tb.left * w).toInt() - dilate
+                    var y1 = (tb.top * h).toInt() - dilate
+                    var x2 = (tb.right * w).toInt() + dilate
+                    var y2 = (tb.bottom * h).toInt() + dilate
+                    if (reg.isBubble && pR - pL > 12 && pB - pT > 12) {
+                        x1 = maxOf(x1, pL); y1 = maxOf(y1, pT); x2 = minOf(x2, pR); y2 = minOf(y2, pB)
+                    } else {
+                        x1 = maxOf(0, x1); y1 = maxOf(0, y1); x2 = minOf(w, x2); y2 = minOf(h, y2)
+                    }
+                    if (x2 <= x1 || y2 <= y1) continue
+                    if (reg.isBubble) {
+                        val r = android.graphics.Rect(x1, y1, x2, y2)
+                        canvas.drawBitmap(scaledInp, r, r, paint)
+                    } else {
+                        // Preserve existing chroma (U/V) of colored artwork behind free SFX text
+                        val rw = x2 - x1
+                        val rh = y2 - y1
+                        val colPx = IntArray(rw * rh)
+                        val inpPx = IntArray(rw * rh)
+                        out.getPixels(colPx, 0, rw, x1, y1, rw, rh)
+                        scaledInp.getPixels(inpPx, 0, rw, x1, y1, rw, rh)
+                        for (idx in colPx.indices) {
+                            val c = colPx[idx]
+                            val rC = (c ushr 16) and 0xFF
+                            val gC = (c ushr 8) and 0xFF
+                            val bC = c and 0xFF
+                            val yC = 0.299f * rC + 0.587f * gC + 0.114f * bC
+
+                            val iPx = inpPx[idx]
+                            val rI = (iPx ushr 16) and 0xFF
+                            val gI = (iPx ushr 8) and 0xFF
+                            val bI = iPx and 0xFF
+                            val yI = 0.299f * rI + 0.587f * gI + 0.114f * bI
+
+                            val rN = (yI + (rC - yC)).toInt().coerceIn(0, 255)
+                            val gN = (yI + (gC - yC)).toInt().coerceIn(0, 255)
+                            val bN = (yI + (bC - yC)).toInt().coerceIn(0, 255)
+                            colPx[idx] = (0xFF shl 24) or (rN shl 16) or (gN shl 8) or bN
+                        }
+                        out.setPixels(colPx, 0, rw, x1, y1, rw, rh)
+                    }
+                }
+            }
+        } finally {
+            if (!scaledInp.isRecycled) scaledInp.recycle()
+        }
+        return out
     }
 
     fun getMetadataForPage(pageKey: String, identity: TranslationTaskIdentity? = null): PageTranslationMetadata? {
@@ -380,108 +538,175 @@ class MangaTranslationManager(
             val wantPcOffload = when {
                 settings.translationMode == AndroidTranslationMode.PC_SERVER -> true
                 offloadMode == AndroidPcAiOffloadMode.PC_ONLY -> true
-                offloadMode == AndroidPcAiOffloadMode.AUTO &&
-                    settings.translationMode == AndroidTranslationMode.HYBRID &&
-                    activePc != null -> true
+                offloadMode == AndroidPcAiOffloadMode.AUTO && activePc != null -> true
                 else -> false
             }
+            var pcFallbackNote: String? = null
             if (wantPcOffload && (activePc != null || pcClient.isConfigured(settings))) {
-                updatePageState(
-                    pageKey,
-                    PageTranslationUiState(
-                        pageKey,
-                        AndroidTranslationStage.TRANSLATING,
-                        true,
-                        activePc?.let { "Translating on ${it.pcName} (LAN)..." } ?: "Sending page to PC backend..."
+                val pcCap = if (activePc != null) refreshPcCapabilities(force = offloadMode == AndroidPcAiOffloadMode.PC_ONLY) else null
+                val shouldSkipPairedAttempt = activePc != null && !pcClient.isConfigured(settings) && (pcCap == null || !pcCap.translationReady)
+                if (shouldSkipPairedAttempt) {
+                    val reason = if (pcCap == null) {
+                        _pcStatusError.value ?: "Paired PC (${activePc!!.pcName}) is unreachable."
+                    } else {
+                        "Windows PC (${pcCap.pcName}) has no translation models installed."
+                    }
+                    if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
+                        return@withLock failPage(pageKey, AndroidTranslationStage.TRANSLATING, reason)
+                    }
+                    pcFallbackNote = reason
+                } else {
+                    val remoteJobId = "tr_${chapter.chapterId}_${pageIndex}_${System.currentTimeMillis()}"
+                    _activePcJobStatus.value = com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto(
+                        jobId = remoteJobId,
+                        kind = "TRANSLATE",
+                        state = "RUNNING",
+                        stage = activePc?.let { "Sending page to ${it.pcName}..." } ?: "Sending page to PC backend...",
+                        deviceName = activePc?.pcName ?: "PC Backend",
+                        progress = 0.15f
                     )
-                )
-                val baos = ByteArrayOutputStream()
-                pageBitmap.compress(Bitmap.CompressFormat.JPEG, 92, baos)
-                val reqDto = PcTranslatePageRequest(
-                    mangaId = mangaId,
-                    chapterId = chapter.chapterId,
-                    pageIndex = pageIndex,
-                    pageSha256 = contentSha256,
-                    targetLanguage = settings.translationTargetLang,
-                    sourceLanguageHint = sourceLangHint,
-                    imageBase64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP),
-                    imageWidth = pageBitmap.width,
-                    imageHeight = pageBitmap.height,
-                    contextLines = chapterContext.takeLast(4),
-                    performInpainting = true
-                )
-                val pcRes = when {
-                    activePc != null -> {
-                        val pairedRes = companionApi.remoteTranslatePage(activePc, reqDto)
-                        if (pairedRes.isSuccess || !pcClient.isConfigured(settings)) pairedRes
-                        else pcClient.translatePageRemote(reqDto, settings)
-                    }
-                    else -> pcClient.translatePageRemote(reqDto, settings)
-                }
-                if (pcRes.isSuccess) {
-                    val resp = pcRes.getOrThrow()
-                    val mappedRegions = resp.blocks.map { b ->
-                        TranslatedTextRegion(
-                            index = b.index,
-                            bubbleBox = NormalizedBox(b.left, b.top, b.right, b.bottom),
-                            textBoxes = listOf(NormalizedBox(b.left, b.top, b.right, b.bottom)),
-                            isBubble = b.isBubble,
-                            isVerticalSource = b.isVertical,
-                            sourceLanguage = b.sourceLanguage,
-                            sourceText = b.sourceText,
-                            translatedText = b.translatedText,
-                            ocrConfidence = b.confidence,
-                            ocrModelId = "pc_server",
-                            translationProviderId = resp.providerName
+                    updatePageState(
+                        pageKey,
+                        PageTranslationUiState(
+                            pageKey,
+                            AndroidTranslationStage.TRANSLATING,
+                            true,
+                            activePc?.let { "Translating on ${it.pcName} (LAN)..." } ?: "Sending page to PC backend..."
                         )
-                    }
-                    val outFile = File(finalDir, "translated.png")
-                    val imgBytes = resp.translatedImageBase64?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
-                    if (imgBytes != null && imgBytes.size > 128) {
-                        outFile.writeBytes(imgBytes)
-                    }
-                    val inpaintBytes = resp.inpaintedImageBase64?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
-                    if (inpaintBytes != null && inpaintBytes.size > 128) {
-                        inpaintStageFile.writeBytes(inpaintBytes)
-                    }
-                    val meta = PageTranslationMetadata(
+                    )
+                    val baos = ByteArrayOutputStream()
+                    pageBitmap.compress(Bitmap.CompressFormat.JPEG, 92, baos)
+                    val reqDto = PcTranslatePageRequest(
                         mangaId = mangaId,
                         chapterId = chapter.chapterId,
                         pageIndex = pageIndex,
-                        contentSha256 = contentSha256,
+                        pageSha256 = contentSha256,
+                        targetLanguage = settings.translationTargetLang,
+                        sourceLanguageHint = sourceLangHint,
+                        imageBase64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP),
                         imageWidth = pageBitmap.width,
                         imageHeight = pageBitmap.height,
-                        detectedLanguage = resp.detectedLanguage,
-                        targetLanguage = settings.translationTargetLang,
-                        detectorModelId = "pc_server",
-                        ocrModelId = "pc_server",
-                        translationProviderId = resp.providerName,
-                        inpaintModelId = "pc_server",
-                        inpaintingApplied = resp.inpaintingApplied,
-                        processingMs = System.currentTimeMillis() - startedMs,
-                        regions = mappedRegions
+                        contextLines = chapterContext.takeLast(4),
+                        performInpainting = true,
+                        jobId = remoteJobId
                     )
-                    val metaFile = File(finalDir, "page.json")
-                    metaFile.writeText(json.encodeToString(meta))
-                    persistDbRecord(pageKey, meta, outFile.takeIf { it.exists() }, inpaintStageFile.takeIf { it.exists() }, metaFile)
-                    val doneState = PageTranslationUiState(
-                        pageKey = pageKey,
-                        stage = AndroidTranslationStage.COMPLETED,
-                        isRunning = false,
-                        statusDetail = "PC Translated (${mappedRegions.size} regions • ${activePc?.pcName ?: "Server"})",
-                        metadata = meta,
-                        translatedImagePath = outFile.takeIf { it.exists() }?.absolutePath
-                    )
-                    updatePageState(pageKey, doneState)
-                    _completionEpoch.value = epochCounter.incrementAndGet()
-                    return@withLock Result.success(doneState)
-                } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY || settings.translationMode == AndroidTranslationMode.PC_SERVER) {
-                    if (!settings.pcTranslateAllowOfflineFallback) {
-                        return@withLock failPage(
-                            pageKey,
-                            AndroidTranslationStage.TRANSLATING,
-                            pcRes.exceptionOrNull()?.message ?: "Paired PC translation failed or PC not reachable on Wi-Fi/Hotspot."
+                    val pollJob = if (activePc != null) {
+                        scope.launch {
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                kotlinx.coroutines.delay(600)
+                                companionApi.fetchAiJobStatus(activePc, remoteJobId).onSuccess { st ->
+                                    _activePcJobStatus.value = st
+                                    updatePageState(
+                                        pageKey,
+                                        PageTranslationUiState(
+                                            pageKey,
+                                            AndroidTranslationStage.TRANSLATING,
+                                            true,
+                                            "${activePc.pcName}: ${st.stage}"
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    } else null
+                    val pcRes = try {
+                        when {
+                            activePc != null -> {
+                                val pairedRes = companionApi.remoteTranslatePage(activePc, reqDto)
+                                if (pairedRes.isSuccess || !pcClient.isConfigured(settings)) pairedRes
+                                else pcClient.translatePageRemote(reqDto, settings)
+                            }
+                            else -> pcClient.translatePageRemote(reqDto, settings)
+                        }
+                    } finally {
+                        pollJob?.cancel()
+                    }
+                    if (pcRes.isSuccess) {
+                        val resp = pcRes.getOrThrow()
+                        val backendTag = resp.executionProvider.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
+                        _activePcJobStatus.value = com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto(
+                            jobId = remoteJobId,
+                            kind = "TRANSLATE",
+                            state = "COMPLETED",
+                            stage = "Completed (${resp.blocks.size} blocks)",
+                            modelId = resp.providerName,
+                            executionProvider = resp.executionProvider,
+                            deviceName = activePc?.pcName ?: "PC Backend",
+                            progress = 1f
                         )
+                        val mappedRegions = resp.blocks.map { b ->
+                            TranslatedTextRegion(
+                                index = b.index,
+                                bubbleBox = NormalizedBox(b.left, b.top, b.right, b.bottom),
+                                textBoxes = listOf(NormalizedBox(b.left, b.top, b.right, b.bottom)),
+                                isBubble = b.isBubble,
+                                isVerticalSource = b.isVertical,
+                                sourceLanguage = b.sourceLanguage,
+                                sourceText = b.sourceText,
+                                translatedText = b.translatedText,
+                                ocrConfidence = b.confidence,
+                                ocrModelId = "pc_server",
+                                translationProviderId = resp.providerName
+                            )
+                        }
+                        val outFile = File(finalDir, "translated.png")
+                        val imgBytes = resp.translatedImageBase64?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+                        if (imgBytes != null && imgBytes.size > 128) {
+                            outFile.writeBytes(imgBytes)
+                        }
+                        val inpaintBytes = resp.inpaintedImageBase64?.let { runCatching { Base64.decode(it, Base64.DEFAULT) }.getOrNull() }
+                        if (inpaintBytes != null && inpaintBytes.size > 128) {
+                            inpaintStageFile.writeBytes(inpaintBytes)
+                        }
+                        val meta = PageTranslationMetadata(
+                            mangaId = mangaId,
+                            chapterId = chapter.chapterId,
+                            pageIndex = pageIndex,
+                            contentSha256 = contentSha256,
+                            imageWidth = pageBitmap.width,
+                            imageHeight = pageBitmap.height,
+                            detectedLanguage = resp.detectedLanguage,
+                            targetLanguage = settings.translationTargetLang,
+                            detectorModelId = "pc_server",
+                            ocrModelId = "pc_server",
+                            translationProviderId = resp.providerName,
+                            inpaintModelId = "pc_server",
+                            inpaintingApplied = resp.inpaintingApplied,
+                            processingMs = System.currentTimeMillis() - startedMs,
+                            regions = mappedRegions
+                        )
+                        val metaFile = File(finalDir, "page.json")
+                        metaFile.writeText(json.encodeToString(meta))
+                        persistDbRecord(pageKey, meta, outFile.takeIf { it.exists() }, inpaintStageFile.takeIf { it.exists() }, metaFile)
+                        val doneState = PageTranslationUiState(
+                            pageKey = pageKey,
+                            stage = AndroidTranslationStage.COMPLETED,
+                            isRunning = false,
+                            statusDetail = "PC Translated (${mappedRegions.size} regions • ${activePc?.pcName ?: "Server"}$backendTag)",
+                            metadata = meta,
+                            translatedImagePath = outFile.takeIf { it.exists() }?.absolutePath
+                        )
+                        updatePageState(pageKey, doneState)
+                        _completionEpoch.value = epochCounter.incrementAndGet()
+                        return@withLock Result.success(doneState)
+                    } else {
+                        val pcErr = pcRes.exceptionOrNull()?.message ?: "Paired PC translation failed or PC not reachable on Wi-Fi/Hotspot."
+                        _activePcJobStatus.value = com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto(
+                            jobId = remoteJobId,
+                            kind = "TRANSLATE",
+                            state = "FAILED",
+                            stage = "Failed",
+                            deviceName = activePc?.pcName ?: "PC Backend",
+                            errorMessage = pcErr
+                        )
+                        if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY || settings.translationMode == AndroidTranslationMode.PC_SERVER) {
+                            if (!settings.pcTranslateAllowOfflineFallback) {
+                                return@withLock failPage(pageKey, AndroidTranslationStage.TRANSLATING, pcErr)
+                            }
+                        } else {
+                            pcFallbackNote = pcErr
+                        }
                     }
                 }
             } else if (offloadMode == AndroidPcAiOffloadMode.PC_ONLY) {
@@ -489,6 +714,14 @@ class MangaTranslationManager(
                     pageKey,
                     AndroidTranslationStage.TRANSLATING,
                     "PC Hardware Only selected, but no active paired PC is connected."
+                )
+            }
+
+            if (pcFallbackNote != null && !modelManager.isModelReady(settings.activeTextDetectorModelId)) {
+                return@withLock failPage(
+                    pageKey,
+                    AndroidTranslationStage.TRANSLATING,
+                    "$pcFallbackNote (and no local translation models are installed on phone)"
                 )
             }
 

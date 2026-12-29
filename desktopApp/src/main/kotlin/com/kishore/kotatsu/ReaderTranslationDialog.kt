@@ -71,6 +71,7 @@ internal fun ReaderTranslationDialog(
     onCancelChapter: () -> Unit,
     onSaveTranslatedPage: () -> Unit,
     onRemoveTranslatedPage: () -> Unit,
+    onExportTranslatedCbz: ((includeColors: Boolean) -> Unit)? = null,
     selectedDisplayMode: String? = null,
     onSelectDisplayMode: ((String) -> Unit)? = null,
     onDismiss: () -> Unit
@@ -313,6 +314,18 @@ internal fun ReaderTranslationDialog(
                                     Text("Translate Chapter")
                                 }
                             }
+                            if (onExportTranslatedCbz != null) {
+                                OutlinedButton(enabled = !isTranslatingPage, onClick = { onExportTranslatedCbz(false) }) {
+                                    Icon(Icons.Rounded.Archive, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Export Translated CBZ")
+                                }
+                                OutlinedButton(enabled = !isTranslatingPage, onClick = { onExportTranslatedCbz(true) }) {
+                                    Icon(Icons.Rounded.Palette, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Export Trans+Color CBZ")
+                                }
+                            }
                         }
 
                         val bannerErr = errorMessage ?: chapterProgress?.lastError
@@ -380,6 +393,25 @@ internal fun ReaderTranslationDialog(
                                             FilterChip(
                                                 selected = appSettings.translationSourceLang == code,
                                                 onClick = { onSettingsChanged(appSettings.copy(translationSourceLang = code)) },
+                                                label = { Text(label) }
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(Modifier.height(6.dp))
+                                    Text("Target Language", style = MaterialTheme.typography.labelLarge)
+                                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        listOf(
+                                            "en" to "English",
+                                            "es" to "Spanish",
+                                            "fr" to "French",
+                                            "de" to "German",
+                                            "pt" to "Portuguese",
+                                            "id" to "Indonesian"
+                                        ).forEach { (code, label) ->
+                                            FilterChip(
+                                                selected = appSettings.translationTargetLanguage == code,
+                                                onClick = { onSettingsChanged(appSettings.copy(translationTargetLanguage = code)) },
                                                 label = { Text(label) }
                                             )
                                         }

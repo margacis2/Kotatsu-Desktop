@@ -90,6 +90,7 @@ data class DesktopPageTranslationMeta(
 data class DesktopTranslationSettings(
     val mode: DesktopTranslationMode = DesktopTranslationMode.HYBRID,
     val sourceLanguageHint: String = "auto",
+    val targetLanguage: String = "en",
     val detectorModelId: String = "rtdetr_bubble_v4_small_int8",
     val jaOcrModelId: String = "manga_ocr_kv_int8",
     val koOcrModelId: String = "ppocr_v5_korean_mobile",
@@ -121,6 +122,24 @@ data class DesktopChapterTranslateProgress(
     val completed: Int,
     val total: Int,
     val failed: Int,
+    val currentStage: String,
+    val lastError: String? = null,
+    val cancelled: Boolean = false
+)
+
+enum class DesktopPageProcessingStage(val label: String) {
+    ORIGINAL("Original"),
+    COLORIZED("Colorized"),
+    TRANSLATED("Translated"),
+    TRANSLATED_AND_COLORIZED("Translated + Colorized")
+}
+
+data class DesktopTranslateAndColorProgress(
+    val chapterId: Long,
+    val completed: Int,
+    val total: Int,
+    val failed: Int,
+    val failedPageIndices: Set<Int> = emptySet(),
     val currentStage: String,
     val lastError: String? = null,
     val cancelled: Boolean = false

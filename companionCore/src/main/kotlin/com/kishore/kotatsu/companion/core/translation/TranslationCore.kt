@@ -82,7 +82,8 @@ data class PcTranslatePageRequest(
     val imageWidth: Int,
     val imageHeight: Int,
     val contextLines: List<String> = emptyList(),
-    val performInpainting: Boolean = true
+    val performInpainting: Boolean = true,
+    val jobId: String = ""
 )
 
 @Serializable
@@ -112,6 +113,7 @@ data class PcTranslatePageResponse(
     val inpaintingApplied: Boolean = false,
     val providerName: String = "PC Backend",
     val processingMs: Long = 0L,
+    val executionProvider: String = "",
     val errorMessage: String? = null
 )
 

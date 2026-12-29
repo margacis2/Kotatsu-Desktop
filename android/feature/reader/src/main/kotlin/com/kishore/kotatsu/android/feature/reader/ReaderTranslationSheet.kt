@@ -39,6 +39,7 @@ internal fun ReaderTranslationSheet(
     useColorizedOverlay: Boolean,
     onSelectDisplayMode: (translated: Boolean, colorized: Boolean) -> Unit,
     onTranslatedUpdated: () -> Unit,
+    onShareTranslatedChapter: (() -> Unit)? = null,
     onOpenTranslationModels: () -> Unit,
     onShowTransientStatus: (String) -> Unit,
     onDismiss: () -> Unit
@@ -65,6 +66,16 @@ internal fun ReaderTranslationSheet(
     var draftOcr by remember(pageKey) { mutableStateOf("") }
     var draftEn by remember(pageKey) { mutableStateOf("") }
     var editBusy by remember { mutableStateOf(false) }
+
+    val pcConnected by translationManager.pcConnected.collectAsState()
+    val pcCaps by translationManager.pcCapabilities.collectAsState()
+    val pcStatusErr by translationManager.pcStatusError.collectAsState()
+    val pcJob by translationManager.activePcJobStatus.collectAsState()
+    val pairedPcs by db.pairedPcs.collectAsState()
+    var inlineError by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(settings.pcAiOffloadModeName, pairedPcs) {
+        translationManager.refreshPcCapabilities(force = true)
+    }
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     fun closeSmoothly() {
@@ -127,6 +138,66 @@ internal fun ReaderTranslationSheet(
                 }
             }
 
+            // PC AI Connection & Processing Mode Card
+            EditorialCard {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val hasPairedPc = pairedPcs.any { it.isActive }
+                    val localDetReady = translationManager.modelManager.isModelReady(settings.activeTextDetectorModelId)
+                    val pcTrReady = pcConnected && (pcCaps?.translationReady == true)
+                    val procDevice = when {
+                        settings.pcAiOffloadMode == com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.PHONE_ONLY -> "Phone (Local)"
+                        pcTrReady -> "${pcCaps?.pcName ?: "Windows PC"} (Remote)"
+                        settings.pcAiOffloadMode == com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.PC_ONLY -> "PC Required"
+                        localDetReady -> "Phone (Local Fallback)"
+                        else -> "Not Ready"
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Processing: $procDevice",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (pcTrReady || localDetReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                        )
+                        Text(
+                            if (pcConnected) "PC Connected" else if (hasPairedPc) "PC Disconnected" else "No PC Paired",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (pcConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = settings.pcAiOffloadMode == mode,
+                                onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = mode.name)) },
+                                label = {
+                                    Text(
+                                        when (mode) {
+                                            com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.AUTO -> "Auto"
+                                            com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.PC_ONLY -> "PC"
+                                            com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.PHONE_ONLY -> "Phone"
+                                        },
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    if (pcConnected && pcCaps != null) {
+                        Text(
+                            "PC Translation: ${if (pcCaps!!.translationReady) "Ready (${pcCaps!!.installedTranslationModels.size} models)" else "No model"} • Backend: CPUExecutionProvider",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (!pcStatusErr.isNullOrBlank() && settings.pcAiOffloadMode != com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.PHONE_ONLY) {
+                        Text(
+                            "PC status: $pcStatusErr",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+
             // Current Page Stage / Error / Inpainting Fallback card
             val stage = liveState?.stage ?: if (cachedMeta != null) AndroidTranslationStage.COMPLETED else AndroidTranslationStage.NOT_TRANSLATED
             EditorialCard {
@@ -158,11 +229,25 @@ internal fun ReaderTranslationSheet(
 
                     val failure = liveState?.error
                     if (liveState?.isRunning == true) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(liveState.statusDetail, style = MaterialTheme.typography.bodySmall)
+                        LinearProgressIndicator(
+                            progress = { pcJob?.takeIf { it.state == "RUNNING" }?.progress?.coerceIn(0.05f, 1f) ?: 0.5f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(liveState.statusDetail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            if (pcJob?.state == "RUNNING") {
+                                TextButton(onClick = { scope.launch { translationManager.cancelActivePcJob() } }) { Text("Cancel") }
+                            }
+                        }
                     } else if (stage == AndroidTranslationStage.FAILED && failure != null) {
                         Text(
                             failure.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    } else if (!inlineError.isNullOrBlank()) {
+                        Text(
+                            inlineError.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -175,9 +260,16 @@ internal fun ReaderTranslationSheet(
                         )
                     } else {
                         val detReady = translationManager.modelManager.isModelReady(settings.activeTextDetectorModelId)
+                        val pcTrReady = pcConnected && (pcCaps?.translationReady == true)
                         Text(
-                            if (detReady) "Tap Translate This Page or Translate Entire Chapter."
-                            else "Download compact Text Detector + OCR + Translator models in Translation Models (~135 MB total).",
+                            when {
+                                pcTrReady && settings.pcAiOffloadMode != com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.PHONE_ONLY ->
+                                    "Tap Translate This Page or Translate Chapter (runs on ${pcCaps?.pcName ?: "Windows PC"})."
+                                settings.pcAiOffloadMode == com.kishore.kotatsu.android.core.common.AndroidPcAiOffloadMode.PC_ONLY ->
+                                    "PC Mode active — ensure Windows PC is connected with translation models installed."
+                                detReady -> "Tap Translate This Page or Translate Entire Chapter."
+                                else -> "Download Text Detector + OCR + Translator models OR connect paired Windows PC."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -215,6 +307,7 @@ internal fun ReaderTranslationSheet(
                         val pIdx = currentPage
                         scope.launch {
                             onSelectDisplayMode(true, useColorizedOverlay)
+                            inlineError = null
                             val (bytes, sha) = src.loadPageBytesWithHash(pIdx)
                             translationManager.translatePage(
                                 mangaId = mangaId,
@@ -230,6 +323,7 @@ internal fun ReaderTranslationSheet(
                                 onTranslatedUpdated()
                                 onShowTransientStatus(st.statusDetail.ifBlank { "Page ${pIdx + 1} translated" })
                             }.onFailure { err ->
+                                inlineError = err.message ?: "Translation failed"
                                 onShowTransientStatus(err.message ?: "Translation failed")
                             }
                         }
@@ -274,6 +368,17 @@ internal fun ReaderTranslationSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                }
+            }
+
+            if (onShareTranslatedChapter != null && pageSource != null) {
+                OutlinedButton(
+                    onClick = onShareTranslatedChapter,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(AppIcons.Share, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Export & Share Translated Chapter (CBZ)")
                 }
             }
 

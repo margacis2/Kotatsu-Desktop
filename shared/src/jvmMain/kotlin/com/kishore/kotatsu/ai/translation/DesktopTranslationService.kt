@@ -50,13 +50,15 @@ class DesktopTranslationService(
         return File(cacheRoot, hash)
     }
 
-    fun getCachedResult(pageKey: String): DesktopTranslationResult? {
+    fun getCachedResult(pageKey: String, expectedTargetLanguage: String = "en"): DesktopTranslationResult? {
         val dir = pageDir(pageKey)
         val transFile = File(dir, "translated.png")
         val metaFile = File(dir, "meta.json")
         if (!transFile.exists() || !metaFile.exists()) return null
         val meta = runCatching { json.decodeFromString<DesktopPageTranslationMeta>(metaFile.readText(Charsets.UTF_8)) }.getOrNull()
             ?: return null
+        val normExpected = expectedTargetLanguage.trim().lowercase().ifBlank { "en" }
+        if (meta.targetLanguage.trim().lowercase().ifBlank { "en" } != normExpected) return null
         val inpainted = File(dir, "inpainted.png").takeIf { it.exists() && it.length() > 100L }
         return DesktopTranslationResult(
             pageKey = pageKey,
@@ -65,6 +67,22 @@ class DesktopTranslationService(
             meta = meta,
             fromCache = true
         )
+    }
+
+    fun resolvePageStage(
+        pageKey: String,
+        hasOriginalColorized: Boolean,
+        hasTranslatedAndColorized: Boolean,
+        expectedTargetLanguage: String = "en"
+    ): DesktopPageProcessingStage {
+        if (hasTranslatedAndColorized) return DesktopPageProcessingStage.TRANSLATED_AND_COLORIZED
+        val hasTrans = getCachedResult(pageKey, expectedTargetLanguage) != null
+        return when {
+            hasTrans && hasOriginalColorized -> DesktopPageProcessingStage.TRANSLATED_AND_COLORIZED
+            hasTrans -> DesktopPageProcessingStage.TRANSLATED
+            hasOriginalColorized -> DesktopPageProcessingStage.COLORIZED
+            else -> DesktopPageProcessingStage.ORIGINAL
+        }
     }
 
     fun removeCachedTranslation(pageKey: String) {
@@ -78,8 +96,9 @@ class DesktopTranslationService(
         settings: DesktopTranslationSettings,
         forceRetranslate: Boolean = false
     ): Result<DesktopTranslationResult> = withContext(Dispatchers.IO) {
+        val targetLang = settings.targetLanguage.trim().lowercase().ifBlank { "en" }
         if (!forceRetranslate) {
-            getCachedResult(pageKey)?.let { return@withContext Result.success(it) }
+            getCachedResult(pageKey, targetLang)?.let { return@withContext Result.success(it) }
         }
         val t0 = System.currentTimeMillis()
         runCatching {
@@ -115,6 +134,7 @@ class DesktopTranslationService(
                     inpaintingApplied = false,
                     inpaintingNote = null,
                     detectedLang = DesktopLanguageDetector.normalize(settings.sourceLanguageHint).takeIf { it != "auto" } ?: "ja",
+                    targetLang = targetLang,
                     regions = emptyList(),
                     processingMs = System.currentTimeMillis() - t0
                 )
@@ -154,6 +174,7 @@ class DesktopTranslationService(
                     inpaintingApplied = false,
                     inpaintingNote = null,
                     detectedLang = ocrHint.takeIf { it != "auto" } ?: "ja",
+                    targetLang = targetLang,
                     regions = emptyList(),
                     processingMs = System.currentTimeMillis() - t0
                 )
@@ -162,10 +183,10 @@ class DesktopTranslationService(
             val joinedSample = recognized.joinToString(" ") { it.second.first }
             val detectedLang = DesktopLanguageDetector.detectFromText(joinedSample, ocrHint)
 
-            // 3. Translate (Online/Ollama or Offline OPUS-MT)
-            _statusMessage.value = "Translating ${recognized.size} line(s) ($detectedLang → en)..."
+            // 3. Translate (Online/Ollama/Free or Offline OPUS-MT)
+            _statusMessage.value = "Translating ${recognized.size} line(s) ($detectedLang → $targetLang)..."
             val indexedLines = recognized.map { (r, pair) -> r.index to pair.first }
-            val (providerId, translatedMap) = translateLines(indexedLines, detectedLang, settings, engine)
+            val (providerId, translatedMap) = translateLines(indexedLines, detectedLang, targetLang, settings, engine)
 
             val finalRegions = recognized.map { (reg, pair) ->
                 val srcText = pair.first
@@ -233,6 +254,7 @@ class DesktopTranslationService(
                 inpaintingApplied = inpaintingApplied,
                 inpaintingNote = inpaintNote,
                 detectedLang = detectedLang,
+                targetLang = targetLang,
                 regions = finalRegions,
                 processingMs = System.currentTimeMillis() - t0
             )
@@ -242,26 +264,132 @@ class DesktopTranslationService(
     }
 
     /**
-     * Composites cached English dialogue onto an AI-colorized text-free image so
-     * Translated + Colorized stays razor-sharp without recoloring the English letters.
+     * Composites cached translated dialogue onto an AI-colorized image so Translated + Colorized
+     * stays razor-sharp without recoloring letters or erasing prior colors.
+     *
+     * When [isFromOriginalColorized] is true (Order: Original -> Colorize -> Translate), original
+     * text boxes are cleanly erased using [DesktopTranslationResult.inpaintedFile] (or sampled
+     * bubble fill fallback) without touching surrounding colorized artwork.
      */
     suspend fun compositeTextOntoColorized(
         pageKey: String,
         colorizedArtworkFile: File,
-        targetFile: File
+        targetFile: File,
+        isFromOriginalColorized: Boolean = false,
+        expectedTargetLanguage: String = "en"
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
-            val cached = getCachedResult(pageKey) ?: error("No translated metadata found for page.")
+            val cached = getCachedResult(pageKey, expectedTargetLanguage)
+                ?: error("No translated metadata found for page ($expectedTargetLanguage).")
             val art = ImageIO.read(colorizedArtworkFile) ?: error("Cannot decode colorized artwork image.")
+            val inpImg = if (isFromOriginalColorized) {
+                cached.inpaintedFile?.takeIf { it.exists() }?.let { runCatching { ImageIO.read(it) }.getOrNull() }
+            } else null
+            val preparedBase = if (isFromOriginalColorized && inpImg != null && cached.meta.regions.isNotEmpty()) {
+                patchTextBoxesFromInpainted(art, inpImg, cached.meta.regions)
+            } else {
+                art
+            }
+            val effectiveInpaintingApplied = if (isFromOriginalColorized && inpImg == null) {
+                false
+            } else {
+                cached.meta.inpaintingApplied
+            }
             val composited = DesktopTypesetter.renderTranslatedPage(
-                baseImage = art,
+                baseImage = preparedBase,
                 regions = cached.meta.regions,
-                inpaintingApplied = cached.meta.inpaintingApplied
+                inpaintingApplied = effectiveInpaintingApplied
             )
             targetFile.parentFile?.mkdirs()
-            ImageIO.write(composited, "png", targetFile)
+            val tmp = File(targetFile.parentFile, "${targetFile.name}.tmp")
+            ImageIO.write(composited, "png", tmp)
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmp.renameTo(targetFile)) {
+                tmp.copyTo(targetFile, overwrite = true)
+                tmp.delete()
+            }
             targetFile
         }
+    }
+
+    /**
+     * Erases original source glyphs inside detected text boxes onto an already-colorized
+     * [colorizedImg] using healed luminance from [inpaintedImg]. Speech bubbles copy healed
+     * paper pixels directly; non-bubble SFX preserves existing Cb/Cr color chrominance so
+     * colored backgrounds/skin remain intact. Never mutates [colorizedImg].
+     */
+    internal fun patchTextBoxesFromInpainted(
+        colorizedImg: BufferedImage,
+        inpaintedImg: BufferedImage,
+        regions: List<DesktopTranslatedRegion>
+    ): BufferedImage {
+        val w = colorizedImg.width
+        val h = colorizedImg.height
+        val scaledInp = if (inpaintedImg.width == w && inpaintedImg.height == h) {
+            inpaintedImg
+        } else {
+            val tmp = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+            val g2 = tmp.createGraphics()
+            try {
+                g2.drawImage(inpaintedImg, 0, 0, w, h, null)
+            } finally {
+                g2.dispose()
+            }
+            tmp
+        }
+        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB)
+        val g = out.createGraphics()
+        try {
+            g.drawImage(colorizedImg, 0, 0, null)
+        } finally {
+            g.dispose()
+        }
+        val dilate = (maxOf(w, h) / 360).coerceIn(2, 6)
+        for (reg in regions) {
+            val pL = if (reg.isBubble) (reg.bubbleBox.left * w).toInt() + 3 else 0
+            val pT = if (reg.isBubble) (reg.bubbleBox.top * h).toInt() + 3 else 0
+            val pR = if (reg.isBubble) (reg.bubbleBox.right * w).toInt() - 3 else w
+            val pB = if (reg.isBubble) (reg.bubbleBox.bottom * h).toInt() - 3 else h
+            val boxes = if (reg.textBoxes.isNotEmpty()) reg.textBoxes else listOf(reg.bubbleBox)
+            for (tb in boxes) {
+                var x1 = (tb.left * w).toInt() - dilate
+                var y1 = (tb.top * h).toInt() - dilate
+                var x2 = (tb.right * w).toInt() + dilate
+                var y2 = (tb.bottom * h).toInt() + dilate
+                if (reg.isBubble && pR - pL > 12 && pB - pT > 12) {
+                    x1 = maxOf(x1, pL); y1 = maxOf(y1, pT); x2 = minOf(x2, pR); y2 = minOf(y2, pB)
+                } else {
+                    x1 = maxOf(0, x1); y1 = maxOf(0, y1); x2 = minOf(w, x2); y2 = minOf(h, y2)
+                }
+                if (x2 <= x1 || y2 <= y1) continue
+                for (py in y1 until y2) {
+                    for (px in x1 until x2) {
+                        val inpRgb = scaledInp.getRGB(px, py)
+                        if (reg.isBubble) {
+                            out.setRGB(px, py, inpRgb)
+                        } else {
+                            // Preserve existing chroma (U/V) of colored artwork while taking healed luma (Y)
+                            val colRgb = out.getRGB(px, py)
+                            val rC = (colRgb ushr 16) and 0xFF
+                            val gC = (colRgb ushr 8) and 0xFF
+                            val bC = colRgb and 0xFF
+                            val yC = (0.299f * rC + 0.587f * gC + 0.114f * bC)
+
+                            val rI = (inpRgb ushr 16) and 0xFF
+                            val gI = (inpRgb ushr 8) and 0xFF
+                            val bI = inpRgb and 0xFF
+                            val yI = (0.299f * rI + 0.587f * gI + 0.114f * bI)
+
+                            val rNew = (yI + (rC - yC)).toInt().coerceIn(0, 255)
+                            val gNew = (yI + (gC - yC)).toInt().coerceIn(0, 255)
+                            val bNew = (yI + (bC - yC)).toInt().coerceIn(0, 255)
+                            out.setRGB(px, py, (0xFF shl 24) or (rNew shl 16) or (gNew shl 8) or bNew)
+                        }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     suspend fun translateChapterBatch(
@@ -324,6 +452,74 @@ class DesktopTranslationService(
         finalState
     }
 
+    suspend fun exportProcessedChapterAsCbz(
+        mangaTitle: String,
+        chapterTitle: String,
+        chapterNumber: Float,
+        sourceName: String,
+        pages: List<Pair<String, suspend () -> ByteArray>>,
+        targetCbzFile: File,
+        modeLabel: String,
+        expectedTargetLanguage: String = "en",
+        pageFileResolver: suspend (pageKey: String) -> File?
+    ): Result<Pair<File, Int>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val safeTarget = com.kishore.kotatsu.companion.core.CompanionCbzArchive.resolveSafeDestFile(
+                targetCbzFile.parentFile ?: cacheRoot,
+                targetCbzFile.name
+            )
+            val tmpFile = File(safeTarget.parentFile, "${safeTarget.name}.tmp")
+            safeTarget.parentFile?.mkdirs()
+            var processedCount = 0
+            try {
+                java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(tmpFile))).use { zos ->
+                    fun esc(s: String): String =
+                        s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    val xml = buildString {
+                        appendLine("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+                        appendLine("<ComicInfo>")
+                        appendLine("  <Series>${esc(mangaTitle)}</Series>")
+                        appendLine("  <Title>${esc("$chapterTitle [$modeLabel]")}</Title>")
+                        if (chapterNumber >= 0f) appendLine("  <Number>$chapterNumber</Number>")
+                        appendLine("  <PageCount>${pages.size}</PageCount>")
+                        appendLine("  <LanguageISO>${esc(expectedTargetLanguage)}</LanguageISO>")
+                        appendLine("  <Web>${esc(sourceName)}</Web>")
+                        appendLine("</ComicInfo>")
+                    }
+                    zos.putNextEntry(java.util.zip.ZipEntry("ComicInfo.xml"))
+                    zos.write(xml.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+
+                    pages.forEachIndexed { idx, (key, fallbackLoader) ->
+                        currentCoroutineContext().ensureActive()
+                        val padded = (idx + 1).toString().padStart(4, '0')
+                        val chosen = pageFileResolver(key)?.takeIf { it.exists() && it.length() > 128L }
+                        if (chosen != null) {
+                            zos.putNextEntry(java.util.zip.ZipEntry("$padded.png"))
+                            chosen.inputStream().use { it.copyTo(zos) }
+                            zos.closeEntry()
+                            processedCount++
+                        } else {
+                            val origBytes = fallbackLoader()
+                            zos.putNextEntry(java.util.zip.ZipEntry("$padded.jpg"))
+                            zos.write(origBytes)
+                            zos.closeEntry()
+                        }
+                    }
+                }
+                if (safeTarget.exists()) safeTarget.delete()
+                if (!tmpFile.renameTo(safeTarget)) {
+                    tmpFile.copyTo(safeTarget, overwrite = true)
+                    tmpFile.delete()
+                }
+                safeTarget to processedCount
+            } catch (t: Throwable) {
+                tmpFile.delete()
+                throw t
+            }
+        }
+    }
+
     fun clearChapterProgress() {
         _chapterProgress.value = null
     }
@@ -331,11 +527,12 @@ class DesktopTranslationService(
     private suspend fun translateLines(
         items: List<Pair<Int, String>>,
         detectedLang: String,
+        targetLanguage: String,
         settings: DesktopTranslationSettings,
         engine: DesktopTranslationEngine
     ): Pair<String, Map<Int, String>> {
-        if (detectedLang == "en") {
-            return "passthrough_en" to items.associate { it.first to it.second }
+        if (detectedLang == targetLanguage) {
+            return "passthrough_$targetLanguage" to items.associate { it.first to it.second }
         }
         val hasOnline = settings.onlineEndpoint.isNotBlank()
 
@@ -344,7 +541,7 @@ class DesktopTranslationService(
                 val (pId, map) = com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
                     items = items,
                     sourceLanguage = detectedLang,
-                    targetLanguage = "en",
+                    targetLanguage = targetLanguage,
                     preferredProviderId = settings.freeOnlineProviderId
                 ).getOrThrow()
                 return pId to map
@@ -356,14 +553,15 @@ class DesktopTranslationService(
                         sourceLanguage = detectedLang,
                         endpoint = settings.onlineEndpoint,
                         model = settings.onlineModel,
-                        apiKey = settings.onlineApiKey
+                        apiKey = settings.onlineApiKey,
+                        targetLanguage = targetLanguage
                     ).getOrThrow()
                 }
                 if (paidRes.isSuccess) return "online:${settings.onlineModel.ifBlank { "api" }}" to paidRes.getOrThrow()
                 val (pId, map) = com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
                     items = items,
                     sourceLanguage = detectedLang,
-                    targetLanguage = "en",
+                    targetLanguage = targetLanguage,
                     preferredProviderId = settings.freeOnlineProviderId
                 ).getOrThrow()
                 return pId to map
@@ -373,12 +571,16 @@ class DesktopTranslationService(
                 sourceLanguage = detectedLang,
                 endpoint = settings.onlineEndpoint,
                 model = settings.onlineModel,
-                apiKey = settings.onlineApiKey
+                apiKey = settings.onlineApiKey,
+                targetLanguage = targetLanguage
             ).getOrThrow()
             return "online:${settings.onlineModel.ifBlank { "api" }}" to map
         }
 
         fun runOffline(): Pair<String, Map<Int, String>> {
+            if (targetLanguage != "en") {
+                error("Offline OPUS-MT models only support English ('en') output. Enable Online / Free Translator for '$targetLanguage'.")
+            }
             val mtId = resolveMtModel(detectedLang, settings)
                 ?: error("No offline translator model installed for '$detectedLang'. Download OPUS-MT in AI Translate -> Models, or configure an Online/Ollama endpoint.")
             val spec = modelManager.validateInstalled(mtId).getOrThrow()
@@ -451,17 +653,30 @@ class DesktopTranslationService(
         inpaintingApplied: Boolean,
         inpaintingNote: String?,
         detectedLang: String,
+        targetLang: String = "en",
         regions: List<DesktopTranslatedRegion>,
         processingMs: Long
     ): DesktopTranslationResult {
         val dir = pageDir(pageKey).apply { mkdirs() }
         val transFile = File(dir, "translated.png")
-        ImageIO.write(renderedImg, "png", transFile)
+        val tmpTrans = File(dir, "translated.png.tmp")
+        ImageIO.write(renderedImg, "png", tmpTrans)
+        if (transFile.exists()) transFile.delete()
+        if (!tmpTrans.renameTo(transFile)) {
+            tmpTrans.copyTo(transFile, overwrite = true)
+            tmpTrans.delete()
+        }
 
         var inpFile: File? = null
         if (inpaintedImg != null) {
             inpFile = File(dir, "inpainted.png")
-            ImageIO.write(inpaintedImg, "png", inpFile)
+            val tmpInp = File(dir, "inpainted.png.tmp")
+            ImageIO.write(inpaintedImg, "png", tmpInp)
+            if (inpFile.exists()) inpFile.delete()
+            if (!tmpInp.renameTo(inpFile)) {
+                tmpInp.copyTo(inpFile, overwrite = true)
+                tmpInp.delete()
+            }
         }
 
         val meta = DesktopPageTranslationMeta(
@@ -470,7 +685,7 @@ class DesktopTranslationService(
             imageWidth = origImg.width,
             imageHeight = origImg.height,
             detectedLanguage = detectedLang,
-            targetLanguage = "en",
+            targetLanguage = targetLang,
             detectorModelId = detId,
             ocrModelId = ocrId,
             translationProviderId = providerId,
