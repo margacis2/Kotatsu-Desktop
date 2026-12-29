@@ -25,6 +25,7 @@ import okhttp3.Request
 import org.koitharu.kotatsu.parsers.model.MangaPage
 import java.io.Closeable
 import java.io.File
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
@@ -147,6 +148,35 @@ class ReaderPageSource private constructor(
         }
     }
 
+    private fun isCompleteCachedImage(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() <= 256L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val len = raf.length()
+                if (len < 32L) return false
+                val hdr = ByteArray(8)
+                raf.readFully(hdr)
+                val isPng = hdr[0] == 0x89.toByte() && hdr[1] == 0x50.toByte() &&
+                    hdr[2] == 0x4E.toByte() && hdr[3] == 0x47.toByte() &&
+                    hdr[4] == 0x0D.toByte() && hdr[5] == 0x0A.toByte() &&
+                    hdr[6] == 0x1A.toByte() && hdr[7] == 0x0A.toByte()
+                if (isPng) {
+                    if (len < 44L) return false
+                    raf.seek(len - 12L)
+                    val iend = ByteArray(12)
+                    raf.readFully(iend)
+                    return iend[0] == 0x00.toByte() && iend[1] == 0x00.toByte() &&
+                        iend[2] == 0x00.toByte() && iend[3] == 0x00.toByte() &&
+                        iend[4] == 0x49.toByte() && iend[5] == 0x45.toByte() &&
+                        iend[6] == 0x4E.toByte() && iend[7] == 0x44.toByte() &&
+                        iend[8] == 0xAE.toByte() && iend[9] == 0x42.toByte() &&
+                        iend[10] == 0x60.toByte() && iend[11] == 0x82.toByte()
+                }
+                true
+            }
+        }.getOrDefault(false)
+    }
+
     fun peekCachedBitmap(
         pageIndex: Int,
         colorizedOverrideFile: File? = null,
@@ -155,7 +185,7 @@ class ReaderPageSource private constructor(
     ): Bitmap? {
         if (pageIndex !in 0 until pageCount) return null
         val effectiveMaxDim = minOf(maxDimension.coerceAtLeast(720), adaptiveDecodePlan().maxImageDecodeLongSidePx)
-        val colorFile = colorizedOverrideFile?.takeIf { it.exists() && it.length() > 128L }
+        val colorFile = colorizedOverrideFile?.takeIf { isCompleteCachedImage(it) }
         val colorTag = if (colorFile != null) "${colorFile.name}:${colorFile.lastModified()}:${colorFile.length()}" else "orig"
         val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$effectiveMaxDim"
         return memoryCache.get(cacheKey)?.takeIf { !it.isRecycled }
@@ -174,7 +204,7 @@ class ReaderPageSource private constructor(
         val effectiveMaxDim = minOf(maxDimension.coerceAtLeast(720), plan.maxImageDecodeLongSidePx)
         val preferCompact = plan.preferCompactBitmapFormat && colorizedOverrideFile == null
 
-        val colorFile = colorizedOverrideFile?.takeIf { it.exists() && it.length() > 128L }
+        val colorFile = colorizedOverrideFile?.takeIf { isCompleteCachedImage(it) }
         val colorTag = if (colorFile != null) "${colorFile.name}:${colorFile.lastModified()}:${colorFile.length()}" else "orig"
         val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$effectiveMaxDim"
         memoryCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }

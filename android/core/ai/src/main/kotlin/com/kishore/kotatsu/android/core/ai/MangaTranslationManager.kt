@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -40,6 +41,7 @@ import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -87,6 +89,7 @@ class MangaTranslationManager(
     }
 
     private val inFlightDeduplicator = InFlightDeduplicator<String, Result<PageTranslationUiState>>()
+    private val compositeDeduplicator = InFlightDeduplicator<String, Result<File>>()
     private val pauseChapterFlags = ConcurrentHashMap.newKeySet<Long>()
     private val cancelChapterFlags = ConcurrentHashMap.newKeySet<Long>()
     private val failedPagesByChapter = ConcurrentHashMap<Long, MutableSet<Int>>()
@@ -215,11 +218,11 @@ class MangaTranslationManager(
         val dbRec = db.translatedPages.value[pageKey]
         if (dbRec != null && dbRec.translatedPath.isNotBlank()) {
             val f = File(dbRec.translatedPath)
-            if (f.exists() && f.length() > 128L) return f
+            if (isValidImageFile(f)) return f
         }
         if (identity != null) {
             val f = File(pageCacheDir(identity), "translated.png")
-            if (f.exists() && f.length() > 128L) return f
+            if (isValidImageFile(f)) return f
         }
         return null
     }
@@ -233,7 +236,7 @@ class MangaTranslationManager(
         val dbRec = db.translatedPages.value[pageKey]
         if (dbRec != null && dbRec.inpaintedPath.isNotBlank()) {
             val f = File(dbRec.inpaintedPath)
-            if (f.exists() && f.length() > 128L) return f
+            if (isValidImageFile(f)) return f
         }
         return null
     }
@@ -258,7 +261,7 @@ class MangaTranslationManager(
     ): File? {
         val meta = getMetadataForPage(pageKey) ?: return null
         val f = translatedColorizedFile(pageKey, colorConfigKey, meta.createdAt)
-        return if (f.exists() && f.length() > 256L) f else null
+        return if (isValidImageFile(f)) f else null
     }
 
     private val fileHashCache = ConcurrentHashMap<String, String>()
@@ -321,42 +324,51 @@ class MangaTranslationManager(
         colorizedBaseFile: File,
         colorConfigKey: String,
         settings: AndroidSettings,
-        inpaintedArtworkFile: File? = null
-    ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
-            val meta = getMetadataForPage(pageKey) ?: error("No translation metadata available for page.")
-            val outFile = translatedColorizedFile(pageKey, colorConfigKey, meta.createdAt)
-            if (outFile.exists() && outFile.length() > 256L) return@runCatching outFile
-            val baseBmp = BitmapFactory.decodeFile(colorizedBaseFile.absolutePath)
-                ?: error("Unable to decode colorized base image.")
-            try {
-                val preparedBase = if (inpaintedArtworkFile != null && inpaintedArtworkFile.exists() && meta.regions.isNotEmpty()) {
-                    patchTextBoxesFromInpainted(baseBmp, inpaintedArtworkFile, meta.regions)
-                } else {
-                    baseBmp
-                }
-                val needBubbleFill = !meta.inpaintingApplied || (inpaintedArtworkFile == null && !colorizedBaseFile.absolutePath.contains("srcTRANSLATED"))
-                try {
-                    val rendered = typesetter.renderTranslatedPage(
-                        baseBitmap = preparedBase,
-                        regions = meta.regions,
-                        fontScale = settings.translationFontScale,
-                        marginDp = settings.translationTextMarginDp,
-                        drawBubbleBackgroundIfUnpainted = needBubbleFill
-                    ).getOrThrow()
-                    try {
-                        savePngAtomically(rendered, outFile)
-                    } finally {
-                        if (!rendered.isRecycled) rendered.recycle()
+        inpaintedArtworkFile: File? = null,
+        forceReprocess: Boolean = false
+    ): Result<File> {
+        val dedupKey = "${pageKey}|$colorConfigKey|${colorizedBaseFile.absolutePath}|$forceReprocess"
+        return compositeDeduplicator.runOrJoin(dedupKey) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching {
+                    val meta = getMetadataForPage(pageKey) ?: error("No translation metadata available for page.")
+                    val outFile = translatedColorizedFile(pageKey, colorConfigKey, meta.createdAt)
+                    if (!forceReprocess && isValidImageFile(outFile)) return@runCatching outFile
+                    if (outFile.exists() && !isValidImageFile(outFile)) {
+                        runCatching { outFile.delete() }
                     }
-                } finally {
-                    if (preparedBase !== baseBmp && !preparedBase.isRecycled) preparedBase.recycle()
+                    val baseBmp = BitmapFactory.decodeFile(colorizedBaseFile.absolutePath)
+                        ?: error("Unable to decode colorized base image.")
+                    try {
+                        val preparedBase = if (inpaintedArtworkFile != null && isValidImageFile(inpaintedArtworkFile) && meta.regions.isNotEmpty()) {
+                            patchTextBoxesFromInpainted(baseBmp, inpaintedArtworkFile, meta.regions)
+                        } else {
+                            baseBmp
+                        }
+                        val needBubbleFill = !meta.inpaintingApplied || (inpaintedArtworkFile == null && !colorizedBaseFile.absolutePath.contains("srcTRANSLATED"))
+                        try {
+                            val rendered = typesetter.renderTranslatedPage(
+                                baseBitmap = preparedBase,
+                                regions = meta.regions,
+                                fontScale = settings.translationFontScale,
+                                marginDp = settings.translationTextMarginDp,
+                                drawBubbleBackgroundIfUnpainted = needBubbleFill
+                            ).getOrThrow()
+                            try {
+                                savePngAtomically(rendered, outFile)
+                            } finally {
+                                if (!rendered.isRecycled) rendered.recycle()
+                            }
+                        } finally {
+                            if (preparedBase !== baseBmp && !preparedBase.isRecycled) preparedBase.recycle()
+                        }
+                    } finally {
+                        if (!baseBmp.isRecycled) baseBmp.recycle()
+                    }
+                    _completionEpoch.value = epochCounter.incrementAndGet()
+                    outFile
                 }
-            } finally {
-                if (!baseBmp.isRecycled) baseBmp.recycle()
             }
-            _completionEpoch.value = epochCounter.incrementAndGet()
-            outFile
         }
     }
 
@@ -1471,12 +1483,54 @@ class MangaTranslationManager(
     private fun stageInpaintDir(id: TranslationTaskIdentity): File =
         File(cacheRoot, "stages_inpaint/${sha256Short(id.inpaintKey())}/${sha256Short(id.pageKey())}")
 
+    private fun isValidImageFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() <= 256L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val len = raf.length()
+                if (len < 32L) return false
+                val hdr = ByteArray(8)
+                raf.readFully(hdr)
+                val isPng = hdr[0] == 0x89.toByte() && hdr[1] == 0x50.toByte() &&
+                    hdr[2] == 0x4E.toByte() && hdr[3] == 0x47.toByte() &&
+                    hdr[4] == 0x0D.toByte() && hdr[5] == 0x0A.toByte() &&
+                    hdr[6] == 0x1A.toByte() && hdr[7] == 0x0A.toByte()
+                if (isPng) {
+                    if (len < 44L) return false
+                    raf.seek(len - 12L)
+                    val iend = ByteArray(12)
+                    raf.readFully(iend)
+                    // Complete PNGs must end with the 12-byte IEND chunk so truncated PNGs never decode half-black
+                    return iend[0] == 0x00.toByte() && iend[1] == 0x00.toByte() &&
+                        iend[2] == 0x00.toByte() && iend[3] == 0x00.toByte() &&
+                        iend[4] == 0x49.toByte() && iend[5] == 0x45.toByte() &&
+                        iend[6] == 0x4E.toByte() && iend[7] == 0x44.toByte() &&
+                        iend[8] == 0xAE.toByte() && iend[9] == 0x42.toByte() &&
+                        iend[10] == 0x60.toByte() && iend[11] == 0x82.toByte()
+                }
+                true
+            }
+        }.getOrDefault(false)
+    }
+
     private fun savePngAtomically(bmp: Bitmap, dest: File) {
         dest.parentFile?.mkdirs()
-        val tmp = File(dest.parentFile, "${dest.name}.tmp")
-        FileOutputStream(tmp).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
-        if (dest.exists()) dest.delete()
-        tmp.renameTo(dest)
+        val tmp = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.${Thread.currentThread().id}.tmp")
+        try {
+            val ok = FileOutputStream(tmp).use { fos ->
+                val written = bmp.compress(Bitmap.CompressFormat.PNG, 95, fos)
+                if (written) {
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                written
+            }
+            check(ok && isValidImageFile(tmp)) { "Failed to write complete PNG image." }
+            if (dest.exists()) dest.delete()
+            check(tmp.renameTo(dest)) { "Failed to commit PNG file ${dest.name}" }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
     }
 
     private fun decodeBoundedBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {

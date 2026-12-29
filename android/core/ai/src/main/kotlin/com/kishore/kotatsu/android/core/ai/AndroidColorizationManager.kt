@@ -41,6 +41,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -58,6 +59,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -272,6 +274,7 @@ class AndroidColorizationManager(
 
     private val translateColorJobs = ConcurrentHashMap<Long, Job>()
     private val exportJobs = ConcurrentHashMap<Long, Job>()
+    private val colorizeInFlight = InFlightDeduplicator<String, Result<File>>()
 
     private val _autoQueueState = MutableStateFlow(AutoColorQueueState())
     val autoQueueState: StateFlow<AutoColorQueueState> = _autoQueueState.asStateFlow()
@@ -724,6 +727,55 @@ class AndroidColorizationManager(
         )
     }
 
+    private fun isValidColorImageFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() <= 256L) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val len = raf.length()
+                if (len < 32L) return false
+                val hdr = ByteArray(8)
+                raf.readFully(hdr)
+                val isPng = hdr[0] == 0x89.toByte() && hdr[1] == 0x50.toByte() &&
+                    hdr[2] == 0x4E.toByte() && hdr[3] == 0x47.toByte() &&
+                    hdr[4] == 0x0D.toByte() && hdr[5] == 0x0A.toByte() &&
+                    hdr[6] == 0x1A.toByte() && hdr[7] == 0x0A.toByte()
+                if (isPng) {
+                    if (len < 44L) return false
+                    raf.seek(len - 12L)
+                    val iend = ByteArray(12)
+                    raf.readFully(iend)
+                    return iend[0] == 0x00.toByte() && iend[1] == 0x00.toByte() &&
+                        iend[2] == 0x00.toByte() && iend[3] == 0x00.toByte() &&
+                        iend[4] == 0x49.toByte() && iend[5] == 0x45.toByte() &&
+                        iend[6] == 0x4E.toByte() && iend[7] == 0x44.toByte() &&
+                        iend[8] == 0xAE.toByte() && iend[9] == 0x42.toByte() &&
+                        iend[10] == 0x60.toByte() && iend[11] == 0x82.toByte()
+                }
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun saveBitmapPngAtomically(bmp: Bitmap, dest: File) {
+        dest.parentFile?.mkdirs()
+        val tmp = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.${Thread.currentThread().id}.tmp")
+        try {
+            val ok = FileOutputStream(tmp).use { fos ->
+                val written = bmp.compress(Bitmap.CompressFormat.PNG, 95, fos)
+                if (written) {
+                    fos.flush()
+                    runCatching { fos.fd.sync() }
+                }
+                written
+            }
+            check(ok && isValidColorImageFile(tmp)) { "Failed to write complete PNG image." }
+            if (dest.exists()) dest.delete()
+            check(tmp.renameTo(dest)) { "Failed to commit PNG file ${dest.name}" }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
     fun getCachedColorizedFile(
         pageKey: String,
         modelId: String = db.settings.value.activeColorModelId,
@@ -735,14 +787,14 @@ class AndroidColorizationManager(
             val strictDir = File(cacheDir, identity.configDirKey())
             val strictName = "${sha256Short(identity.pageBindingSeed())}.png"
             val strictFile = File(strictDir, strictName)
-            if (strictFile.exists() && strictFile.length() > 256L) return strictFile
+            if (isValidColorImageFile(strictFile)) return strictFile
             // Never fall back to original legacy cache for a non-ORIGINAL sourceVariant!
             if (identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) return null
         }
         val legacyDirKey = "${modelId}_${presetName}_$styleName"
         val hash = sha256Short(pageKey)
         val f = File(File(cacheDir, legacyDirKey), "$hash.png")
-        return if (f.exists() && f.length() > 256L) f else null
+        return if (isValidColorImageFile(f)) f else null
     }
 
     fun listLocalProcessedArtifacts(chapterIdFilter: Long? = null): List<ProcessedArtifactDescriptorDto> {
@@ -829,7 +881,7 @@ class AndroidColorizationManager(
         if (existingLatest != null && existingLatest.createdAt > desc.updatedAt && File(existingLatest.outputPath).exists()) {
             return@runCatching File(existingLatest.outputPath)
         }
-        val tmp = File(dir, "${dest.name}.tmp")
+        val tmp = File(dir, "${dest.name}.${System.nanoTime()}.tmp")
         tmp.writeBytes(bytes)
         if (dest.exists()) dest.delete()
         if (!tmp.renameTo(dest)) {
@@ -933,6 +985,19 @@ class AndroidColorizationManager(
         imageBytes: ByteArray,
         forceReprocess: Boolean = false,
         identity: ColorizationTaskIdentity? = null
+    ): Result<File> {
+        val sSnap = db.settings.value
+        val dedupKey = "${pageKey}|${identity?.configDirKey() ?: "${sSnap.activeColorModelId}_${sSnap.colorPresetName}_${sSnap.colorStyleName}"}|$forceReprocess"
+        return colorizeInFlight.runOrJoin(dedupKey) {
+            colorizePageInternal(pageKey, imageBytes, forceReprocess, identity)
+        }
+    }
+
+    private suspend fun colorizePageInternal(
+        pageKey: String,
+        imageBytes: ByteArray,
+        forceReprocess: Boolean = false,
+        identity: ColorizationTaskIdentity? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         _lastError.value = null
         runCatching {
@@ -975,7 +1040,7 @@ class AndroidColorizationManager(
                 }
                 val pageAnalysis = ColorizationPixelCore.analyzeSourcePage(rawOrigPixels, origW, origH)
 
-                if (!forceReprocess && outFile.exists() && outFile.length() > 256L) {
+                if (!forceReprocess && isValidColorImageFile(outFile)) {
                     val cachedBmp = BitmapFactory.decodeFile(outFile.absolutePath)
                     if (cachedBmp != null) {
                         val genPixels = IntArray(cachedBmp.width * cachedBmp.height)
@@ -1021,27 +1086,25 @@ class AndroidColorizationManager(
                         outputShape = longArrayOf(0),
                         inferenceMs = 0L
                     )
-                    outFile.parentFile?.mkdirs()
-                    val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
-                    FileOutputStream(tmp).use { sourceBitmap.compress(Bitmap.CompressFormat.PNG, 95, it) }
-                    if (outFile.exists()) outFile.delete()
-                    tmp.renameTo(outFile)
-                    val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
-                        "$pageKey|${identity.sourceVariant}"
-                    } else {
-                        pageKey
-                    }
-                    db.saveColorizedPageRecord(
-                        AndroidColorizedPageRecord(
-                            id = sha256Short("${outFile.absolutePath}|$contentSha"),
-                            pageKey = recordKey,
-                            modelId = spec.id,
-                            presetName = s.colorPresetName,
-                            styleName = s.colorStyleName,
-                            outputPath = outFile.absolutePath,
-                            createdAt = System.currentTimeMillis()
+                    withContext(NonCancellable) {
+                        saveBitmapPngAtomically(sourceBitmap, outFile)
+                        val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
+                            "$pageKey|${identity.sourceVariant}"
+                        } else {
+                            pageKey
+                        }
+                        db.saveColorizedPageRecord(
+                            AndroidColorizedPageRecord(
+                                id = sha256Short("${outFile.absolutePath}|$contentSha"),
+                                pageKey = recordKey,
+                                modelId = spec.id,
+                                presetName = s.colorPresetName,
+                                styleName = s.colorStyleName,
+                                outputPath = outFile.absolutePath,
+                                createdAt = System.currentTimeMillis()
+                            )
                         )
-                    )
+                    }
                     _lastDiagnostics.value = diag
                     _completionEpoch.value = cacheEpochCounter.incrementAndGet()
                     return@runCatching outFile
@@ -1120,12 +1183,13 @@ class AndroidColorizationManager(
                                 val scaledGen = if (coloredBmp.width != origW || coloredBmp.height != origH) {
                                     ColorizationPixelCore.resizeBilinearArgb(genPixels, coloredBmp.width, coloredBmp.height, origW, origH)
                                 } else genPixels
-                                outFile.parentFile?.mkdirs()
-                                val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
-                                FileOutputStream(tmp).use { coloredBmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
-                                coloredBmp.recycle()
-                                if (outFile.exists()) outFile.delete()
-                                tmp.renameTo(outFile)
+                                try {
+                                    withContext(NonCancellable) {
+                                        saveBitmapPngAtomically(coloredBmp, outFile)
+                                    }
+                                } finally {
+                                    coloredBmp.recycle()
+                                }
 
                                 val diag = ColorizationPixelCore.computeDiagnostics(
                                     origArgb = rawOrigPixels,
@@ -1266,12 +1330,13 @@ class AndroidColorizationManager(
                     val finalPixels = if (pageAnalysis.isAlreadyColored && diag.changedPixelPercent < 1.0f) rawOrigPixels else coloredPixels
                     val outBmp = Bitmap.createBitmap(origW, origH, Bitmap.Config.ARGB_8888)
                     outBmp.setPixels(finalPixels, 0, origW, 0, 0, origW, origH)
-                    outFile.parentFile?.mkdirs()
-                    val tmp = File(outFile.parentFile, "${outFile.name}.tmp")
-                    FileOutputStream(tmp).use { outBmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
-                    outBmp.recycle()
-                    if (outFile.exists()) outFile.delete()
-                    tmp.renameTo(outFile)
+                    try {
+                        withContext(NonCancellable) {
+                            saveBitmapPngAtomically(outBmp, outFile)
+                        }
+                    } finally {
+                        outBmp.recycle()
+                    }
 
                     val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
                         "$pageKey|${identity.sourceVariant}"
