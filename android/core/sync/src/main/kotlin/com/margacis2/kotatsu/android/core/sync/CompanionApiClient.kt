@@ -430,7 +430,7 @@ class CompanionApiClient(
                 deviceId = s.deviceId,
                 deviceName = s.deviceName.ifBlank { "Android Device" },
                 platform = "ANDROID",
-                appVersion = "1.0.1"
+                appVersion = "1.0.2"
             )
         )
         val req = Request.Builder()
