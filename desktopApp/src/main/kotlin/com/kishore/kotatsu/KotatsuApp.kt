@@ -99,6 +99,7 @@ import com.kishore.kotatsu.ai.translation.DesktopTranslationModelManager
 import com.kishore.kotatsu.ai.translation.DesktopTranslationService
 import com.kishore.kotatsu.ai.translation.DesktopTranslationMode
 import com.kishore.kotatsu.ai.translation.DesktopTranslationSettings
+import com.kishore.kotatsu.companion.core.ImageSecurityValidator
 import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
 import com.kishore.kotatsu.companion.core.PcColorizePageRequest
 import com.kishore.kotatsu.companion.core.PcColorizePageResponse
@@ -269,10 +270,21 @@ fun KotatsuApp(
                 val installedEnhance = enhancementService.modelManager.availableModels
                     .filter { enhancementService.modelManager.isModelReady(it.id) }
                     .map { it.id }
-                val trReady = translationService.modelManager.isModelReady(s.translationDetectorModelId) &&
-                    (translationService.modelManager.isModelReady(s.translationJaOcrModelId) ||
-                        translationService.modelManager.isModelReady(s.translationKoOcrModelId) ||
-                        translationService.modelManager.isModelReady(s.translationZhOcrModelId))
+                val hasDetector = listOf(
+                    s.translationDetectorModelId,
+                    "rtdetr_bubble_v4_small_int8",
+                    "rtdetr_bubble_v2_int8",
+                    "ppocr_v3_mobile_det"
+                ).any { it.isNotBlank() && translationService.modelManager.isModelReady(it) }
+                val hasOcr = listOf(
+                    s.translationJaOcrModelId,
+                    s.translationKoOcrModelId,
+                    s.translationZhOcrModelId,
+                    "manga_ocr_kv_int8",
+                    "ppocr_v5_cjk_server",
+                    "ppocr_v5_korean_mobile"
+                ).any { it.isNotBlank() && translationService.modelManager.isModelReady(it) }
+                val trReady = hasDetector && hasOcr
                 val gpuLabel = buildString {
                     append(hw.gpuName.ifBlank { if (s.colorizationPreferGpu) "Windows DirectML / CPU" else "Windows CPU" })
                     if (hw.gpuVramMb > 0L) append(" (${"%.1f".format(hw.gpuVramMb / 1024.0)} GB VRAM)")
@@ -316,6 +328,14 @@ fun KotatsuApp(
                         errorMessage = "No AI colorization model is installed on Windows PC yet. Download a model in PC Color Studio."
                     )
                 val imgBytes = Base64.getDecoder().decode(req.imageBase64)
+                try {
+                    ImageSecurityValidator.validateImageBytes(imgBytes)
+                } catch (secErr: Throwable) {
+                    return@withLock PcColorizePageResponse(
+                        success = false,
+                        errorMessage = secErr.message ?: "Invalid or oversized image payload"
+                    )
+                }
                 val colorCfg = ColorizationSettings(
                     activeModelId = requestedModel,
                     style = runCatching { ColorizationStyle.valueOf(req.styleName) }.getOrDefault(
@@ -376,6 +396,7 @@ fun KotatsuApp(
                     freeOnlineProviderId = s.freeOnlineTranslateProvider
                 )
                 val imgBytes = Base64.getDecoder().decode(req.imageBase64)
+                ImageSecurityValidator.validateImageBytes(imgBytes)
                 val key = "pc_${req.mangaId}_${req.chapterId}_${req.pageIndex}_${req.pageSha256.take(12)}"
                 val tr = translationService.translatePageBytes(key, imgBytes, cfg).getOrThrow()
                 return@withLock PcTranslatePageResponse(
@@ -402,7 +423,8 @@ fun KotatsuApp(
                     inpaintedImageBase64 = tr.inpaintedFile?.takeIf(File::exists)?.let { Base64.getEncoder().encodeToString(it.readBytes()) },
                     inpaintingApplied = tr.meta.inpaintingApplied,
                     providerName = tr.meta.translationProviderId,
-                    processingMs = tr.meta.processingMs
+                    processingMs = tr.meta.processingMs,
+                    executionProvider = "CPUExecutionProvider"
                 )
             }
 
@@ -1400,6 +1422,9 @@ fun KotatsuApp(
                         AppTab.STATISTICS -> StatisticsScreen(
                             favorites = favoritesList,
                             history = historyList,
+                            userStore = userStore,
+                            appSettings = appSettings,
+                            onSettingsChanged = onSettingsChanged,
                             onBackToHistory = { navigateToTab(AppTab.HISTORY) })
 
                         AppTab.SETTINGS -> SettingsScreen(

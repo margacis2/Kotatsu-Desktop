@@ -257,7 +257,15 @@ data class AndroidSettings(
     val cloudSyncEmail: String = "",
     val cloudSyncDeviceEncryptedShare: Boolean = true,
     val showBrowseIncognitoButton: Boolean = true,
-    val hiddenStudioChapterIds: Set<Long> = emptySet()
+    val hiddenStudioChapterIds: Set<Long> = emptySet(),
+    // Reader Automation (Auto-Scroll / Auto-Swipe)
+    val autoScrollSpeed: Float = 3.5f,
+    val autoSwipeIntervalSec: Float = 6.0f,
+    val autoBoundaryDelaySec: Float = 3.0f,
+    val autoAdvanceNextChapter: Boolean = false,
+    val autoResumeAfterBackground: Boolean = false,
+    val trackReadingActivity: Boolean = true,
+    val autoSyncTrackers: Boolean = false
 ) {
     val pcAiOffloadMode: AndroidPcAiOffloadMode
         get() = runCatching { AndroidPcAiOffloadMode.valueOf(pcAiOffloadModeName) }

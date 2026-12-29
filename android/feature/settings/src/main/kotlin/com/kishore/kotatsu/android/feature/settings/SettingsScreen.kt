@@ -96,6 +96,16 @@ fun SettingsScreen(
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var flareTestResult by remember { mutableStateOf<String?>(null) }
     var showAiTutorials by remember { mutableStateOf(false) }
+    val trackerRepo = remember(context, db, networkStack) {
+        com.kishore.kotatsu.android.core.sync.AndroidTrackerRepository(context, db, networkStack)
+    }
+    var trackerAccountsTick by remember { mutableIntStateOf(0) }
+    val trackerAccounts = remember(trackerAccountsTick) { trackerRepo.allAccounts() }
+    val trackerLinks by db.trackerLinks.collectAsState()
+    var trackerLoginDialogId by remember { mutableStateOf<String?>(null) }
+    var trackerTokenDraft by remember { mutableStateOf("") }
+    var trackerActionBusy by remember { mutableStateOf(false) }
+    var parserDiagStatus by remember { mutableStateOf<String?>(null) }
     var showCustomThemeEditor by remember(settings.themeMode) {
         mutableStateOf(settings.themeMode == AndroidThemeMode.CUSTOM)
     }
@@ -862,6 +872,128 @@ fun SettingsScreen(
         }
 
         item {
+            EditorialCard {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "External Manga Trackers (AniList, MAL, Kitsu, Shikimori)",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        "Tokens are encrypted inside Android Keystore and never logged or uploaded automatically unless enabled.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    trackerAccounts.forEach { acct ->
+                        val label = com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(acct.trackerId)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(label, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    if (acct.connected) "Signed in as ${acct.username}" else "Not connected",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (acct.connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (acct.connected) {
+                                TextButton(onClick = {
+                                    trackerRepo.disconnect(acct.trackerId)
+                                    trackerAccountsTick++
+                                    statusBanner = "Disconnected $label"
+                                }) { Text("Disconnect", color = MaterialTheme.colorScheme.error) }
+                            } else {
+                                OutlinedButton(onClick = {
+                                    trackerTokenDraft = ""
+                                    trackerLoginDialogId = acct.trackerId
+                                }) { Text("Connect Token") }
+                            }
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Auto-Sync Linked Trackers on Chapter Complete")
+                            Text("Off by default — respects your explicit consent", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(
+                            checked = settings.autoSyncTrackers,
+                            onCheckedChange = { db.updateSettings(settings.copy(autoSyncTrackers = it)) }
+                        )
+                    }
+                    val pendingCount = trackerLinks.count { it.pendingSync }
+                    if (pendingCount > 0) {
+                        Button(
+                            enabled = !trackerActionBusy,
+                            onClick = {
+                                scope.launch {
+                                    trackerActionBusy = true
+                                    val (ok, fail) = trackerRepo.retryPendingSyncs()
+                                    statusBanner = "Tracker retry: $ok synced, $fail remaining."
+                                    trackerActionBusy = false
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Retry Pending Tracker Syncs ($pendingCount)") }
+                    }
+                }
+            }
+        }
+
+        item {
+            EditorialCard {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Parser Compatibility & Integrity",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    val stateFile = remember(context) { File(db.appFilesDir, "parsers_state.json") }
+                    val pState = remember(parserDiagStatus) {
+                        com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
+                    }
+                    Text(
+                        "Bundled kotatsu-parsers-redo revision: ${pState.bundledRevision} (API v2)",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (!parserDiagStatus.isNullOrBlank()) {
+                        Text(parserDiagStatus!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    OutlinedButton(onClick = {
+                        scope.launch {
+                            parserDiagStatus = "Verifying upstream ECDSA signature..."
+                            runCatching {
+                                val bodyBytes = withContext(Dispatchers.IO) {
+                                    val req = okhttp3.Request.Builder()
+                                        .url("https://github.com/Kotatsu-Redo/kotatsu-parsers-redo/releases/download/parsers-bundle/parsers-v2.json")
+                                        .header("User-Agent", "Kotatsu-Redo-Fork-Android")
+                                        .get()
+                                        .build()
+                                    networkStack.okHttpClient.newCall(req).execute().use { resp ->
+                                        if (!resp.isSuccessful) error("HTTP ${resp.code}")
+                                        resp.body.bytes()
+                                    }
+                                }
+                                val m = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.verifyAndParse(
+                                    bodyBytes,
+                                    androidSdkInt = Build.VERSION.SDK_INT
+                                ).getOrThrow()
+                                com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.saveState(
+                                    stateFile,
+                                    pState.copy(lastKnownGoodManifestVersion = m.version, lastCheckedAtMs = System.currentTimeMillis(), lastError = "")
+                                )
+                                "ECDSA Verified ✓ Latest upstream rev: ${m.revision} (v${m.version}, minSdk ${m.minSdk})"
+                            }.onSuccess { parserDiagStatus = it }
+                                .onFailure { parserDiagStatus = "Check skipped/failed: ${it.message}" }
+                        }
+                    }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Verify Signed Upstream Parser Manifest")
+                    }
+                }
+            }
+        }
+
+        item {
             EditorialCard(onClick = { showAiTutorials = true }) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -900,6 +1032,50 @@ fun SettingsScreen(
 
     if (showAiTutorials) {
         AiTutorialDialog(onDismiss = { showAiTutorials = false })
+    }
+
+    trackerLoginDialogId?.let { tid ->
+        val label = com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(tid)
+        AlertDialog(
+            onDismissRequest = { if (!trackerActionBusy) trackerLoginDialogId = null },
+            title = { Text("Connect $label") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Paste your personal $label OAuth access token. It is encrypted via Android Keystore.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = trackerTokenDraft,
+                        onValueChange = { trackerTokenDraft = it },
+                        label = { Text("Access Token") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(enabled = !trackerActionBusy && trackerTokenDraft.isNotBlank(), onClick = {
+                    scope.launch {
+                        trackerActionBusy = true
+                        trackerRepo.connectWithToken(tid, trackerTokenDraft)
+                            .onSuccess { meta ->
+                                statusBanner = "Connected $label as ${meta.username}"
+                                trackerAccountsTick++
+                                trackerLoginDialogId = null
+                            }
+                            .onFailure { err ->
+                                statusBanner = "$label auth failed: ${err.message}"
+                            }
+                        trackerActionBusy = false
+                    }
+                }) { Text(if (trackerActionBusy) "Verifying..." else "Connect") }
+            },
+            dismissButton = {
+                TextButton(enabled = !trackerActionBusy, onClick = { trackerLoginDialogId = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 

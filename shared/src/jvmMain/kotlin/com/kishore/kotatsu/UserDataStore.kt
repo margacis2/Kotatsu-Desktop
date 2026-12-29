@@ -358,6 +358,7 @@ data class AppSettings(
     // Desktop Manga Translation (local ONNX + optional OpenAI-compatible / Ollama API)
     val translationMode: String = "HYBRID",
     val translationSourceLang: String = "auto",
+    val translationTargetLanguage: String = "en",
     val translationDetectorModelId: String = "rtdetr_bubble_v4_small_int8",
     val translationJaOcrModelId: String = "manga_ocr_kv_int8",
     val translationKoOcrModelId: String = "ppocr_v5_korean_mobile",
@@ -376,7 +377,19 @@ data class AppSettings(
     val encryptedCloudShareOnPair: Boolean = true,
     val showBrowseIncognitoIcon: Boolean = true,
     val freeOnlineTranslateEnabled: Boolean = false,
-    val freeOnlineTranslateProvider: String = "GOOGLE_FREE"
+    val freeOnlineTranslateProvider: String = "GOOGLE_FREE",
+    // Reader Automation (Auto-Scroll / Auto-Swipe)
+    val readerAutoScrollSpeed: Float = 3.5f,
+    val readerAutoSwipeIntervalSec: Float = 6.0f,
+    val readerAutoBoundaryDelaySec: Float = 3.0f,
+    val readerAutoNextChapter: Boolean = false,
+    val readerAutoResumeOnFocus: Boolean = false,
+    // Local Reading Activity & Shikimori tracker settings
+    val trackReadingActivity: Boolean = true,
+    val shikimoriAccessToken: String = "",
+    val shikimoriRefreshToken: String = "",
+    val shikimoriExpiresAt: Long = 0L,
+    val shikimoriUsername: String = ""
 )
 
 @Serializable
@@ -665,7 +678,27 @@ class UserDataStore(
     // --- BACKUP & RESTORE ---
 
     fun exportBackupTo(targetFile: File) {
-        val exportPayload = currentData.copy(exportedAt = System.currentTimeMillis())
+        val redactedSettings = currentData.settings.copy(
+            mangadexClearanceCookie = "",
+            anilistAccessToken = "",
+            mangabakaAccessToken = "",
+            mangabakaRefreshToken = "",
+            malAccessToken = "",
+            malRefreshToken = "",
+            kitsuAccessToken = "",
+            kitsuRefreshToken = "",
+            mangaUpdatesSessionToken = "",
+            shikimoriAccessToken = "",
+            shikimoriRefreshToken = "",
+            kotatsuSyncToken = "",
+            translationServerToken = "",
+            translationServerBackendApiKey = "",
+            translationOnlineApiKey = ""
+        )
+        val exportPayload = currentData.copy(
+            exportedAt = System.currentTimeMillis(),
+            settings = redactedSettings
+        )
         targetFile.writeText(json.encodeToString(exportPayload))
     }
 
@@ -2281,6 +2314,20 @@ class UserDataStore(
             )
         }
         resp.mergedRecords.size
+    }
+
+    @Synchronized
+    fun recordReadingActivity(record: com.kishore.kotatsu.companion.core.ReadingActivityRecord) {
+        if (!currentData.settings.trackReadingActivity || currentData.settings.incognitoMode) return
+        runCatching { sqliteBackend.upsertReadingActivity(record) }
+    }
+
+    fun getAllReadingActivity(): List<com.kishore.kotatsu.companion.core.ReadingActivityRecord> =
+        runCatching { sqliteBackend.loadAllReadingActivity() }.getOrDefault(emptyList())
+
+    @Synchronized
+    fun clearReadingActivity() {
+        runCatching { sqliteBackend.clearReadingActivity() }
     }
 }
 

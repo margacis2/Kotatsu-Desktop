@@ -1614,6 +1614,7 @@ fun SettingsScreen(
                     var showMalDialog by remember { mutableStateOf(false) }
                     var showKitsuDialog by remember { mutableStateOf(false) }
                     var showMangaUpdatesDialog by remember { mutableStateOf(false) }
+                    var showShikimoriDialog by remember { mutableStateOf(false) }
                     var isSyncBusy by remember { mutableStateOf(false) }
                     var isVerifying by remember { mutableStateOf(false) }
 
@@ -1758,6 +1759,16 @@ fun SettingsScreen(
                                 },
                                 onClick = { showMangaUpdatesDialog = true }
                             )
+                            PreferenceClickRow(
+                                icon = Icons.Rounded.Sync,
+                                title = "Shikimori",
+                                subtitle = if (appSettings.shikimoriAccessToken.isNotBlank()) {
+                                    "Connected${appSettings.shikimoriUsername.takeIf { it.isNotBlank() }?.let { " as $it" } ?: ""} • Tap to update or disconnect"
+                                } else {
+                                    "Not connected • Sign in with Shikimori access token"
+                                },
+                                onClick = { showShikimoriDialog = true }
+                            )
                             PreferenceSwitchRow(
                                 icon = Icons.Rounded.AutoFixHigh,
                                 title = "Auto-bind series to trackers",
@@ -1772,6 +1783,63 @@ fun SettingsScreen(
                     }
 
                     // --- POP-UP DIALOGS ---
+                    if (showShikimoriDialog) {
+                        var tokenInput by remember { mutableStateOf("") }
+                        var shikiStatus by remember { mutableStateOf<String?>(null) }
+                        AlertDialog(
+                            onDismissRequest = { if (!isVerifying) showShikimoriDialog = false },
+                            title = { Text("Shikimori Account") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "Paste your Shikimori OAuth Bearer token. Tokens are never logged.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    OutlinedTextField(
+                                        value = tokenInput,
+                                        onValueChange = { tokenInput = it },
+                                        label = { Text("Access Token") },
+                                        singleLine = true
+                                    )
+                                    shikiStatus?.let {
+                                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(enabled = !isVerifying && tokenInput.isNotBlank(), onClick = {
+                                    settingsScope.launch {
+                                        isVerifying = true
+                                        shikiStatus = "Verifying Shikimori token..."
+                                        com.kishore.kotatsu.companion.core.SharedTrackersClient
+                                            .verifyToken("SHIKIMORI", tokenInput)
+                                            .onSuccess { (_, name) ->
+                                                onSettingsChanged(
+                                                    appSettings.copy(
+                                                        shikimoriAccessToken = tokenInput.trim(),
+                                                        shikimoriUsername = name
+                                                    )
+                                                )
+                                                showShikimoriDialog = false
+                                            }
+                                            .onFailure { shikiStatus = it.message ?: "Verification failed" }
+                                        isVerifying = false
+                                    }
+                                }) { Text("Connect") }
+                            },
+                            dismissButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (appSettings.shikimoriAccessToken.isNotBlank()) {
+                                        TextButton(onClick = {
+                                            onSettingsChanged(appSettings.copy(shikimoriAccessToken = "", shikimoriUsername = ""))
+                                            showShikimoriDialog = false
+                                        }) { Text("Disconnect") }
+                                    }
+                                    TextButton(onClick = { showShikimoriDialog = false }) { Text("Cancel") }
+                                }
+                            }
+                        )
+                    }
                     if (showKotatsuLoginDialog) {
                         var serverInput by remember(appSettings.kotatsuSyncServerUrl) { mutableStateOf(appSettings.kotatsuSyncServerUrl) }
                         var emailInput by remember(appSettings.kotatsuSyncEmail) { mutableStateOf(appSettings.kotatsuSyncEmail) }

@@ -12,6 +12,7 @@ import com.kishore.kotatsu.companion.core.CompanionEncryptedBundleDto
 import com.kishore.kotatsu.companion.core.CompanionProgressRecord
 import com.kishore.kotatsu.companion.core.CompanionSyncMerger
 import com.kishore.kotatsu.companion.core.CompanionSyncRequest
+import com.kishore.kotatsu.companion.core.ReadingActivityRecord
 import com.kishore.kotatsu.companion.core.SyncConflictRecord
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,6 +49,21 @@ data class StoredCookieRecord(
     val domain: String = "",
     val path: String = "/",
     val expiresAt: Long = Long.MAX_VALUE
+)
+
+@Serializable
+data class AndroidTrackerLinkEntity(
+    val id: String,
+    val mangaId: Long,
+    val trackerId: String, // ANILIST, MAL, KITSU, SHIKIMORI
+    val remoteSeriesId: String,
+    val remoteTitle: String,
+    val lastSyncedChapter: Int = 0,
+    val statusName: String = "READING", // READING, COMPLETED, PAUSED, DROPPED, PLANNING
+    val score: Float = 0f,
+    val pendingSync: Boolean = false,
+    val lastError: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
 )
 
 class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
@@ -103,6 +119,12 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     private val _translatedPages = MutableStateFlow<Map<String, AndroidTranslatedPageRecord>>(emptyMap())
     val translatedPages: StateFlow<Map<String, AndroidTranslatedPageRecord>> = _translatedPages.asStateFlow()
+
+    private val _readingActivity = MutableStateFlow<List<ReadingActivityRecord>>(emptyList())
+    val readingActivity: StateFlow<List<ReadingActivityRecord>> = _readingActivity.asStateFlow()
+
+    private val _trackerLinks = MutableStateFlow<List<AndroidTrackerLinkEntity>>(emptyList())
+    val trackerLinks: StateFlow<List<AndroidTrackerLinkEntity>> = _trackerLinks.asStateFlow()
 
     init {
         ensureDeviceIdentityAndLoad()
@@ -247,6 +269,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
         createV2Tables(db)
         createV4Tables(db)
+        createV5Tables(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -357,6 +380,43 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun createV5Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS reading_activity (
+                session_id TEXT PRIMARY KEY,
+                manga_id INTEGER NOT NULL,
+                manga_title TEXT NOT NULL,
+                day_key INTEGER NOT NULL,
+                started_at_ms INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                pages_read INTEGER NOT NULL,
+                chapters_completed INTEGER NOT NULL DEFAULT 0,
+                manga_completed INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_android_reading_activity_day ON reading_activity(day_key)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS tracker_links (
+                id TEXT PRIMARY KEY,
+                manga_id INTEGER NOT NULL,
+                tracker_id TEXT NOT NULL,
+                remote_series_id TEXT NOT NULL,
+                remote_title TEXT NOT NULL,
+                last_synced_chapter INTEGER NOT NULL DEFAULT 0,
+                status_name TEXT NOT NULL DEFAULT 'READING',
+                score REAL NOT NULL DEFAULT 0.0,
+                pending_sync INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tracker_links_manga ON tracker_links(manga_id)")
+    }
+
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             // Preserve all existing v1 companion data while upgrading schema seamlessly
@@ -411,6 +471,9 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         }
         if (oldVersion < 4) {
             createV4Tables(db)
+        }
+        if (oldVersion < 5) {
+            createV5Tables(db)
         }
     }
 
@@ -1490,6 +1553,8 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         _conflicts.value = readConflictsLocked()
         _colorizedPages.value = readColorizedPagesLocked()
         _translatedPages.value = readTranslatedPagesLocked()
+        _readingActivity.value = readReadingActivityLocked()
+        _trackerLinks.value = readTrackerLinksLocked()
     }
 
     private fun writeMangaRowLocked(manga: AndroidMangaEntity) {
@@ -1879,13 +1944,131 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         return rec.chapterId
     }
 
+    @Synchronized
+    fun upsertReadingActivity(record: ReadingActivityRecord) {
+        val s = _settings.value
+        if (!s.trackReadingActivity || s.incognitoMode) return
+        val cv = ContentValues().apply {
+            put("session_id", record.sessionId)
+            put("manga_id", record.mangaId)
+            put("manga_title", record.mangaTitle)
+            put("day_key", record.dayKey)
+            put("started_at_ms", record.startedAtMs)
+            put("duration_ms", record.durationMs)
+            put("pages_read", record.pagesRead)
+            put("chapters_completed", record.chaptersCompleted)
+            put("manga_completed", record.mangaCompleted)
+        }
+        writableDatabase.insertWithOnConflict("reading_activity", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        _readingActivity.value = readReadingActivityLocked()
+    }
+
+    @Synchronized
+    fun clearReadingActivity() {
+        writableDatabase.delete("reading_activity", null, null)
+        _readingActivity.value = emptyList()
+    }
+
+    private fun readReadingActivityLocked(): List<ReadingActivityRecord> {
+        val out = ArrayList<ReadingActivityRecord>()
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT session_id, manga_id, manga_title, day_key, started_at_ms,
+                       duration_ms, pages_read, chapters_completed, manga_completed
+                FROM reading_activity ORDER BY started_at_ms DESC
+                """.trimIndent(),
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        ReadingActivityRecord(
+                            sessionId = c.getString(0),
+                            mangaId = c.getLong(1),
+                            mangaTitle = c.getString(2),
+                            dayKey = c.getInt(3),
+                            startedAtMs = c.getLong(4),
+                            durationMs = c.getLong(5),
+                            pagesRead = c.getInt(6),
+                            chaptersCompleted = c.getInt(7),
+                            mangaCompleted = c.getInt(8)
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun upsertTrackerLink(link: AndroidTrackerLinkEntity) {
+        val cv = ContentValues().apply {
+            put("id", link.id)
+            put("manga_id", link.mangaId)
+            put("tracker_id", link.trackerId)
+            put("remote_series_id", link.remoteSeriesId)
+            put("remote_title", link.remoteTitle)
+            put("last_synced_chapter", link.lastSyncedChapter)
+            put("status_name", link.statusName)
+            put("score", link.score)
+            put("pending_sync", if (link.pendingSync) 1 else 0)
+            put("last_error", link.lastError)
+            put("updated_at", link.updatedAt)
+        }
+        writableDatabase.insertWithOnConflict("tracker_links", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        _trackerLinks.value = readTrackerLinksLocked()
+    }
+
+    @Synchronized
+    fun removeTrackerLink(mangaId: Long, trackerId: String) {
+        writableDatabase.delete("tracker_links", "manga_id = ? AND tracker_id = ?", arrayOf(mangaId.toString(), trackerId))
+        _trackerLinks.value = readTrackerLinksLocked()
+    }
+
+    private fun readTrackerLinksLocked(): List<AndroidTrackerLinkEntity> {
+        val out = ArrayList<AndroidTrackerLinkEntity>()
+        runCatching {
+            readableDatabase.rawQuery(
+                """
+                SELECT id, manga_id, tracker_id, remote_series_id, remote_title,
+                       last_synced_chapter, status_name, score, pending_sync, last_error, updated_at
+                FROM tracker_links ORDER BY updated_at DESC
+                """.trimIndent(),
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    out.add(
+                        AndroidTrackerLinkEntity(
+                            id = c.getString(0),
+                            mangaId = c.getLong(1),
+                            trackerId = c.getString(2),
+                            remoteSeriesId = c.getString(3),
+                            remoteTitle = c.getString(4),
+                            lastSyncedChapter = c.getInt(5),
+                            statusName = c.getString(6),
+                            score = c.getFloat(7),
+                            pendingSync = c.getInt(8) == 1,
+                            lastError = c.getString(9),
+                            updatedAt = c.getLong(10)
+                        )
+                    )
+                }
+            }
+        }
+        return out
+    }
+
     companion object {
         const val DB_NAME = "kotatsu_companion.db"
-        const val DB_VERSION = 4
+        const val DB_VERSION = 5
 
         const val SECRET_ONLINE_API_KEY = "online_translate_api_key"
         const val SECRET_PC_SERVER_TOKEN = "pc_translate_auth_token"
         const val SECRET_CLOUD_SYNC_TOKEN = "kotatsu_cloud_sync_token"
+        const val SECRET_TRACKER_ANILIST = "tracker_anilist_token"
+        const val SECRET_TRACKER_MAL = "tracker_mal_bundle"
+        const val SECRET_TRACKER_KITSU = "tracker_kitsu_bundle"
+        const val SECRET_TRACKER_SHIKIMORI = "tracker_shikimori_bundle"
 
         @Volatile
         private var instance: KotatsuAndroidDatabase? = null

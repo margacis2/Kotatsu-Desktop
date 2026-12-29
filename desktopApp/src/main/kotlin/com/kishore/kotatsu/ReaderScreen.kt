@@ -413,22 +413,24 @@ fun MangaReaderScreen(
      fun transColorCacheFile(ts: com.kishore.kotatsu.ai.translation.DesktopTranslationService, pageKey: String): File {
          val refHash = colorizationSettings.referenceImagePath.takeIf { it.isNotBlank() }?.hashCode() ?: 0
          val preset = colorizationSettings.resolvedPreset().name
-         val tag = "${colorizationSettings.activeModelId}_${preset}_${colorizationSettings.style.name}_${refHash}_${colorizationSettings.descreenBeforeColorize}"
+         val targetLang = appSettings.translationTargetLanguage.trim().lowercase().ifBlank { "en" }
+         val tag = "${colorizationSettings.activeModelId}_${preset}_${colorizationSettings.style.name}_${refHash}_${colorizationSettings.descreenBeforeColorize}_$targetLang"
          return File(ts.pageDir(pageKey), "trans_color_$tag.png")
      }
 
-     LaunchedEffect(pages, currentChapter.id, translationService, colorizationSettings) {
+     LaunchedEffect(pages, currentChapter.id, translationService, colorizationSettings, appSettings.translationTargetLanguage) {
          val ts = translationService ?: return@LaunchedEffect
+         val targetLang = appSettings.translationTargetLanguage.trim().lowercase().ifBlank { "en" }
          withContext(Dispatchers.IO) {
+             translatedResults.clear()
+             translatedColorizedFiles.clear()
              for (p in pages) {
                  val key = "${manga.id}_${currentChapter.id}_${p.id}"
-                 ts.getCachedResult(key)?.let { res ->
+                 ts.getCachedResult(key, targetLang)?.let { res ->
                      translatedResults[p.id] = res
                      val compFile = transColorCacheFile(ts, key)
                      if (compFile.exists() && compFile.length() > 128L) {
                          translatedColorizedFiles[p.id] = compFile
-                     } else {
-                         translatedColorizedFiles.remove(p.id)
                      }
                  }
              }
@@ -439,17 +441,43 @@ fun MangaReaderScreen(
          val cs = colorizationService ?: return Result.failure(IllegalStateException("Colorization service unavailable"))
          val ts = translationService ?: return Result.failure(IllegalStateException("Translation service unavailable"))
          val tr = translatedResults[p.id] ?: return Result.failure(IllegalStateException("Page is not translated yet"))
+         val targetLang = appSettings.translationTargetLanguage.trim().lowercase().ifBlank { "en" }
          val key = "${manga.id}_${currentChapter.id}_${p.id}"
          val compOut = transColorCacheFile(ts, key)
          if (!force && compOut.exists() && compOut.length() > 128L) {
              return Result.success(compOut)
          }
-         val baseFile = tr.inpaintedFile?.takeIf { it.exists() } ?: tr.translatedFile
+         // Order A: Original -> Colorize -> Translate (reuse existing SOURCE_ORIGINAL colorization without re-colorizing)
+         val existingOrigColor = if (!force) {
+             colorizedFiles[p.id]?.takeIf { it.exists() }
+                 ?: cs.getCachedColorizedFile(key, colorizationSettings, ColorizationService.SOURCE_ORIGINAL)
+                 ?: cs.listCachedVariantsForPage(key).firstOrNull { !it.file.name.contains("srcTRANSLATED") && it.file.exists() }?.file
+         } else null
+         if (existingOrigColor != null) {
+             return runCatching {
+                 if (tr.meta.regions.isNotEmpty()) {
+                     ts.compositeTextOntoColorized(
+                         pageKey = key,
+                         colorizedArtworkFile = existingOrigColor,
+                         targetFile = compOut,
+                         isFromOriginalColorized = true,
+                         expectedTargetLanguage = targetLang
+                     ).getOrThrow()
+                 } else {
+                     existingOrigColor
+                 }
+             }
+         }
+         // Order B: Original -> Translate -> Colorize (colorize text-free inpainted or original artwork, then typeset)
+         val baseBytes = withContext(Dispatchers.IO) {
+             val inp = tr.inpaintedFile?.takeIf { it.exists() }
+             if (inp != null) inp.readBytes() else loadPageBytesForColorization(p)
+         }
+         val fromOriginalWithoutInpaint = tr.inpaintedFile?.exists() != true
          return runCatching {
-             val bytes = withContext(Dispatchers.IO) { baseFile.readBytes() }
              val colored = cs.colorizePage(
                  pageKey = pageCacheKey(p),
-                 imageBytes = bytes,
+                 imageBytes = baseBytes,
                  settings = colorizationSettings,
                  forceReprocess = force,
                  chapterId = currentChapter.id,
@@ -457,7 +485,13 @@ fun MangaReaderScreen(
                  sourceVariant = ColorizationService.SOURCE_TRANSLATED
              ).getOrThrow()
              if (tr.meta.regions.isNotEmpty()) {
-                 ts.compositeTextOntoColorized(key, colored.outputFile, compOut).getOrThrow()
+                 ts.compositeTextOntoColorized(
+                     pageKey = key,
+                     colorizedArtworkFile = colored.outputFile,
+                     targetFile = compOut,
+                     isFromOriginalColorized = fromOriginalWithoutInpaint,
+                     expectedTargetLanguage = targetLang
+                 ).getOrThrow()
              } else {
                  colored.outputFile
              }
@@ -707,7 +741,16 @@ fun MangaReaderScreen(
      var showReaderOptionsSheet by remember { mutableStateOf(false) }
     var showColorCorrectionDialog by remember { mutableStateOf(false) }
     var autoScrollEnabled by remember { mutableStateOf(false) }
-    var autoScrollSpeed by remember { mutableStateOf(3.5f) } // px per 16ms frame (~1.0x)
+    var autoPlayPaused by remember { mutableStateOf(false) }
+    var autoScrollSpeed by remember(appSettings.readerAutoScrollSpeed) {
+        mutableStateOf(appSettings.readerAutoScrollSpeed.coerceIn(1.0f, 14.0f))
+    }
+    var autoSwipeIntervalSec by remember(appSettings.readerAutoSwipeIntervalSec) {
+        mutableStateOf(appSettings.readerAutoSwipeIntervalSec.coerceIn(2.0f, 30.0f))
+    }
+    var autoBoundaryDelaySec by remember(appSettings.readerAutoBoundaryDelaySec) {
+        mutableStateOf(appSettings.readerAutoBoundaryDelaySec.coerceIn(1.0f, 10.0f))
+    }
 
     var webtoonWidthPercent by remember(manga.id) {
         mutableStateOf((savedMangaReaderPrefs?.webtoonWidthPercent ?: appSettings.webtoonWidthPercent).coerceIn(0.20f, 1.0f))
@@ -729,14 +772,160 @@ fun MangaReaderScreen(
             blueFilter = appSettings.readerBlueFilter
         )
     }
-    // Smooth Auto-Scroll loop when enabled in Webtoon mode
-    LaunchedEffect(autoScrollEnabled, readerMode) {
-        if (autoScrollEnabled && readerMode == ReaderMode.WEBTOON) {
-            while (autoScrollEnabled && webtoonScrollState.canScrollForward) {
-                webtoonScrollState.scrollBy(autoScrollSpeed)
-                delay(16L.milliseconds)
+    // Pause reader automation when window loses focus; optionally resume on refocus
+    val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
+    LaunchedEffect(windowInfo.isWindowFocused) {
+        if (!windowInfo.isWindowFocused && autoScrollEnabled) {
+            autoPlayPaused = true
+        } else if (windowInfo.isWindowFocused && autoScrollEnabled && autoPlayPaused && appSettings.readerAutoResumeOnFocus) {
+            autoPlayPaused = false
+        }
+    }
+
+    // Coalesced local reading activity session tracker (single session row per chapter open, pauses when unfocused)
+    val sessionStartedMs = remember(manga.id, currentChapter.id) { System.currentTimeMillis() }
+    val sessionDayKey = remember(manga.id, currentChapter.id) {
+        com.kishore.kotatsu.companion.core.ReadingStatsCalculator.toDayKey(LocalDate.now())
+    }
+    val sessionId = remember(manga.id, currentChapter.id) { "${manga.id}_${currentChapter.id}_$sessionStartedMs" }
+    val seenPagesInSession = remember(manga.id, currentChapter.id) { mutableSetOf<Int>() }
+    var activeReadingDurationMs by remember(manga.id, currentChapter.id) { mutableStateOf(0L) }
+    var chapterMarkedComplete by remember(manga.id, currentChapter.id) { mutableStateOf(false) }
+
+    fun flushReadingSession(force: Boolean = false) {
+        if (!appSettings.trackReadingActivity || appSettings.incognitoMode) return
+        if (seenPagesInSession.isEmpty() && activeReadingDurationMs < 5_000L && !force) return
+        val atEnd = pages.isNotEmpty() && activeAnchorIndex >= pages.lastIndex
+        if (atEnd) chapterMarkedComplete = true
+        val isLastMangaChapter = nextChapterIndex !in effectiveChapters.indices
+        val mangaDone = if (chapterMarkedComplete && isLastMangaChapter) 1 else 0
+        userStore.recordReadingActivity(
+            com.kishore.kotatsu.companion.core.ReadingActivityRecord(
+                sessionId = sessionId,
+                mangaId = manga.id,
+                mangaTitle = manga.title,
+                dayKey = sessionDayKey,
+                startedAtMs = sessionStartedMs,
+                durationMs = activeReadingDurationMs,
+                pagesRead = seenPagesInSession.size,
+                chaptersCompleted = if (chapterMarkedComplete) 1 else 0,
+                mangaCompleted = mangaDone
+            )
+        )
+    }
+
+    LaunchedEffect(activeAnchorIndex, pages.size) {
+        if (pages.isNotEmpty() && activeAnchorIndex in pages.indices) {
+            seenPagesInSession.add(activeAnchorIndex)
+        }
+    }
+
+    LaunchedEffect(manga.id, currentChapter.id, windowInfo.isWindowFocused, isLoading) {
+        var tickMs = 0L
+        while (true) {
+            delay(5_000L)
+            if (!isLoading && windowInfo.isWindowFocused && pages.isNotEmpty()) {
+                activeReadingDurationMs += 5_000L
+                tickMs += 5_000L
+                if (tickMs >= 25_000L) {
+                    tickMs = 0L
+                    flushReadingSession()
+                }
             }
-            autoScrollEnabled = false
+        }
+    }
+
+    DisposableEffect(manga.id, currentChapter.id) {
+        onDispose { flushReadingSession(force = true) }
+    }
+
+    // Cross-mode Reader Automation (Auto-Scroll for Webtoon/Horizontal Strip, Auto-Swipe for Single/Double)
+    LaunchedEffect(autoScrollEnabled, autoPlayPaused, readerMode, isRightToLeft, currentChapter.id, isLoading) {
+        if (!autoScrollEnabled || autoPlayPaused || isLoading || pages.isEmpty()) return@LaunchedEffect
+        val helper = com.kishore.kotatsu.companion.core.ReaderAutomationHelper
+        when (readerMode) {
+            ReaderMode.WEBTOON -> {
+                var lastFrameMs = androidx.compose.runtime.withFrameMillis { it }
+                while (autoScrollEnabled && !autoPlayPaused && readerMode == ReaderMode.WEBTOON) {
+                    val nowMs = androidx.compose.runtime.withFrameMillis { it }
+                    val dt = (nowMs - lastFrameMs).coerceAtLeast(0L)
+                    lastFrameMs = nowMs
+                    if (webtoonScrollState.isScrollInProgress) {
+                        delay(120L.milliseconds)
+                        lastFrameMs = androidx.compose.runtime.withFrameMillis { it }
+                        continue
+                    }
+                    if (webtoonScrollState.canScrollForward) {
+                        val delta = helper.computeFrameScrollDeltaPx(dt, autoScrollSpeed)
+                        if (delta > 0f) webtoonScrollState.scrollBy(delta)
+                    } else {
+                        when (helper.resolveEndOfChapter(false, appSettings.readerAutoNextChapter, nextChapterIndex in effectiveChapters.indices)) {
+                            com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                                delay(helper.clampBoundaryDelayMillis(autoBoundaryDelaySec).milliseconds)
+                                if (autoScrollEnabled && !autoPlayPaused) selectEffectiveChapter(nextChapterIndex)
+                                break
+                            }
+                            else -> {
+                                autoScrollEnabled = false
+                                autoPlayPaused = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            ReaderMode.HORIZONTAL_STRIP -> {
+                var lastFrameMs = androidx.compose.runtime.withFrameMillis { it }
+                while (autoScrollEnabled && !autoPlayPaused && readerMode == ReaderMode.HORIZONTAL_STRIP) {
+                    val nowMs = androidx.compose.runtime.withFrameMillis { it }
+                    val dt = (nowMs - lastFrameMs).coerceAtLeast(0L)
+                    lastFrameMs = nowMs
+                    if (horizontalStripState.isScrollInProgress) {
+                        delay(120L.milliseconds)
+                        lastFrameMs = androidx.compose.runtime.withFrameMillis { it }
+                        continue
+                    }
+                    if (horizontalStripState.canScrollForward) {
+                        val delta = helper.computeFrameScrollDeltaPx(dt, autoScrollSpeed)
+                        if (delta > 0f) horizontalStripState.scrollBy(delta)
+                    } else {
+                        when (helper.resolveEndOfChapter(false, appSettings.readerAutoNextChapter, nextChapterIndex in effectiveChapters.indices)) {
+                            com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                                delay(helper.clampBoundaryDelayMillis(autoBoundaryDelaySec).milliseconds)
+                                if (autoScrollEnabled && !autoPlayPaused) selectEffectiveChapter(nextChapterIndex)
+                                break
+                            }
+                            else -> {
+                                autoScrollEnabled = false
+                                autoPlayPaused = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            ReaderMode.SINGLE, ReaderMode.DOUBLE -> {
+                while (autoScrollEnabled && !autoPlayPaused && (readerMode == ReaderMode.SINGLE || readerMode == ReaderMode.DOUBLE)) {
+                    delay(helper.clampIntervalMillis(autoSwipeIntervalSec).milliseconds)
+                    if (!autoScrollEnabled || autoPlayPaused) break
+                    val canAdvanceInside = currentPageIndex < pages.lastIndex
+                    when (helper.resolveEndOfChapter(canAdvanceInside, appSettings.readerAutoNextChapter, nextChapterIndex in effectiveChapters.indices)) {
+                        com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.CONTINUE_SAME_CHAPTER -> {
+                            goNextPage()
+                        }
+                        com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                            delay(helper.clampBoundaryDelayMillis(autoBoundaryDelaySec).milliseconds)
+                            if (autoScrollEnabled && !autoPlayPaused) selectEffectiveChapter(nextChapterIndex)
+                            break
+                        }
+                        com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.STOP_AT_END -> {
+                            autoScrollEnabled = false
+                            autoPlayPaused = false
+                            break
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2332,6 +2521,7 @@ fun MangaReaderScreen(
              val transSettings = remember(
                  appSettings.translationMode,
                  appSettings.translationSourceLang,
+                 appSettings.translationTargetLanguage,
                  appSettings.translationDetectorModelId,
                  appSettings.translationJaOcrModelId,
                  appSettings.translationKoOcrModelId,
@@ -2351,6 +2541,7 @@ fun MangaReaderScreen(
                  DesktopTranslationSettings(
                      mode = runCatching { DesktopTranslationMode.valueOf(appSettings.translationMode) }.getOrDefault(DesktopTranslationMode.HYBRID),
                      sourceLanguageHint = appSettings.translationSourceLang,
+                     targetLanguage = appSettings.translationTargetLanguage,
                      detectorModelId = appSettings.translationDetectorModelId,
                      jaOcrModelId = appSettings.translationJaOcrModelId,
                      koOcrModelId = appSettings.translationKoOcrModelId,
@@ -2405,11 +2596,15 @@ fun MangaReaderScreen(
                          }.onSuccess { res ->
                              translatedResults[p.id] = res
                              translatedDisplayEnabled = true
-                             if (displayMode == "ORIGINAL" || displayMode == "ORIGINAL_COLOR") {
+                             val hasExistingOrigColor = colorizedFiles[p.id]?.exists() == true ||
+                                 colorizationService?.getCachedColorizedFile(key, colorizationSettings, ColorizationService.SOURCE_ORIGINAL) != null
+                             if (displayMode == "ORIGINAL") {
                                  displayMode = "TRANSLATED"
-                             } else if (displayMode == "TRANSLATED_COLOR") {
+                             } else if (displayMode == "ORIGINAL_COLOR" || displayMode == "TRANSLATED_COLOR" || hasExistingOrigColor) {
+                                 displayMode = "TRANSLATED_COLOR"
+                                 colorizedDisplayEnabled = true
                                  translatedColorizedFiles.remove(p.id)
-                                 ensureTranslatedColorizedForPage(p, force = true)
+                                 ensureTranslatedColorizedForPage(p, force = false)
                                      .onSuccess { comp ->
                                          translatedColorizedFiles[p.id] = comp
                                          cachedVariantsTick++
@@ -2434,6 +2629,9 @@ fun MangaReaderScreen(
                          val key = "${manga.id}_${currentChapter.id}_${p.id}"
                          key to (suspend { loadPageBytesForColorization(p) })
                      }
+                     val preserveExistingColors = displayMode == "ORIGINAL_COLOR" ||
+                         displayMode == "TRANSLATED_COLOR" ||
+                         colorizedFiles.isNotEmpty()
                      activeChapterTranslateJob = scope.launch {
                          val summary = translationService.translateChapterBatch(
                              chapterId = currentChapter.id,
@@ -2442,10 +2640,22 @@ fun MangaReaderScreen(
                              onPageReady = { key, res ->
                                  pages.find { "${manga.id}_${currentChapter.id}_${it.id}" == key }?.let { pg ->
                                      translatedResults[pg.id] = res
+                                     if (preserveExistingColors) {
+                                         scope.launch {
+                                             ensureTranslatedColorizedForPage(pg, force = false).onSuccess { comp ->
+                                                 translatedColorizedFiles[pg.id] = comp
+                                                 cachedVariantsTick++
+                                             }
+                                         }
+                                     }
                                  }
                              }
                          )
                          translatedDisplayEnabled = translatedResults.isNotEmpty()
+                         if (preserveExistingColors && colorizedFiles.isNotEmpty()) {
+                             displayMode = "TRANSLATED_COLOR"
+                             colorizedDisplayEnabled = true
+                         }
                          translateStatusMsg = "Chapter batch ${summary.currentStage}: ${summary.completed}/${summary.total} done" +
                              if (summary.failed > 0) " (${summary.failed} failed)" else ""
                      }
@@ -2477,6 +2687,48 @@ fun MangaReaderScreen(
                      translatedColorizedFiles.remove(p.id)
                      if (displayMode == "TRANSLATED" || displayMode == "TRANSLATED_COLOR") displayMode = "ORIGINAL"
                      translateStatusMsg = "Removed cached translation for this page."
+                 },
+                 onExportTranslatedCbz = { includeColors ->
+                     val safeTitle = manga.title.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                     val chSlug = currentChapter.name.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(36)
+                     val suffix = if (includeColors) "Translated_Colored" else "Translated"
+                     val dialog = FileDialog(null as Frame?, "Export $suffix Chapter as CBZ", FileDialog.SAVE).apply {
+                         file = "${safeTitle}_${chSlug}_$suffix.cbz"
+                     }
+                     dialog.isVisible = true
+                     val d = dialog.directory; val f = dialog.file
+                     if (d != null && f != null) {
+                         val target = if (f.endsWith(".cbz", ignoreCase = true)) File(d, f) else File(d, "$f.cbz")
+                         scope.launch {
+                             translateErrorMsg = null
+                             translateStatusMsg = "Exporting $suffix CBZ..."
+                             translationService.exportProcessedChapterAsCbz(
+                                 mangaTitle = manga.title,
+                                 chapterTitle = currentChapter.name,
+                                 chapterNumber = currentChapter.number,
+                                 sourceName = source.title,
+                                 pages = pages.map { p -> pageCacheKey(p) to suspend { loadPageBytesForColorization(p) } },
+                                 targetCbzFile = target,
+                                 modeLabel = if (includeColors) "Translated + Colorized" else "Translated",
+                                 expectedTargetLanguage = appSettings.translationTargetLanguage
+                             ) { pageKey ->
+                                 val pg = pages.find { pageCacheKey(it) == pageKey }
+                                 if (includeColors && pg != null) {
+                                     translatedColorizedFiles[pg.id]?.takeIf { it.exists() }
+                                         ?: (if (translatedResults[pg.id] != null) ensureTranslatedColorizedForPage(pg, force = false).getOrNull() else null)
+                                         ?: colorizedFiles[pg.id]?.takeIf { it.exists() }
+                                         ?: translatedResults[pg.id]?.translatedFile
+                                 } else {
+                                     pg?.let { translatedResults[it.id]?.translatedFile }
+                                         ?: translationService.getCachedResult(pageKey, appSettings.translationTargetLanguage)?.translatedFile
+                                 }
+                             }.onSuccess { (outCbz, processedCnt) ->
+                                 translateStatusMsg = "Exported ${outCbz.name} ($processedCnt/${pages.size} processed pages)."
+                             }.onFailure { err ->
+                                 translateErrorMsg = "CBZ export failed: ${err.message ?: err.javaClass.simpleName}"
+                             }
+                         }
+                     }
                  },
                  selectedDisplayMode = displayMode,
                  onSelectDisplayMode = { mode ->
@@ -2874,7 +3126,8 @@ fun MangaReaderScreen(
              }
          }
 
-        if (autoScrollEnabled && readerMode == ReaderMode.WEBTOON) {
+        if (autoScrollEnabled) {
+            val isContinuous = readerMode == ReaderMode.WEBTOON || readerMode == ReaderMode.HORIZONTAL_STRIP
             Surface(
                 color = Color(0xCC161616),
                 shape = RoundedCornerShape(20.dp),
@@ -2887,29 +3140,69 @@ fun MangaReaderScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    Text(
+                        text = if (isContinuous) "Scroll" else "Swipe",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF9FB8FF)
+                    )
                     IconButton(
-                        onClick = { autoScrollSpeed = (autoScrollSpeed - 0.875f).coerceAtLeast(1.0f) },
+                        onClick = {
+                            if (isContinuous) {
+                                val next = (autoScrollSpeed - 0.875f).coerceAtLeast(1.0f)
+                                autoScrollSpeed = next
+                                onSettingsChanged(appSettings.copy(readerAutoScrollSpeed = next))
+                            } else {
+                                val next = (autoSwipeIntervalSec + 2.0f).coerceAtMost(30.0f)
+                                autoSwipeIntervalSec = next
+                                onSettingsChanged(appSettings.copy(readerAutoSwipeIntervalSec = next))
+                            }
+                        },
                         modifier = Modifier.size(28.dp)
                     ) {
                         Icon(Icons.Rounded.Remove, contentDescription = "Slower", tint = Color.White, modifier = Modifier.size(16.dp))
                     }
                     Text(
-                        text = String.format("%.1fx", autoScrollSpeed / 3.5f),
+                        text = if (isContinuous) com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(autoScrollSpeed)
+                        else "${autoSwipeIntervalSec.toInt()}s",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
                     IconButton(
-                        onClick = { autoScrollSpeed = (autoScrollSpeed + 0.875f).coerceAtMost(14.0f) },
+                        onClick = {
+                            if (isContinuous) {
+                                val next = (autoScrollSpeed + 0.875f).coerceAtMost(14.0f)
+                                autoScrollSpeed = next
+                                onSettingsChanged(appSettings.copy(readerAutoScrollSpeed = next))
+                            } else {
+                                val next = (autoSwipeIntervalSec - 2.0f).coerceAtLeast(2.0f)
+                                autoSwipeIntervalSec = next
+                                onSettingsChanged(appSettings.copy(readerAutoSwipeIntervalSec = next))
+                            }
+                        },
                         modifier = Modifier.size(28.dp)
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = "Faster", tint = Color.White, modifier = Modifier.size(16.dp))
                     }
                     IconButton(
-                        onClick = { autoScrollEnabled = false },
+                        onClick = { autoPlayPaused = !autoPlayPaused },
                         modifier = Modifier.size(28.dp)
                     ) {
-                        Icon(Icons.Rounded.Pause, contentDescription = "Stop auto-scroll", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                        Icon(
+                            if (autoPlayPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = if (autoPlayPaused) "Resume" else "Pause",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            autoScrollEnabled = false
+                            autoPlayPaused = false
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = "Stop automation", tint = Color(0xFFFF8A80), modifier = Modifier.size(16.dp))
                     }
                 }
             }
@@ -2922,7 +3215,12 @@ fun MangaReaderScreen(
                 isRightToLeft = isRightToLeft,
                 webtoonWidthPercent = webtoonWidthPercent,
                 autoScrollEnabled = autoScrollEnabled,
+                autoPlayPaused = autoPlayPaused,
                 autoScrollSpeed = autoScrollSpeed,
+                autoSwipeIntervalSec = autoSwipeIntervalSec,
+                autoBoundaryDelaySec = autoBoundaryDelaySec,
+                autoNextChapter = appSettings.readerAutoNextChapter,
+                autoResumeOnFocus = appSettings.readerAutoResumeOnFocus,
                 spreadStandaloneCover = appSettings.spreadStandaloneCover,
                 splitWidePages = appSettings.splitWidePages,
                 autoCropBorders = appSettings.autoCropBorders,
@@ -2958,8 +3256,29 @@ fun MangaReaderScreen(
                 },
                 onToggleAutoScroll = {
                     autoScrollEnabled = !autoScrollEnabled
+                    autoPlayPaused = false
                 },
-                onAutoScrollSpeedChange = { autoScrollSpeed = it },
+                onToggleAutoPause = {
+                    autoPlayPaused = !autoPlayPaused
+                },
+                onAutoScrollSpeedChange = { speed ->
+                    autoScrollSpeed = speed
+                    onSettingsChanged(appSettings.copy(readerAutoScrollSpeed = speed))
+                },
+                onAutoSwipeIntervalChange = { sec ->
+                    autoSwipeIntervalSec = sec
+                    onSettingsChanged(appSettings.copy(readerAutoSwipeIntervalSec = sec))
+                },
+                onAutoBoundaryDelayChange = { sec ->
+                    autoBoundaryDelaySec = sec
+                    onSettingsChanged(appSettings.copy(readerAutoBoundaryDelaySec = sec))
+                },
+                onToggleAutoNextChapter = {
+                    onSettingsChanged(appSettings.copy(readerAutoNextChapter = !appSettings.readerAutoNextChapter))
+                },
+                onToggleAutoResumeOnFocus = {
+                    onSettingsChanged(appSettings.copy(readerAutoResumeOnFocus = !appSettings.readerAutoResumeOnFocus))
+                },
                 onToggleSpreadStandaloneCover = {
                     onSettingsChanged(appSettings.copy(spreadStandaloneCover = !appSettings.spreadStandaloneCover))
                 },

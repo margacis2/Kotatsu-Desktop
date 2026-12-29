@@ -697,6 +697,10 @@ object TrackerSyncService {
                 "MAL" -> searchMalSeries(query, token)
                 "KITSU" -> searchKitsuSeries(query, token)
                 "MANGAUPDATES" -> searchMangaUpdatesSeries(query)
+                "SHIKIMORI" -> com.kishore.kotatsu.companion.core.SharedTrackersClient
+                    .searchManga("SHIKIMORI", query, token)
+                    .getOrThrow()
+                    .map { TrackerSearchHit("SHIKIMORI", it.remoteSeriesId, it.title, it.coverUrl, it.totalChapters, it.siteUrl) }
                 else -> emptyList()
             }
         }
@@ -1003,6 +1007,16 @@ status
                 client.newCall(syncReq).execute().use { resp ->
                     if (!resp.isSuccessful) error("MangaUpdates sync failed (${resp.code})")
                 }
+            } else if (binding.trackerId == "SHIKIMORI") {
+                val tok = appSettings.shikimoriAccessToken.trim()
+                if (tok.isBlank()) error("Shikimori not logged in")
+                com.kishore.kotatsu.companion.core.SharedTrackersClient.pushProgress(
+                    trackerId = "SHIKIMORI",
+                    remoteSeriesId = binding.remoteSeriesId,
+                    chapter = safeChapter,
+                    statusName = if (newStatus == "COMPLETED") "COMPLETED" else "READING",
+                    rawToken = tok
+                ).getOrThrow()
             }
             binding.copy(lastSyncedChapter = safeChapter, status = newStatus)
         }
@@ -1122,6 +1136,14 @@ status
                     json.parseToJsonElement(body).jsonObject["status"]?.jsonObject
                         ?.get("chapter")?.jsonPrimitive?.intOrNull ?: 0
                 }
+            } else if (binding.trackerId == "SHIKIMORI") {
+                val tok = appSettings.shikimoriAccessToken.trim()
+                if (tok.isBlank()) error("Shikimori not logged in")
+                com.kishore.kotatsu.companion.core.SharedTrackersClient.pullProgress(
+                    trackerId = "SHIKIMORI",
+                    remoteSeriesId = binding.remoteSeriesId,
+                    rawToken = tok
+                ).getOrThrow()
             } else {
                 0
             }

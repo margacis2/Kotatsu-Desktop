@@ -21,6 +21,8 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -178,6 +180,7 @@ fun ReaderScreen(
     var orientationLock by remember { mutableStateOf(settings.orientationLock) }
     var brightnessOverride by remember { mutableFloatStateOf(settings.readerBrightness) }
     var autoScrollActive by remember { mutableStateOf(false) }
+    var autoPlayPaused by remember { mutableStateOf(false) }
 
     var pageSource by remember { mutableStateOf<ReaderPageSource?>(null) }
     var isOpeningChapter by remember { mutableStateOf(true) }
@@ -321,40 +324,86 @@ fun ReaderScreen(
         }
     }
 
-    fun shareColorizedChapter() {
+    var pendingExportReadiness by remember { mutableStateOf<com.kishore.kotatsu.android.core.ai.ChapterExportReadiness?>(null) }
+    var pendingExportMode by remember { mutableStateOf(com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED_AND_COLORIZED) }
+    val exportProgressMap by colorManager.exportProgress.collectAsState()
+    val translateColorProgressMap by colorManager.translateColorProgress.collectAsState()
+
+    fun launchShareCbzInternal(mode: com.kishore.kotatsu.android.core.ai.ChapterExportMode) {
         val m = manga ?: return
         val ch = currentChapter ?: return
         val src = pageSource ?: return
         if (shareBusy) return
         scope.launch {
             shareBusy = true
-            pageStatusMsg = "Preparing colorized CBZ for sharing..."
-            colorManager.buildColorizedChapterShareCbz(
+            pageStatusMsg = "Preparing ${mode.label} CBZ..."
+            colorManager.buildFinishedChapterShareCbz(
                 manga = m,
                 chapter = ch,
                 totalPages = src.pageCount,
+                translationManager = resolvedTranslationManager,
+                exportMode = mode,
                 pageKeyProvider = { idx -> src.pageStableKey(idx) },
                 pageBytesLoader = { idx -> src.loadPageBytes(idx) },
                 identityProvider = { idx, _ ->
                     val h = src.getOrComputePageContentSha256(idx)
                     colorManager.buildTaskIdentity(m.mangaId, ch, idx, h, settings)
                 }
-            ).onSuccess { (outFile, coloredCount) ->
+            ).onSuccess { (outFile, processedCount) ->
                 val authority = "${context.packageName}.fileprovider"
                 val contentUri = FileProvider.getUriForFile(context, authority, outFile)
+                val label = mode.label
                 val sendIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "application/x-cbz"
                     putExtra(Intent.EXTRA_STREAM, contentUri)
                     putExtra(Intent.EXTRA_SUBJECT, "${m.title} — ${ch.title}")
-                    putExtra(Intent.EXTRA_TEXT, "Sharing ${m.title} (${ch.title}) [$coloredCount AI-colorized pages]")
+                    putExtra(Intent.EXTRA_TEXT, "Sharing ${m.title} (${ch.title}) [$processedCount/${src.pageCount} $label pages]")
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(Intent.createChooser(sendIntent, "Share Colorized Chapter"))
+                context.startActivity(Intent.createChooser(sendIntent, "Share $label Chapter"))
                 pageStatusMsg = null
             }.onFailure { err ->
-                showTransientStatus("Share failed: ${err.message}")
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    showTransientStatus("Share failed: ${err.message}")
+                }
             }
             shareBusy = false
+        }
+    }
+
+    fun shareColorizedChapter(
+        forceExport: Boolean = false,
+        modeOverride: com.kishore.kotatsu.android.core.ai.ChapterExportMode? = null
+    ) {
+        val ch = currentChapter ?: return
+        val src = pageSource ?: return
+        if (shareBusy) return
+        val resolvedMode = modeOverride ?: if (useTranslatedOverlay || translatedPagesDb.values.any { it.chapterId == ch.chapterId }) {
+            com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED_AND_COLORIZED
+        } else {
+            com.kishore.kotatsu.android.core.ai.ChapterExportMode.COLORIZED
+        }
+        if (forceExport) {
+            launchShareCbzInternal(resolvedMode)
+            return
+        }
+        scope.launch {
+            shareBusy = true
+            val readiness = colorManager.inspectChapterExportReadiness(
+                chapter = ch,
+                totalPages = src.pageCount,
+                translationManager = resolvedTranslationManager,
+                exportMode = resolvedMode,
+                pageKeyProvider = { idx -> src.pageStableKey(idx) },
+                pageShaProvider = { idx -> src.getOrComputePageContentSha256(idx) }
+            )
+            shareBusy = false
+            if (readiness.missingPages.isNotEmpty()) {
+                pendingExportMode = resolvedMode
+                pendingExportReadiness = readiness
+            } else {
+                launchShareCbzInternal(resolvedMode)
+            }
         }
     }
 
@@ -469,6 +518,31 @@ fun ReaderScreen(
         val pIdx = currentPage
         val pageKey = src.pageStableKey(pIdx)
         if (translationPageStates[pageKey]?.isRunning == true) return@LaunchedEffect
+        if (resolvedTranslationManager.getMetadataForPage(pageKey) == null) return@LaunchedEffect
+
+        // 1. Reuse existing SOURCE_ORIGINAL colorized page if already on disk (never reset colors to B&W)
+        val origSha = src.getCachedPageContentSha256(pIdx) ?: src.getOrComputePageContentSha256(pIdx)
+        val origColorId = colorManager.buildTaskIdentity(
+            mangaId, src.chapter, pIdx, origSha, settings,
+            sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL
+        )
+        val existingOrigColor = colorManager.resolveBestColorizedFile(src.chapter, pIdx, pageKey, identity = origColorId)
+        if (existingOrigColor != null) {
+            val cachedCompOrig = resolvedTranslationManager.resolveCachedTranslatedColorizedFile(pageKey, origColorId.configDirKey())
+            if (cachedCompOrig == null) {
+                resolvedTranslationManager.compositeTranslatedTextOntoColorizedFile(
+                    pageKey = pageKey,
+                    colorizedBaseFile = existingOrigColor,
+                    colorConfigKey = origColorId.configDirKey(),
+                    settings = settings,
+                    inpaintedArtworkFile = resolvedTranslationManager.resolveInpaintedArtworkFile(pageKey)
+                )
+                colorRefreshTick++
+            }
+            return@LaunchedEffect
+        }
+
+        // 2. Otherwise use SOURCE_TRANSLATED colorized artwork or generate it
         val trSrc = resolvedTranslationManager.resolveTranslatedColorizeSource(pageKey) ?: return@LaunchedEffect
         val (baseFile, _) = trSrc
         val baseSha = resolvedTranslationManager.cachedFileSha256Hex(baseFile)
@@ -612,6 +686,141 @@ fun ReaderScreen(
         }
     }
 
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var isAppForeground by remember { mutableStateOf(true) }
+    val sessionStartedMs = remember(mangaId, currentChapter?.chapterId) { System.currentTimeMillis() }
+    val sessionDayKey = remember(mangaId, currentChapter?.chapterId) {
+        com.kishore.kotatsu.companion.core.ReadingStatsCalculator.toDayKey(java.time.LocalDate.now())
+    }
+    val sessionId = remember(mangaId, currentChapter?.chapterId) {
+        "${mangaId}_${currentChapter?.chapterId ?: 0L}_$sessionStartedMs"
+    }
+    val seenPagesInSession = remember(mangaId, currentChapter?.chapterId) { mutableSetOf<Int>() }
+    var activeReadingDurationMs by remember(mangaId, currentChapter?.chapterId) { mutableLongStateOf(0L) }
+    var chapterMarkedCompleted by remember(mangaId, currentChapter?.chapterId) { mutableStateOf(false) }
+
+    fun flushReadingActivity(force: Boolean = false) {
+        val m = manga ?: return
+        val ch = currentChapter ?: return
+        if (!settings.trackReadingActivity || settings.incognitoMode) return
+        if (seenPagesInSession.isEmpty() && activeReadingDurationMs < 5_000L && !force) return
+        if (pageCount > 0 && currentPage >= pageCount - 1) chapterMarkedCompleted = true
+        val isLastMangaCh = chapterIdx >= chapters.lastIndex
+        db.upsertReadingActivity(
+            com.kishore.kotatsu.companion.core.ReadingActivityRecord(
+                sessionId = sessionId,
+                mangaId = m.mangaId,
+                mangaTitle = m.title,
+                dayKey = sessionDayKey,
+                startedAtMs = sessionStartedMs,
+                durationMs = activeReadingDurationMs,
+                pagesRead = seenPagesInSession.size,
+                chaptersCompleted = if (chapterMarkedCompleted) 1 else 0,
+                mangaCompleted = if (chapterMarkedCompleted && isLastMangaCh) 1 else 0
+            )
+        )
+        if (chapterMarkedCompleted && settings.autoSyncTrackers) {
+            val links = db.trackerLinks.value.filter { it.mangaId == m.mangaId }
+            val chNumInt = ch.number.toInt().coerceAtLeast(1)
+            if (links.isNotEmpty()) {
+                val repo = com.kishore.kotatsu.android.core.sync.AndroidTrackerRepository(context, db, networkStack)
+                scope.launch {
+                    links.forEach { link ->
+                        if (chNumInt > link.lastSyncedChapter) {
+                            repo.syncLink(link, chNumInt, if (isLastMangaCh) "COMPLETED" else link.statusName)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(currentPage, pageCount) {
+        if (pageCount > 0 && currentPage in 0 until pageCount) {
+            seenPagesInSession.add(currentPage)
+        }
+    }
+
+    LaunchedEffect(mangaId, currentChapter?.chapterId, isAppForeground, isOpeningChapter) {
+        var tick = 0L
+        while (true) {
+            delay(5_000L)
+            if (isAppForeground && !isOpeningChapter && pageCount > 0) {
+                activeReadingDurationMs += 5_000L
+                tick += 5_000L
+                if (tick >= 25_000L) {
+                    tick = 0L
+                    flushReadingActivity()
+                }
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, settings.autoResumeAfterBackground, mangaId, currentChapter?.chapterId) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) {
+                isAppForeground = false
+                flushReadingActivity()
+                if (autoScrollActive) autoPlayPaused = true
+            } else if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                isAppForeground = true
+                if (autoScrollActive && autoPlayPaused && settings.autoResumeAfterBackground) {
+                    autoPlayPaused = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            flushReadingActivity(force = true)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Timed Auto-Swipe loop for Single Page and Two-Page Spread modes
+    LaunchedEffect(
+        autoScrollActive,
+        autoPlayPaused,
+        readerMode,
+        settings.autoSwipeIntervalSec,
+        settings.autoBoundaryDelaySec,
+        settings.autoAdvanceNextChapter,
+        currentChapter?.chapterId,
+        pageCount,
+        isOpeningChapter
+    ) {
+        if (!autoScrollActive || autoPlayPaused || isOpeningChapter || pageCount <= 0) return@LaunchedEffect
+        if (readerMode != AndroidReaderMode.SINGLE_PAGE && readerMode != AndroidReaderMode.TWO_PAGE) return@LaunchedEffect
+        val helper = com.kishore.kotatsu.companion.core.ReaderAutomationHelper
+        while (autoScrollActive && !autoPlayPaused) {
+            delay(helper.clampIntervalMillis(settings.autoSwipeIntervalSec))
+            if (!autoScrollActive || autoPlayPaused) break
+            val nextInside = if (readerMode == AndroidReaderMode.TWO_PAGE) {
+                AndroidReaderGeometry.nextDoublePageIndex(currentPage, pageCount, wideIndices, settings.spreadStandaloneCover) != null
+            } else {
+                currentPage < pageCount - 1
+            }
+            when (helper.resolveEndOfChapter(nextInside, settings.autoAdvanceNextChapter, chapterIdx in 0 until chapters.lastIndex)) {
+                com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.CONTINUE_SAME_CHAPTER -> {
+                    stepPage(1)
+                }
+                com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                    delay(helper.clampBoundaryDelayMillis(settings.autoBoundaryDelaySec))
+                    if (autoScrollActive && !autoPlayPaused && chapterIdx in 0 until chapters.lastIndex) {
+                        persistProgress()
+                        currentChapterId = chapters[chapterIdx + 1].chapterId
+                    }
+                    break
+                }
+                com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.STOP_AT_END -> {
+                    autoScrollActive = false
+                    autoPlayPaused = false
+                    showTransientStatus("Auto-swipe reached end of chapter")
+                    break
+                }
+            }
+        }
+    }
+
     DisposableEffect(activity, settings.keepScreenOn) {
         if (settings.keepScreenOn) activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose {
@@ -744,10 +953,41 @@ fun ReaderScreen(
                                 }
                             }
                         }
-                        LaunchedEffect(autoScrollActive) {
-                            while (autoScrollActive) {
-                                listState.dispatchRawDelta(5.5f)
-                                delay(16L)
+                        val webtoonDragged by listState.interactionSource.collectIsDraggedAsState()
+                        LaunchedEffect(autoScrollActive, autoPlayPaused, webtoonDragged, settings.autoScrollSpeed, settings.autoBoundaryDelaySec, settings.autoAdvanceNextChapter, currentChapter?.chapterId, pageCount) {
+                            if (!autoScrollActive || autoPlayPaused) return@LaunchedEffect
+                            val helper = com.kishore.kotatsu.companion.core.ReaderAutomationHelper
+                            var lastFrameMs = withFrameMillis { it }
+                            while (autoScrollActive && !autoPlayPaused) {
+                                val nowMs = withFrameMillis { it }
+                                val dt = (nowMs - lastFrameMs).coerceAtLeast(0L)
+                                lastFrameMs = nowMs
+                                if (webtoonDragged || listState.isScrollInProgress) {
+                                    delay(120L)
+                                    lastFrameMs = withFrameMillis { it }
+                                    continue
+                                }
+                                if (listState.canScrollForward) {
+                                    val delta = helper.computeFrameScrollDeltaPx(dt, settings.autoScrollSpeed)
+                                    if (delta > 0f) listState.scrollBy(delta)
+                                } else {
+                                    when (helper.resolveEndOfChapter(false, settings.autoAdvanceNextChapter, chapterIdx in 0 until chapters.lastIndex)) {
+                                        com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                                            delay(helper.clampBoundaryDelayMillis(settings.autoBoundaryDelaySec))
+                                            if (autoScrollActive && !autoPlayPaused && chapterIdx in 0 until chapters.lastIndex) {
+                                                persistProgress()
+                                                currentChapterId = chapters[chapterIdx + 1].chapterId
+                                            }
+                                            break
+                                        }
+                                        else -> {
+                                            autoScrollActive = false
+                                            autoPlayPaused = false
+                                            showTransientStatus("Auto-scroll reached end of chapter")
+                                            break
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -965,6 +1205,43 @@ fun ReaderScreen(
                         LaunchedEffect(scrollRequestTick) {
                             if (scrollRequestTick > 0 && currentPage in 0 until pageCount && rowState.firstVisibleItemIndex != currentPage) {
                                 rowState.animateScrollToItem(currentPage)
+                            }
+                        }
+                        val stripDragged by rowState.interactionSource.collectIsDraggedAsState()
+                        LaunchedEffect(autoScrollActive, autoPlayPaused, stripDragged, settings.autoScrollSpeed, settings.autoBoundaryDelaySec, settings.autoAdvanceNextChapter, currentChapter?.chapterId, pageCount) {
+                            if (!autoScrollActive || autoPlayPaused) return@LaunchedEffect
+                            val helper = com.kishore.kotatsu.companion.core.ReaderAutomationHelper
+                            var lastFrameMs = withFrameMillis { it }
+                            while (autoScrollActive && !autoPlayPaused) {
+                                val nowMs = withFrameMillis { it }
+                                val dt = (nowMs - lastFrameMs).coerceAtLeast(0L)
+                                lastFrameMs = nowMs
+                                if (stripDragged || rowState.isScrollInProgress) {
+                                    delay(120L)
+                                    lastFrameMs = withFrameMillis { it }
+                                    continue
+                                }
+                                if (rowState.canScrollForward) {
+                                    val delta = helper.computeFrameScrollDeltaPx(dt, settings.autoScrollSpeed)
+                                    if (delta > 0f) rowState.scrollBy(delta)
+                                } else {
+                                    when (helper.resolveEndOfChapter(false, settings.autoAdvanceNextChapter, chapterIdx in 0 until chapters.lastIndex)) {
+                                        com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                                            delay(helper.clampBoundaryDelayMillis(settings.autoBoundaryDelaySec))
+                                            if (autoScrollActive && !autoPlayPaused && chapterIdx in 0 until chapters.lastIndex) {
+                                                persistProgress()
+                                                currentChapterId = chapters[chapterIdx + 1].chapterId
+                                            }
+                                            break
+                                        }
+                                        else -> {
+                                            autoScrollActive = false
+                                            autoPlayPaused = false
+                                            showTransientStatus("Auto-scroll reached end of chapter")
+                                            break
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -1185,6 +1462,72 @@ fun ReaderScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Floating bottom-start Reader Automation control pill across all modes
+        if (autoScrollActive && pageCount > 0) {
+            val isContinuous = readerMode == AndroidReaderMode.WEBTOON || readerMode == AndroidReaderMode.HORIZONTAL_STRIP
+            Surface(
+                color = Color.Black.copy(alpha = 0.78f),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .navigationBarsPadding()
+                    .padding(start = 10.dp, bottom = if (controlsVisible) 88.dp else 10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    TextButton(
+                        onClick = { autoPlayPaused = !autoPlayPaused },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(if (autoPlayPaused) "Resume" else "Pause", style = MaterialTheme.typography.labelSmall, color = Color.White)
+                    }
+                    TextButton(
+                        onClick = {
+                            if (isContinuous) {
+                                db.updateSettings(settings.copy(autoScrollSpeed = (settings.autoScrollSpeed - 0.875f).coerceAtLeast(1.0f)))
+                            } else {
+                                db.updateSettings(settings.copy(autoSwipeIntervalSec = (settings.autoSwipeIntervalSec + 2.0f).coerceAtMost(30.0f)))
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("-", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                    }
+                    Text(
+                        text = if (isContinuous) com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed)
+                        else "${settings.autoSwipeIntervalSec.toInt()}s",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    TextButton(
+                        onClick = {
+                            if (isContinuous) {
+                                db.updateSettings(settings.copy(autoScrollSpeed = (settings.autoScrollSpeed + 0.875f).coerceAtMost(14.0f)))
+                            } else {
+                                db.updateSettings(settings.copy(autoSwipeIntervalSec = (settings.autoSwipeIntervalSec - 2.0f).coerceAtLeast(2.0f)))
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text("+", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                    }
+                    TextButton(
+                        onClick = {
+                            autoScrollActive = false
+                            autoPlayPaused = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Stop", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
@@ -1585,7 +1928,21 @@ fun ReaderScreen(
     if (showColorSheet) {
         val activeSpec = SharedColorizationCatalog.getSpec(settings.activeColorModelId)
         val localModelReady = modelStates[activeSpec.id] is AndroidModelDownloadState.Installed
-        val activeReady = localModelReady || hasActivePc
+        val pcConnected by colorManager.pcConnected.collectAsState()
+        val pcCaps by colorManager.pcCapabilities.collectAsState()
+        val pcStatusErr by colorManager.pcStatusError.collectAsState()
+        val pcJob by colorManager.activePcJobStatus.collectAsState()
+        val colorLastErr by colorManager.lastError.collectAsState()
+        val pcColorReady = pcConnected && (pcCaps?.colorizationReady == true)
+        val activeReady = when (settings.pcAiOffloadMode) {
+            AndroidPcAiOffloadMode.PC_ONLY -> hasActivePc
+            AndroidPcAiOffloadMode.PHONE_ONLY -> localModelReady
+            AndroidPcAiOffloadMode.AUTO -> localModelReady || hasActivePc
+        }
+        var colorInlineError by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(showColorSheet, settings.pcAiOffloadModeName, pairedPcs) {
+            colorManager.refreshPcCapabilities(force = true)
+        }
         val chId = currentChapter?.chapterId ?: 0L
         val batchState = chapterProgressMap[chId]
         val downloadedModels = remember(modelStates) {
@@ -1654,13 +2011,82 @@ fun ReaderScreen(
                     }
                 }
 
+                // PC AI Connection & Processing Mode Card
+                EditorialCard {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val procDevice = when {
+                            settings.pcAiOffloadMode == AndroidPcAiOffloadMode.PHONE_ONLY -> "Phone (Local)"
+                            pcColorReady -> "${pcCaps?.pcName ?: "Windows PC"} (Remote)"
+                            settings.pcAiOffloadMode == AndroidPcAiOffloadMode.PC_ONLY -> "PC Required"
+                            localModelReady -> "Phone (Local Fallback)"
+                            else -> "Not Ready"
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Processing: $procDevice",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (pcColorReady || localModelReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                            Text(
+                                if (pcConnected) "PC Connected" else if (hasActivePc) "PC Disconnected" else "No PC Paired",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (pcConnected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(AndroidPcAiOffloadMode.entries) { mode ->
+                                FilterChip(
+                                    selected = settings.pcAiOffloadMode == mode,
+                                    onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = mode.name)) },
+                                    label = {
+                                        Text(
+                                            when (mode) {
+                                                AndroidPcAiOffloadMode.AUTO -> "Auto"
+                                                AndroidPcAiOffloadMode.PC_ONLY -> "PC"
+                                                AndroidPcAiOffloadMode.PHONE_ONLY -> "Phone"
+                                            },
+                                            maxLines = 1
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                        if (pcConnected && pcCaps != null) {
+                            val backendLabel = if (pcCaps!!.directMlAvailable) "DirectML GPU / CPU (${pcCaps!!.gpuName.ifBlank { "Windows" }})" else "CPU"
+                            Text(
+                                "PC Color Models: ${if (pcCaps!!.colorizationReady) "${pcCaps!!.installedColorModels.size} ready (${pcCaps!!.activeColorModelId})" else "None"} • Backend: $backendLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else if (!pcStatusErr.isNullOrBlank() && settings.pcAiOffloadMode != AndroidPcAiOffloadMode.PHONE_ONLY) {
+                            Text(
+                                "PC status: $pcStatusErr",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        if (colorizeBusy && pcJob?.state == "RUNNING") {
+                            LinearProgressIndicator(progress = { pcJob!!.progress.coerceIn(0.05f, 1f) }, modifier = Modifier.fillMaxWidth())
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(pcJob!!.stage.ifBlank { "Colorizing on PC..." }, style = MaterialTheme.typography.labelSmall)
+                                TextButton(onClick = { scope.launch { colorManager.cancelActivePcJob() } }) { Text("Cancel") }
+                            }
+                        }
+                        val errMsg = colorInlineError ?: colorLastErr
+                        if (!errMsg.isNullOrBlank()) {
+                            Text(errMsg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+
                 // Active Model Selector + Instant Ready/Download Check
                 EditorialCard {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
                             "Model: ${activeSpec.name} (${when {
+                                pcColorReady && settings.pcAiOffloadMode != AndroidPcAiOffloadMode.PHONE_ONLY -> "PC Ready"
                                 localModelReady -> "Ready on Phone"
-                                hasActivePc -> "PC Offload Ready"
+                                settings.pcAiOffloadMode == AndroidPcAiOffloadMode.PC_ONLY -> "PC Required"
                                 else -> "Not Downloaded"
                             }})",
                             style = MaterialTheme.typography.labelLarge,
@@ -1676,7 +2102,7 @@ fun ReaderScreen(
                                     )
                                 }
                             }
-                        } else {
+                        } else if (settings.pcAiOffloadMode != AndroidPcAiOffloadMode.PC_ONLY && !pcColorReady) {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf("mini_unet_mobilenet_v3", "manga_colorizer_v2_int8").forEach { quickId ->
                                     val spec = SharedColorizationCatalog.getSpec(quickId)
@@ -1710,6 +2136,7 @@ fun ReaderScreen(
                             val pIdx = currentPage
                             scope.launch {
                                 colorizeBusy = true
+                                colorInlineError = null
                                 resolvedTranslationManager.releaseIdleMemory()
                                 val pageKey = src.pageStableKey(pIdx)
                                 val trSrc = if (useTranslatedOverlay) resolvedTranslationManager.resolveTranslatedColorizeSource(pageKey) else null
@@ -1746,6 +2173,7 @@ fun ReaderScreen(
                                             }
                                         }
                                         .onFailure { err ->
+                                            colorInlineError = err.message ?: "Colorization failed"
                                             showTransientStatus(err.message ?: "Colorization failed")
                                         }
                                 } else {
@@ -1763,6 +2191,7 @@ fun ReaderScreen(
                                             showTransientStatus("Colorized original page ${pIdx + 1} (${lastDiag?.inferenceMs ?: 0}ms)")
                                         }
                                         .onFailure { err ->
+                                            colorInlineError = err.message ?: "Colorization failed"
                                             showTransientStatus(err.message ?: "Colorization failed")
                                         }
                                 }
@@ -1835,6 +2264,58 @@ fun ReaderScreen(
                             else "Colorize Chapter"
                         )
                     }
+                }
+
+                val trColorProg = translateColorProgressMap[chId]
+                OutlinedButton(
+                    enabled = pageSource != null && (trColorProg?.isRunning == true || activeReady),
+                    onClick = {
+                        val src = pageSource ?: return@OutlinedButton
+                        if (trColorProg?.isRunning == true) {
+                            colorManager.cancelChapterTranslateAndColor(src.chapter.chapterId)
+                        } else {
+                            useTranslatedOverlay = true
+                            useColorizedOverlay = true
+                            db.updateSettings(settings.copy(translationEnabled = true, showTranslatedInReader = true, showColorizedInReader = true))
+                            colorManager.startChapterTranslateAndColor(
+                                mangaId = mangaId,
+                                chapter = src.chapter,
+                                totalPages = src.pageCount,
+                                sourceLangHint = defaultLangHint,
+                                readingDirection = readingDir,
+                                translationManager = resolvedTranslationManager,
+                                pageKeyProvider = { idx -> src.pageStableKey(idx) },
+                                pageBytesAndHashLoader = { idx -> src.loadPageBytesWithHash(idx) },
+                                retryFailedOnly = (trColorProg?.failed ?: 0) > 0,
+                                onPageCompleted = { _, _ ->
+                                    colorRefreshTick++
+                                    translationRefreshTick++
+                                }
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        when {
+                            trColorProg?.isRunning == true -> "Cancel Translate + Color (${trColorProg.completed}/${trColorProg.total})"
+                            (trColorProg?.failed ?: 0) > 0 -> "Retry Failed Translate + Color (${trColorProg!!.failed})"
+                            else -> "Translate + Color Entire Chapter"
+                        }
+                    )
+                }
+                if (trColorProg != null && (trColorProg.isRunning || !trColorProg.errorMessage.isNullOrBlank())) {
+                    if (trColorProg.isRunning && trColorProg.total > 0) {
+                        LinearProgressIndicator(
+                            progress = { (trColorProg.completed.toFloat() / trColorProg.total.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Text(
+                        trColorProg.errorMessage ?: trColorProg.currentStage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (!trColorProg.errorMessage.isNullOrBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 if (batchState != null && (batchState.isRunning || !batchState.errorMessage.isNullOrBlank())) {
@@ -1979,10 +2460,60 @@ fun ReaderScreen(
                         onValueChangeFinished = { savePerMangaMode(nextWebtoonWidth = webtoonWidthPct) },
                         valueRange = 0.5f..1.0f
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Auto-Scroll Webtoon")
-                        Switch(checked = autoScrollActive, onCheckedChange = { autoScrollActive = it })
+                }
+                val isContinuousAutomation = readerMode == AndroidReaderMode.WEBTOON || readerMode == AndroidReaderMode.HORIZONTAL_STRIP
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(if (isContinuousAutomation) "Auto-Scroll (Continuous)" else "Auto-Swipe (Timed Pages)")
+                        Text(
+                            when {
+                                autoScrollActive && autoPlayPaused -> "Paused"
+                                autoScrollActive -> "Running (${if (isContinuousAutomation) com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed) else "${settings.autoSwipeIntervalSec.toInt()}s"})"
+                                else -> "Off"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
+                    Switch(checked = autoScrollActive, onCheckedChange = { autoScrollActive = it; autoPlayPaused = false })
+                }
+                if (isContinuousAutomation) {
+                    Text(
+                        "Scroll Speed (${com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed)})",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Slider(
+                        value = settings.autoScrollSpeed,
+                        onValueChange = { db.updateSettings(settings.copy(autoScrollSpeed = it)) },
+                        valueRange = 1.0f..14.0f
+                    )
+                } else {
+                    Text(
+                        "Page Interval (${settings.autoSwipeIntervalSec.toInt()}s)",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Slider(
+                        value = settings.autoSwipeIntervalSec,
+                        onValueChange = { db.updateSettings(settings.copy(autoSwipeIntervalSec = it)) },
+                        valueRange = 2.0f..30.0f
+                    )
+                }
+                Text(
+                    "Chapter-End Delay (${settings.autoBoundaryDelaySec.toInt()}s)",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = settings.autoBoundaryDelaySec,
+                    onValueChange = { db.updateSettings(settings.copy(autoBoundaryDelaySec = it)) },
+                    valueRange = 1.0f..10.0f
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Auto-Advance Next Chapter")
+                    Switch(checked = settings.autoAdvanceNextChapter, onCheckedChange = { db.updateSettings(settings.copy(autoAdvanceNextChapter = it)) })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Resume Automation After Background")
+                    Switch(checked = settings.autoResumeAfterBackground, onCheckedChange = { db.updateSettings(settings.copy(autoResumeAfterBackground = it)) })
                 }
                 Text("Screen Orientation", style = MaterialTheme.typography.labelMedium)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2084,9 +2615,143 @@ fun ReaderScreen(
                 )
             },
             onTranslatedUpdated = { translationRefreshTick++ },
+            onShareTranslatedChapter = {
+                showTranslateSheet = false
+                shareColorizedChapter(
+                    forceExport = false,
+                    modeOverride = if (useColorizedOverlay) {
+                        com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED_AND_COLORIZED
+                    } else {
+                        com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED
+                    }
+                )
+            },
             onOpenTranslationModels = onOpenTranslationModels,
             onShowTransientStatus = ::showTransientStatus,
             onDismiss = { showTranslateSheet = false }
+        )
+    }
+
+    val activeExportProg = currentChapter?.chapterId?.let { exportProgressMap[it] }
+    if (activeExportProg?.isRunning == true) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Exporting Chapter CBZ") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(activeExportProg.stage, style = MaterialTheme.typography.bodySmall)
+                    if (activeExportProg.total > 0) {
+                        LinearProgressIndicator(
+                            progress = { (activeExportProg.completed.toFloat() / activeExportProg.total.toFloat()).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { colorManager.cancelChapterExport(activeExportProg.chapterId) }) {
+                    Text("Cancel Export")
+                }
+            }
+        )
+    }
+
+    pendingExportReadiness?.let { readiness ->
+        val previewPages = readiness.missingPages.take(12).joinToString(", ") +
+            if (readiness.missingPages.size > 12) " (+${readiness.missingPages.size - 12} more)" else ""
+        val readyCountForMode = when (pendingExportMode) {
+            com.kishore.kotatsu.android.core.ai.ChapterExportMode.COLORIZED -> readiness.coloredOnlyCount
+            com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED -> readiness.translatedOnlyCount
+            com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED_AND_COLORIZED -> readiness.translatedAndColoredCount
+        }
+        AlertDialog(
+            onDismissRequest = { pendingExportReadiness = null },
+            title = { Text("Incomplete Chapter Processing (${pendingExportMode.label})") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "$readyCountForMode/${readiness.totalPages} pages have completed ${pendingExportMode.label} output.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    if (readiness.coloredOnlyCount > 0 || readiness.translatedOnlyCount > 0) {
+                        Text(
+                            "Color only: ${readiness.coloredOnlyCount} • Translated only: ${readiness.translatedOnlyCount}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        "Missing / incomplete pages: $previewPages",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    pendingExportReadiness = null
+                    shareColorizedChapter(forceExport = true, modeOverride = pendingExportMode)
+                }) { Text("Export Anyway") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = {
+                        pendingExportReadiness = null
+                        val src = pageSource ?: return@TextButton
+                        when (pendingExportMode) {
+                            com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED -> {
+                                useTranslatedOverlay = true
+                                resolvedTranslationManager.startBackgroundChapterTranslation(
+                                    mangaId = mangaId,
+                                    chapter = src.chapter,
+                                    sourceLangHint = defaultLangHint,
+                                    retryFailedOnly = false
+                                )
+                            }
+                            com.kishore.kotatsu.android.core.ai.ChapterExportMode.COLORIZED -> {
+                                useColorizedOverlay = true
+                                colorManager.startChapterColorization(
+                                    chapterId = src.chapter.chapterId,
+                                    totalPages = src.pageCount,
+                                    pageKeyProvider = { idx -> src.pageStableKey(idx) },
+                                    pageBytesLoader = { idx -> src.loadPageBytes(idx) },
+                                    identityProvider = { idx, _ ->
+                                        val h = src.getOrComputePageContentSha256(idx)
+                                        colorManager.buildTaskIdentity(
+                                            mangaId,
+                                            src.chapter,
+                                            idx,
+                                            h,
+                                            settings,
+                                            sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL
+                                        )
+                                    },
+                                    onPageCompleted = { _, _, _ -> colorRefreshTick++ }
+                                )
+                            }
+                            com.kishore.kotatsu.android.core.ai.ChapterExportMode.TRANSLATED_AND_COLORIZED -> {
+                                useTranslatedOverlay = true
+                                useColorizedOverlay = true
+                                colorManager.startChapterTranslateAndColor(
+                                    mangaId = mangaId,
+                                    chapter = src.chapter,
+                                    totalPages = src.pageCount,
+                                    sourceLangHint = defaultLangHint,
+                                    readingDirection = readingDir,
+                                    translationManager = resolvedTranslationManager,
+                                    pageKeyProvider = { idx -> src.pageStableKey(idx) },
+                                    pageBytesAndHashLoader = { idx -> src.loadPageBytesWithHash(idx) },
+                                    onPageCompleted = { _, _ ->
+                                        colorRefreshTick++
+                                        translationRefreshTick++
+                                    }
+                                )
+                            }
+                        }
+                    }) { Text("Process Missing") }
+                    TextButton(onClick = { pendingExportReadiness = null }) { Text("Cancel") }
+                }
+            }
         )
     }
 
@@ -2284,18 +2949,33 @@ private fun ReaderPageImageView(
         val transFile = if (useTranslated) translationManager?.resolveBestTranslatedFile(pageKey) else null
         var candidate: Pair<String, ImageBitmap>? = null
         if (useTranslated && useColorized && translationManager != null) {
-            val trSrc = translationManager.resolveTranslatedColorizeSource(pageKey)
-            if (trSrc != null) {
-                val baseSha = translationManager.cachedFileSha256Hex(trSrc.first)
-                val trColorId = colorManager.buildTaskIdentity(
-                    src.chapter.mangaId, src.chapter, pageIndex, baseSha, settings,
-                    sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED
+            val origSha = src.getCachedPageContentSha256(pageIndex)
+            if (!origSha.isNullOrBlank()) {
+                val origColorId = colorManager.buildTaskIdentity(
+                    src.chapter.mangaId, src.chapter, pageIndex, origSha, settings,
+                    sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL
                 )
-                val comp = translationManager.resolveCachedTranslatedColorizedFile(pageKey, trColorId.configDirKey())
-                    ?: colorManager.resolveBestColorizedFile(src.chapter, pageIndex, pageKey, identity = trColorId)
-                if (comp != null) {
-                    src.peekCachedBitmap(pageIndex, comp, cropBorders, maxDim)?.let { bmp ->
-                        candidate = "trcol_${comp.lastModified()}_${comp.length()}" to bmp.asImageBitmap()
+                val origComp = translationManager.resolveCachedTranslatedColorizedFile(pageKey, origColorId.configDirKey())
+                if (origComp != null) {
+                    src.peekCachedBitmap(pageIndex, origComp, cropBorders, maxDim)?.let { bmp ->
+                        candidate = "trcol_${origComp.lastModified()}_${origComp.length()}" to bmp.asImageBitmap()
+                    }
+                }
+            }
+            if (candidate == null) {
+                val trSrc = translationManager.resolveTranslatedColorizeSource(pageKey)
+                if (trSrc != null) {
+                    val baseSha = translationManager.cachedFileSha256Hex(trSrc.first)
+                    val trColorId = colorManager.buildTaskIdentity(
+                        src.chapter.mangaId, src.chapter, pageIndex, baseSha, settings,
+                        sourceVariant = ColorizationTaskIdentity.SOURCE_TRANSLATED
+                    )
+                    val comp = translationManager.resolveCachedTranslatedColorizedFile(pageKey, trColorId.configDirKey())
+                        ?: colorManager.resolveBestColorizedFile(src.chapter, pageIndex, pageKey, identity = trColorId)
+                    if (comp != null) {
+                        src.peekCachedBitmap(pageIndex, comp, cropBorders, maxDim)?.let { bmp ->
+                            candidate = "trcol_${comp.lastModified()}_${comp.length()}" to bmp.asImageBitmap()
+                        }
                     }
                 }
             }
@@ -2351,8 +3031,45 @@ private fun ReaderPageImageView(
     ) {
         val transFile = if (useTranslated) translationManager?.resolveBestTranslatedFile(pageKey) else null
 
-        // Mode 4: Translated + Colorized (isolated SOURCE_TRANSLATED cache + text-preserving composite)
+        // Mode 4: Translated + Colorized (reuses SOURCE_ORIGINAL colorized OR SOURCE_TRANSLATED cache + text-preserving composite)
         if (useTranslated && useColorized && translationManager != null) {
+            val origSha = src.getCachedPageContentSha256(pageIndex) ?: src.getOrComputePageContentSha256(pageIndex)
+            val origColorId = colorManager.buildTaskIdentity(
+                src.chapter.mangaId, src.chapter, pageIndex, origSha, settings,
+                sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL
+            )
+            val origColorFile = colorManager.resolveBestColorizedFile(src.chapter, pageIndex, pageKey, identity = origColorId)
+            val cachedOrigComp = translationManager.resolveCachedTranslatedColorizedFile(pageKey, origColorId.configDirKey())
+            if (cachedOrigComp != null) {
+                val tag = "trcol_${cachedOrigComp.lastModified()}_${cachedOrigComp.length()}"
+                if (renderedPair?.first == tag) return@LaunchedEffect
+                val bmp = src.loadPageBitmap(pageIndex, colorizedOverrideFile = cachedOrigComp, cropBorders = cropBorders, maxDimension = maxDim)
+                if (bmp != null) {
+                    val r = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                    ratio = r
+                    onRatioKnown(r)
+                    renderedPair = tag to bmp.asImageBitmap()
+                    return@LaunchedEffect
+                }
+            } else if (origColorFile != null && translationManager.getMetadataForPage(pageKey) != null) {
+                val finalFile = translationManager.compositeTranslatedTextOntoColorizedFile(
+                    pageKey = pageKey,
+                    colorizedBaseFile = origColorFile,
+                    colorConfigKey = origColorId.configDirKey(),
+                    settings = settings,
+                    inpaintedArtworkFile = translationManager.resolveInpaintedArtworkFile(pageKey)
+                ).getOrNull() ?: origColorFile
+                val tag = "trcol_${finalFile.lastModified()}_${finalFile.length()}"
+                if (renderedPair?.first == tag) return@LaunchedEffect
+                val bmp = src.loadPageBitmap(pageIndex, colorizedOverrideFile = finalFile, cropBorders = cropBorders, maxDimension = maxDim)
+                if (bmp != null) {
+                    val r = bmp.width.toFloat() / bmp.height.toFloat().coerceAtLeast(1f)
+                    ratio = r
+                    onRatioKnown(r)
+                    renderedPair = tag to bmp.asImageBitmap()
+                    return@LaunchedEffect
+                }
+            }
             val trSrc = translationManager.resolveTranslatedColorizeSource(pageKey)
             if (trSrc != null) {
                 val (baseFile, _) = trSrc

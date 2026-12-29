@@ -74,6 +74,16 @@ fun MangaDetailsScreen(
     val pairedPcs by db.pairedPcs.collectAsState()
     val downloadTasks by db.downloadTasks.collectAsState()
     val settings by db.settings.collectAsState()
+    val allTrackerLinks by db.trackerLinks.collectAsState()
+    val mangaTrackerLinks = remember(allTrackerLinks, mangaId) { allTrackerLinks.filter { it.mangaId == mangaId } }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val trackerRepo = remember(context, db) {
+        com.kishore.kotatsu.android.core.sync.AndroidTrackerRepository(
+            context,
+            db,
+            com.kishore.kotatsu.android.core.network.AndroidNetworkStack(context, db)
+        )
+    }
 
     val manga = mangaList.firstOrNull { it.mangaId == mangaId }
     val chapters = chaptersMap[mangaId].orEmpty()
@@ -90,6 +100,7 @@ fun MangaDetailsScreen(
     var descriptionExpanded by remember { mutableStateOf(false) }
     var showCoverPreview by remember { mutableStateOf(false) }
     var showCategorySheet by remember { mutableStateOf(false) }
+    var showTrackerSheet by remember { mutableStateOf(false) }
 
     var chapterQuery by remember { mutableStateOf("") }
     var chapterFilter by remember { mutableStateOf(ChapterFilterMode.ALL) }
@@ -303,6 +314,12 @@ fun MangaDetailsScreen(
                                 Icon(AppIcons.Category, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Categories (${manga.categories.size})", maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = { showTrackerSheet = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Track (${mangaTrackerLinks.size})", maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 onClick = { onOpenSourceMigrationSearch(manga.title) },
@@ -666,6 +683,176 @@ fun MangaDetailsScreen(
                 }
                 Spacer(Modifier.height(14.dp))
             }
+        }
+    }
+
+    if (showTrackerSheet) {
+        var activeTrackerTab by remember { mutableStateOf("ANILIST") }
+        var trackerSearchQuery by remember(manga.title) { mutableStateOf(manga.title) }
+        var trackerSearchHits by remember { mutableStateOf<List<com.kishore.kotatsu.companion.core.SharedTrackerSearchHit>>(emptyList()) }
+        var trackerBusy by remember { mutableStateOf(false) }
+        var trackerMessage by remember { mutableStateOf<String?>(null) }
+        var conflictPrompt by remember { mutableStateOf<com.kishore.kotatsu.android.core.sync.TrackerConflictInfo?>(null) }
+        val localCh = (hist?.lastChapterNumber?.toInt() ?: 0).coerceAtLeast(hist?.readChapterIds?.size ?: 0)
+
+        ModalBottomSheet(onDismissRequest = { showTrackerSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .heightIn(max = 560.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("External Trackers — ${manga.title}", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+
+                if (!trackerMessage.isNullOrBlank()) {
+                    Text(trackerMessage!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+
+                if (mangaTrackerLinks.isNotEmpty()) {
+                    mangaTrackerLinks.forEach { link ->
+                        val label = com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(link.trackerId)
+                        EditorialCard {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text("$label: ${link.remoteTitle}", style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "Status: ${link.statusName} • Synced Ch.${link.lastSyncedChapter} • Local Ch.$localCh" +
+                                                if (link.pendingSync) " (Pending/Failed)" else "",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (link.pendingSync) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(onClick = { trackerRepo.unlinkSeries(manga.mangaId, link.trackerId) }) { Text("Unlink") }
+                                }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(listOf("READING", "COMPLETED", "PAUSED", "PLANNING", "DROPPED")) { stName ->
+                                        FilterChip(
+                                            selected = link.statusName == stName,
+                                            onClick = { db.upsertTrackerLink(link.copy(statusName = stName)) },
+                                            label = { Text(stName, style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        enabled = !trackerBusy,
+                                        onClick = {
+                                            scope.launch {
+                                                trackerBusy = true
+                                                trackerRepo.checkConflict(link, localCh).onSuccess { conf ->
+                                                    if (conf != null) {
+                                                        conflictPrompt = conf
+                                                    } else {
+                                                        trackerRepo.syncLink(link, maxOf(localCh, link.lastSyncedChapter), link.statusName)
+                                                            .onSuccess { trackerMessage = "Synced $label Ch.${it.lastSyncedChapter}" }
+                                                            .onFailure { trackerMessage = "$label sync failed: ${it.message}" }
+                                                    }
+                                                }.onFailure {
+                                                    trackerRepo.syncLink(link, maxOf(localCh, link.lastSyncedChapter), link.statusName)
+                                                        .onSuccess { trackerMessage = "Synced $label Ch.${it.lastSyncedChapter}" }
+                                                        .onFailure { err -> trackerMessage = "$label sync failed: ${err.message}" }
+                                                }
+                                                trackerBusy = false
+                                            }
+                                        }
+                                    ) { Text("Sync Ch.$localCh") }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(listOf("ANILIST", "MAL", "KITSU", "SHIKIMORI")) { tid ->
+                        FilterChip(
+                            selected = activeTrackerTab == tid,
+                            onClick = {
+                                activeTrackerTab = tid
+                                trackerSearchHits = emptyList()
+                            },
+                            label = { Text(com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(tid)) }
+                        )
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = trackerSearchQuery,
+                        onValueChange = { trackerSearchQuery = it },
+                        singleLine = true,
+                        label = { Text("Search on tracker") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        enabled = !trackerBusy && trackerSearchQuery.isNotBlank(),
+                        onClick = {
+                            scope.launch {
+                                trackerBusy = true
+                                trackerRepo.searchSeries(activeTrackerTab, trackerSearchQuery)
+                                    .onSuccess { trackerSearchHits = it; if (it.isEmpty()) trackerMessage = "No matches found." }
+                                    .onFailure { trackerMessage = it.message ?: "Search failed" }
+                                trackerBusy = false
+                            }
+                        }
+                    ) { Text("Find") }
+                }
+
+                LazyColumn(modifier = Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(trackerSearchHits, key = { "${it.trackerId}_${it.remoteSeriesId}" }) { hit ->
+                        EditorialCard(onClick = {
+                            trackerRepo.linkSeries(manga.mangaId, hit, localCh)
+                            trackerMessage = "Linked ${hit.title} on ${com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(hit.trackerId)}"
+                        }) {
+                            Row(Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(hit.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        hit.totalChapters?.let { "$it chapters" } ?: "Unknown chapters",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text("Link", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+
+        conflictPrompt?.let { conf ->
+            AlertDialog(
+                onDismissRequest = { conflictPrompt = null },
+                title = { Text("Tracker Progress Conflict") },
+                text = {
+                    Text(
+                        "${com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(conf.link.trackerId)} has Ch.${conf.remoteChapter}, " +
+                            "while this device is at Ch.${conf.localChapter}."
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val c = conf; conflictPrompt = null
+                        scope.launch {
+                            trackerBusy = true
+                            trackerRepo.syncLink(c.link, c.localChapter, c.link.statusName)
+                                .onSuccess { trackerMessage = "Pushed local Ch.${it.lastSyncedChapter}" }
+                                .onFailure { trackerMessage = it.message }
+                            trackerBusy = false
+                        }
+                    }) { Text("Push Ch.${conf.localChapter}") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        val c = conf; conflictPrompt = null
+                        db.upsertTrackerLink(c.link.copy(lastSyncedChapter = c.remoteChapter, pendingSync = false))
+                        trackerMessage = "Accepted remote Ch.${c.remoteChapter}"
+                    }) { Text("Accept Remote Ch.${conf.remoteChapter}") }
+                }
+            )
         }
     }
 }

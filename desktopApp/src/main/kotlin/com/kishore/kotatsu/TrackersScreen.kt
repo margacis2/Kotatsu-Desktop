@@ -67,6 +67,7 @@ internal fun TrackersScreen(
                         "MAL" -> appSettings.malAccessToken.isNotBlank()
                         "KITSU" -> appSettings.kitsuAccessToken.isNotBlank()
                         "MANGAUPDATES" -> appSettings.mangaUpdatesSessionToken.isNotBlank()
+                        "SHIKIMORI" -> appSettings.shikimoriAccessToken.isNotBlank()
                         else -> false
                     }
                     if (!hasToken) {
@@ -195,6 +196,13 @@ internal fun TrackersScreen(
                 name = "MangaUpdates",
                 connected = appSettings.mangaUpdatesSessionToken.isNotBlank(),
                 detail = if (appSettings.mangaUpdatesSessionToken.isNotBlank()) appSettings.mangaUpdatesUsername.ifBlank { "Connected" } else "Not connected",
+                modifier = Modifier.weight(1f),
+                onClick = onOpenTrackerSettings
+            )
+            TrackerAccountCard(
+                name = "Shikimori",
+                connected = appSettings.shikimoriAccessToken.isNotBlank(),
+                detail = if (appSettings.shikimoriAccessToken.isNotBlank()) appSettings.shikimoriUsername.ifBlank { "Connected" } else "Not connected",
                 modifier = Modifier.weight(1f),
                 onClick = onOpenTrackerSettings
             )

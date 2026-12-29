@@ -1,15 +1,22 @@
 package com.kishore.kotatsu.android.feature.history
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -19,6 +26,8 @@ import com.kishore.kotatsu.android.core.common.FormatUtils
 import com.kishore.kotatsu.android.core.database.HistoryEntryEntity
 import com.kishore.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.kishore.kotatsu.android.core.design.*
+import com.kishore.kotatsu.companion.core.ReadingStatsCalculator
+import com.kishore.kotatsu.companion.core.StatsTimePeriod
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -39,6 +48,14 @@ fun HistoryScreen(
     var sourceFilter by remember { mutableStateOf<String?>(null) }
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var showClearAllDialog by remember { mutableStateOf(false) }
+    var showStatsView by remember { mutableStateOf(false) }
+    var selectedPeriod by remember { mutableStateOf(StatsTimePeriod.WEEK) }
+    var showClearStatsDialog by remember { mutableStateOf(false) }
+    val readingActivity by db.readingActivity.collectAsState()
+    val settings by db.settings.collectAsState()
+    val statsSummary = remember(readingActivity, selectedPeriod) {
+        ReadingStatsCalculator.summarize(readingActivity, selectedPeriod)
+    }
 
     val mangaById = remember(mangaList) { mangaList.associateBy { it.mangaId } }
     val joined = remember(history, mangaById, query, sourceFilter) {
@@ -77,7 +94,11 @@ fun HistoryScreen(
             TopAppBar(
                 title = {
                     Text(
-                        if (selectedIds.isNotEmpty()) "${selectedIds.size} selected" else "History (${joined.size})",
+                        when {
+                            selectedIds.isNotEmpty() -> "${selectedIds.size} selected"
+                            showStatsView -> "Reading Statistics"
+                            else -> "History (${joined.size})"
+                        },
                         style = MaterialTheme.typography.titleLarge
                     )
                 },
@@ -98,15 +119,145 @@ fun HistoryScreen(
                         }) {
                             Icon(AppIcons.Delete, "Delete Selected", tint = MaterialTheme.colorScheme.error)
                         }
-                    } else if (history.isNotEmpty()) {
-                        TextButton(onClick = { showClearAllDialog = true }) {
-                            Text("Clear All", color = MaterialTheme.colorScheme.error)
+                    } else {
+                        TextButton(onClick = { showStatsView = !showStatsView }) {
+                            Text(if (showStatsView) "History" else "Statistics")
+                        }
+                        if (!showStatsView && history.isNotEmpty()) {
+                            TextButton(onClick = { showClearAllDialog = true }) {
+                                Text("Clear All", color = MaterialTheme.colorScheme.error)
+                            }
+                        } else if (showStatsView && readingActivity.isNotEmpty()) {
+                            TextButton(onClick = { showClearStatsDialog = true }) {
+                                Text("Clear Stats", color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
                 }
             )
         }
     ) { padding ->
+        if (showStatsView) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Track Reading Activity", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Local-only reading time, pages & streaks",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.trackReadingActivity,
+                        onCheckedChange = { db.updateSettings(settings.copy(trackReadingActivity = it)) }
+                    )
+                }
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(StatsTimePeriod.entries) { period ->
+                        FilterChip(
+                            selected = selectedPeriod == period,
+                            onClick = { selectedPeriod = period },
+                            label = { Text(period.label) }
+                        )
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    EditorialCard(Modifier.weight(1f)) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Reading Time", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                            Text(ReadingStatsCalculator.formatDuration(statsSummary.totalDurationMs), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text("${statsSummary.sessionsCount} session(s)", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    EditorialCard(Modifier.weight(1f)) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Pages Read", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                            Text("${statsSummary.totalPagesRead}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text("${statsSummary.chaptersCompleted} ch • ${statsSummary.mangaCompleted} completed", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
+                EditorialCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Current Streak", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                            Text("${statsSummary.currentStreakDays} day(s)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text("Longest Streak", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                            Text("${statsSummary.longestStreakDays} day(s)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                EditorialCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Daily Activity (Last 12 Weeks)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        val weeks = statsSummary.heatmapDays.chunked(7)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            weeks.forEach { week ->
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    week.forEach { cell ->
+                                        val col = when (cell.level) {
+                                            1 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                                            2 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+                                            3 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+                                            4 -> MaterialTheme.colorScheme.primary
+                                            else -> MaterialTheme.colorScheme.surfaceVariant
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(13.dp)
+                                                .clip(RoundedCornerShape(3.dp))
+                                                .background(col)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                EditorialCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Most-Read Manga (${selectedPeriod.label})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        if (statsSummary.topManga.isEmpty()) {
+                            Text("No local sessions recorded yet in this period.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            statsSummary.topManga.forEach { item ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("${ReadingStatsCalculator.formatDuration(item.totalDurationMs)} • ${item.totalPagesRead}p", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
             Column(
                 modifier = Modifier.padding(horizontal = 16.dp),
@@ -236,6 +387,27 @@ fun HistoryScreen(
                 }
             }
         }
+        }
+    }
+
+    if (showClearStatsDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearStatsDialog = false },
+            title = { Text("Clear Reading Statistics?") },
+            text = { Text("Deletes all locally recorded reading durations, pages read, and streaks. Favorites, downloads, and history remain untouched.") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showClearStatsDialog = false
+                        db.clearReadingActivity()
+                    }
+                ) { Text("Clear Stats") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearStatsDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 
     if (showClearAllDialog) {

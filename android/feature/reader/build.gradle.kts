@@ -37,6 +37,7 @@ dependencies {
     implementation(project(":android:core:database"))
     implementation(project(":android:core:network"))
     implementation(project(":android:core:parser"))
+    implementation(project(":android:core:sync"))
     implementation(project(":android:core:ai"))
     implementation(project(":android:core:reader"))
     implementation(libs.androidx.core.ktx)

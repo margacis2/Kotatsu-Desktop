@@ -15,8 +15,11 @@ import androidx.core.content.ContextCompat
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -235,6 +238,10 @@ private fun KotatsuAndroidRoot(
             Row(modifier = Modifier.fillMaxSize().padding(if (hideChrome) PaddingValues(0.dp) else scaffoldPadding)) {
                 if (!hideChrome && useRail) {
                     NavigationRail(containerColor = navContainerColor) {
+                        Column(
+                            modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState()),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
                         NavigationRailItem(
                             selected = currentRoute == AppRoute.Home,
                             onClick = { navigateTo(AppRoute.Home, asRootTab = true) },
@@ -287,6 +294,7 @@ private fun KotatsuAndroidRoot(
                             icon = { Icon(AppIcons.Settings, "Settings") },
                             label = { Text("Settings") }
                         )
+                        }
                     }
                 }
 

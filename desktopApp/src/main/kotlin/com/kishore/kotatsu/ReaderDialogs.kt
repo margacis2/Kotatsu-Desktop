@@ -229,7 +229,12 @@ internal fun ReaderOptionsSheetDialog(
     isRightToLeft: Boolean,
     webtoonWidthPercent: Float,
     autoScrollEnabled: Boolean,
+    autoPlayPaused: Boolean = false,
     autoScrollSpeed: Float,
+    autoSwipeIntervalSec: Float = 6.0f,
+    autoBoundaryDelaySec: Float = 3.0f,
+    autoNextChapter: Boolean = false,
+    autoResumeOnFocus: Boolean = false,
     spreadStandaloneCover: Boolean = true,
     splitWidePages: Boolean = false,
     autoCropBorders: Boolean = false,
@@ -237,7 +242,12 @@ internal fun ReaderOptionsSheetDialog(
     onSelectMode: (ReaderMode, Boolean) -> Unit,
     onWebtoonWidthChange: (Float) -> Unit,
     onToggleAutoScroll: () -> Unit,
+    onToggleAutoPause: () -> Unit = {},
     onAutoScrollSpeedChange: (Float) -> Unit,
+    onAutoSwipeIntervalChange: (Float) -> Unit = {},
+    onAutoBoundaryDelayChange: (Float) -> Unit = {},
+    onToggleAutoNextChapter: () -> Unit = {},
+    onToggleAutoResumeOnFocus: () -> Unit = {},
     onToggleSpreadStandaloneCover: () -> Unit = {},
     onToggleSplitWidePages: () -> Unit = {},
     onToggleAutoCropBorders: () -> Unit = {},
@@ -329,6 +339,7 @@ internal fun ReaderOptionsSheetDialog(
                     }
                 }
 
+                val isContinuousMode = readerMode == ReaderMode.WEBTOON || readerMode == ReaderMode.HORIZONTAL_STRIP
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -339,16 +350,37 @@ internal fun ReaderOptionsSheetDialog(
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.SlowMotionVideo, contentDescription = null)
-                        Text("Automatic scroll (Webtoon)", style = MaterialTheme.typography.bodyLarge)
+                        Column {
+                            Text(
+                                if (isContinuousMode) "Auto-Scroll (Continuous)" else "Auto-Swipe (Timed Pages)",
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Text(
+                                when {
+                                    autoScrollEnabled && autoPlayPaused -> "Paused"
+                                    autoScrollEnabled -> "Active"
+                                    else -> "Off"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                    Switch(checked = autoScrollEnabled, onCheckedChange = { onToggleAutoScroll() })
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (autoScrollEnabled) {
+                            OutlinedButton(onClick = onToggleAutoPause, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                                Text(if (autoPlayPaused) "Resume" else "Pause", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        Switch(checked = autoScrollEnabled, onCheckedChange = { onToggleAutoScroll() })
+                    }
                 }
 
-                if (readerMode == ReaderMode.WEBTOON) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isContinuousMode) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -356,7 +388,7 @@ internal fun ReaderOptionsSheetDialog(
                         ) {
                             Text("Auto-scroll speed", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                text = String.format("%.1fx", autoScrollSpeed / 3.5f),
+                                text = com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(autoScrollSpeed),
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
@@ -369,10 +401,10 @@ internal fun ReaderOptionsSheetDialog(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
-                                1.75f to "0.5x (Slow)",
+                                1.75f to "0.5x",
                                 3.5f to "1.0x",
                                 5.25f to "1.5x",
-                                7.0f to "2.0x (Fast)"
+                                7.0f to "2.0x"
                             ).forEach { (speedVal, label) ->
                                 FilterChip(
                                     selected = kotlin.math.abs(autoScrollSpeed - speedVal) < 0.25f,
@@ -381,6 +413,63 @@ internal fun ReaderOptionsSheetDialog(
                                 )
                             }
                         }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Page transition interval", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = "${autoSwipeIntervalSec.toInt()}s / page",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Slider(
+                            value = autoSwipeIntervalSec,
+                            onValueChange = onAutoSwipeIntervalChange,
+                            valueRange = 2f..30f
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(3f to "3s", 6f to "6s", 10f to "10s", 15f to "15s").forEach { (sec, label) ->
+                                FilterChip(
+                                    selected = kotlin.math.abs(autoSwipeIntervalSec - sec) < 0.8f,
+                                    onClick = { onAutoSwipeIntervalChange(sec) },
+                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("End-of-chapter delay", style = MaterialTheme.typography.bodyMedium)
+                        Text("${autoBoundaryDelaySec.toInt()}s", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = autoBoundaryDelaySec,
+                        onValueChange = onAutoBoundaryDelayChange,
+                        valueRange = 1f..10f
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { onToggleAutoNextChapter() },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Auto-advance to next chapter", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = autoNextChapter, onCheckedChange = { onToggleAutoNextChapter() })
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().clickable { onToggleAutoResumeOnFocus() },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Resume automatically on window focus", style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = autoResumeOnFocus, onCheckedChange = { onToggleAutoResumeOnFocus() })
                     }
                 }
 

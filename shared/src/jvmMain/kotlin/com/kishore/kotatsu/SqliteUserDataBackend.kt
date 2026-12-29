@@ -173,6 +173,22 @@ internal class SqliteUserDataBackend(
                     """.trimIndent()
                 )
                 st.execute("CREATE INDEX IF NOT EXISTS idx_cbz_sha_value ON cbz_sha_index(sha256)")
+                st.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS reading_activity (
+                        session_id TEXT PRIMARY KEY,
+                        manga_id INTEGER NOT NULL,
+                        manga_title TEXT NOT NULL,
+                        day_key INTEGER NOT NULL,
+                        started_at_ms INTEGER NOT NULL,
+                        duration_ms INTEGER NOT NULL,
+                        pages_read INTEGER NOT NULL,
+                        chapters_completed INTEGER NOT NULL DEFAULT 0,
+                        manga_completed INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+                st.execute("CREATE INDEX IF NOT EXISTS idx_reading_activity_day ON reading_activity(day_key)")
             }
         }
     }
@@ -754,6 +770,70 @@ internal class SqliteUserDataBackend(
                 ps.addBatch()
             }
             ps.executeBatch()
+        }
+    }
+
+    fun upsertReadingActivity(record: com.kishore.kotatsu.companion.core.ReadingActivityRecord) {
+        withConnection { conn ->
+            conn.prepareStatement(
+                """
+                INSERT OR REPLACE INTO reading_activity(
+                    session_id, manga_id, manga_title, day_key, started_at_ms,
+                    duration_ms, pages_read, chapters_completed, manga_completed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent()
+            ).use { ps ->
+                ps.setString(1, record.sessionId)
+                ps.setLong(2, record.mangaId)
+                ps.setString(3, record.mangaTitle)
+                ps.setInt(4, record.dayKey)
+                ps.setLong(5, record.startedAtMs)
+                ps.setLong(6, record.durationMs)
+                ps.setInt(7, record.pagesRead)
+                ps.setInt(8, record.chaptersCompleted)
+                ps.setInt(9, record.mangaCompleted)
+                ps.executeUpdate()
+            }
+        }
+    }
+
+    fun loadAllReadingActivity(): List<com.kishore.kotatsu.companion.core.ReadingActivityRecord> {
+        return withConnection { conn ->
+            val out = ArrayList<com.kishore.kotatsu.companion.core.ReadingActivityRecord>()
+            conn.createStatement().use { st ->
+                st.executeQuery(
+                    """
+                    SELECT session_id, manga_id, manga_title, day_key, started_at_ms,
+                           duration_ms, pages_read, chapters_completed, manga_completed
+                    FROM reading_activity ORDER BY started_at_ms DESC
+                    """.trimIndent()
+                ).use { rs ->
+                    while (rs.next()) {
+                        out.add(
+                            com.kishore.kotatsu.companion.core.ReadingActivityRecord(
+                                sessionId = rs.getString(1),
+                                mangaId = rs.getLong(2),
+                                mangaTitle = rs.getString(3),
+                                dayKey = rs.getInt(4),
+                                startedAtMs = rs.getLong(5),
+                                durationMs = rs.getLong(6),
+                                pagesRead = rs.getInt(7),
+                                chaptersCompleted = rs.getInt(8),
+                                mangaCompleted = rs.getInt(9)
+                            )
+                        )
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    fun clearReadingActivity() {
+        withConnection { conn ->
+            conn.createStatement().use { st ->
+                st.execute("DELETE FROM reading_activity")
+            }
         }
     }
 }

@@ -1266,7 +1266,7 @@ class SharedLogicDesktopTest {
                     flareSolverrUrl = "http://127.0.0.1:$port/v1"
                 )
             )
-            val svc = MangaService()
+            val svc = MangaService(allowPrivateLanForTesting = true)
             val req = okhttp3.Request.Builder()
                 .url("http://127.0.0.1:$port/protected")
                 .get()
@@ -1736,6 +1736,322 @@ class SharedLogicDesktopTest {
             trServer.stop()
             companion.stop()
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun companionServer_remoteAiColorize_translate_jobStatus_andCancelWorkOverTls() {
+        val tempDir = Files.createTempDirectory("kotatsu_test_remote_ai").toFile()
+        val store = UserDataStore(appDir = tempDir)
+        val dm = ChapterDownloadManager(MangaService(), store)
+        val aiHandler = object : PcAiOffloadHandler {
+            override fun capabilities() = com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto(
+                pcName = "Test-Win-PC",
+                colorizationReady = true,
+                installedColorModels = listOf("manga_light_v6_gan"),
+                activeColorModelId = "manga_light_v6_gan",
+                translationReady = true,
+                installedTranslationModels = listOf("det_rtdetr_v2", "ocr_manga_ja", "mt_ja_en"),
+                directMlAvailable = false,
+                gpuName = "CPU"
+            )
+
+            override suspend fun colorizePage(req: com.kishore.kotatsu.companion.core.PcColorizePageRequest): com.kishore.kotatsu.companion.core.PcColorizePageResponse {
+                return com.kishore.kotatsu.companion.core.PcColorizePageResponse(
+                    success = true,
+                    modelUsed = "manga_light_v6_gan",
+                    executionProvider = "CPUExecutionProvider",
+                    processingMs = 15L,
+                    imageWidth = 1,
+                    imageHeight = 1,
+                    colorizedImageBase64 = req.imageBase64
+                )
+            }
+
+            override suspend fun translatePage(req: com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest): com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse {
+                return com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse(
+                    success = true,
+                    detectedLanguage = "ja",
+                    imageWidth = 1,
+                    imageHeight = 1,
+                    providerName = "opus_mt_ja_en",
+                    executionProvider = "CPUExecutionProvider",
+                    processingMs = 12L
+                )
+            }
+
+            override suspend fun translateText(sourceLang: String, targetLang: String, items: List<Pair<Int, String>>) = null
+        }
+        val companion = WindowsCompanionServer(store, dm, pcAiHandler = aiHandler)
+        try {
+            companion.start(preferredPort = 0)
+            val ui = companion.uiState.value
+            val parsedQr = com.kishore.kotatsu.companion.core.CompanionPairingPayload.fromQrUri(ui.pairingQrUri)!!
+            val trustManager = object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {
+                    val certSha = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(chain[0].encoded)
+                        .joinToString("") { "%02x".format(it) }
+                    if (!certSha.equals(ui.certFingerprint, ignoreCase = true)) {
+                        throw java.security.cert.CertificateException("Fingerprint mismatch")
+                    }
+                }
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+            }
+            val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(trustManager), java.security.SecureRandom())
+            }
+            val client = okhttp3.OkHttpClient.Builder()
+                .sslSocketFactory(sslCtx.socketFactory, trustManager)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+            val base = "https://127.0.0.1:${ui.port}"
+            val jsonFmt = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+            val jsonMedia = okhttp3.MediaType.Companion.let { with(it) { "application/json; charset=utf-8".toMediaType() } }
+
+            // Unauthenticated AI endpoints -> 401
+            listOf(
+                client.newCall(okhttp3.Request.Builder().url("$base/api/v1/ai/jobs").get().build()),
+                client.newCall(okhttp3.Request.Builder().url("$base/api/v1/ai/capabilities").get().build()),
+                client.newCall(
+                    okhttp3.Request.Builder().url("$base/api/v1/ai/colorize/page")
+                        .post(okhttp3.RequestBody.create(jsonMedia, "{}")).build()
+                ),
+                client.newCall(
+                    okhttp3.Request.Builder().url("$base/api/v1/translate/page")
+                        .post(okhttp3.RequestBody.create(jsonMedia, "{}")).build()
+                )
+            ).forEach { call ->
+                call.execute().use { r -> assertEquals(401, r.code) }
+            }
+
+            // Pair
+            val pairReq = com.kishore.kotatsu.companion.core.PairExchangeRequest(
+                code = parsedQr.code,
+                deviceId = "android-ai-test",
+                deviceName = "Android AI Test"
+            )
+            val pairResp = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(), pairReq)))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PairExchangeResponse.serializer(), r.body.string())
+            }
+            val tok = pairResp.deviceToken
+
+            // Single-use pairing code cannot be replayed (403)
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(), pairReq)))
+                    .build()
+            ).execute().use { r -> assertEquals(403, r.code) }
+
+            // Capabilities
+            val caps = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/ai/capabilities")
+                    .header("Authorization", "Bearer $tok").get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto.serializer(), r.body.string())
+            }
+            assertTrue(caps.colorizationReady)
+            assertTrue(caps.translationReady)
+
+            // Reject invalid MIME image payload ("AAAA") -> 400
+            val badColReq = com.kishore.kotatsu.companion.core.PcColorizePageRequest(
+                mangaId = 1L, chapterId = 2L, pageIndex = 0, imageBase64 = "AAAA", jobId = "job_bad"
+            )
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/ai/colorize/page")
+                    .header("Authorization", "Bearer $tok")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.PcColorizePageRequest.serializer(), badColReq)))
+                    .build()
+            ).execute().use { r -> assertEquals(400, r.code) }
+
+            // Reject oversized AI request (> 24 MB) -> 413 (or immediate server connection close mid-upload)
+            val hugeBody = "{\"dummy\":\"" + "x".repeat(25 * 1024 * 1024) + "\"}"
+            val hugeOutcome = runCatching {
+                client.newCall(
+                    okhttp3.Request.Builder().url("$base/api/v1/ai/colorize/page")
+                        .header("Authorization", "Bearer $tok")
+                        .post(okhttp3.RequestBody.create(jsonMedia, hugeBody))
+                        .build()
+                ).execute().use { it.code }
+            }
+            if (hugeOutcome.isSuccess) {
+                assertEquals(413, hugeOutcome.getOrThrow())
+            } else {
+                assertTrue(hugeOutcome.exceptionOrNull() is java.io.IOException)
+            }
+
+            // Valid 1x1 PNG
+            val validPngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+            // Remote colorize with tracked jobId
+            val colReq = com.kishore.kotatsu.companion.core.PcColorizePageRequest(
+                mangaId = 1L, chapterId = 2L, pageIndex = 0, imageBase64 = validPngB64, jobId = "job_col_1"
+            )
+            val colResp = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/ai/colorize/page")
+                    .header("Authorization", "Bearer $tok")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.PcColorizePageRequest.serializer(), colReq)))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PcColorizePageResponse.serializer(), r.body.string())
+            }
+            assertTrue(colResp.success)
+            assertEquals("CPUExecutionProvider", colResp.executionProvider)
+
+            // Remote translate with tracked jobId
+            val trReq = com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest(
+                mangaId = 1L, chapterId = 2L, pageIndex = 0, pageSha256 = "0".repeat(64), imageBase64 = validPngB64, imageWidth = 1, imageHeight = 1, jobId = "job_tr_1"
+            )
+            val trResp = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/translate/page")
+                    .header("Authorization", "Bearer $tok")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest.serializer(), trReq)))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse.serializer(), r.body.string())
+            }
+            assertTrue(trResp.success)
+            assertEquals("CPUExecutionProvider", trResp.executionProvider)
+
+            // Poll job status
+            val jobStatus = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/ai/jobs/job_tr_1")
+                    .header("Authorization", "Bearer $tok").get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto.serializer(), r.body.string())
+            }
+            assertEquals("COMPLETED", jobStatus.state)
+            assertEquals("CPUExecutionProvider", jobStatus.executionProvider)
+
+            // Concurrent AI requests burst (bounded pool + clean completion without crashes)
+            val burstPool = java.util.concurrent.Executors.newFixedThreadPool(6)
+            try {
+                val latch = java.util.concurrent.CountDownLatch(6)
+                val burstResults = (1..6).map { idx ->
+                    burstPool.submit<Int> {
+                        latch.countDown()
+                        latch.await()
+                        val reqItem = com.kishore.kotatsu.companion.core.PcColorizePageRequest(
+                            mangaId = 1L, chapterId = 2L, pageIndex = idx, imageBase64 = validPngB64, jobId = "job_burst_$idx"
+                        )
+                        client.newCall(
+                            okhttp3.Request.Builder().url("$base/api/v1/ai/colorize/page")
+                                .header("Authorization", "Bearer $tok")
+                                .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.PcColorizePageRequest.serializer(), reqItem)))
+                                .build()
+                        ).execute().use { it.code }
+                    }
+                }
+                burstResults.forEach { fut ->
+                    val code = fut.get(30, java.util.concurrent.TimeUnit.SECONDS)
+                    assertTrue(code == 200 || code == 429 || code == 503, "Unexpected concurrent AI status: $code")
+                }
+            } finally {
+                burstPool.shutdownNow()
+            }
+
+            // Revoked device token is immediately rejected (401)
+            store.revokePairedDevice("android-ai-test")
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/ai/capabilities")
+                    .header("Authorization", "Bearer $tok").get().build()
+            ).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+        } finally {
+            companion.stop()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mangaServiceHttpClient_blocksSsrfAndBackupRedactsTokensAndRecordsReadingStats() = kotlinx.coroutines.runBlocking {
+        val svc = MangaService()
+        kotlin.test.assertFailsWith<SecurityException> {
+            svc.httpClient.newCall(okhttp3.Request.Builder().url("http://127.0.0.1:8080/internal").build()).execute().close()
+        }
+
+        val dir = Files.createTempDirectory("desktop_sec_stats_test").toFile()
+        try {
+            val store = UserDataStore(dir)
+            store.updateSettings(
+                store.getSettings().copy(
+                    anilistAccessToken = "secret-ani-tok",
+                    shikimoriAccessToken = "secret-shiki-tok",
+                    translationOnlineApiKey = "sk-secret-key"
+                )
+            )
+            val backupFile = File(dir, "backup.json")
+            store.exportBackupTo(backupFile)
+            val backupText = backupFile.readText(Charsets.UTF_8)
+            assertFalse(backupText.contains("secret-ani-tok"), "Plain backup must scrub AniList token")
+            assertFalse(backupText.contains("secret-shiki-tok"), "Plain backup must scrub Shikimori token")
+            assertFalse(backupText.contains("sk-secret-key"), "Plain backup must scrub API key")
+            assertEquals("secret-ani-tok", store.getSettings().anilistAccessToken)
+
+            // Reading activity SQLite round-trip
+            store.recordReadingActivity(
+                com.kishore.kotatsu.companion.core.ReadingActivityRecord(
+                    sessionId = "sess_1",
+                    mangaId = 42L,
+                    mangaTitle = "Test Series",
+                    dayKey = 20261229,
+                    startedAtMs = 1000L,
+                    durationMs = 120_000L,
+                    pagesRead = 14,
+                    chaptersCompleted = 1,
+                    mangaCompleted = 0
+                )
+            )
+            val loaded = store.getAllReadingActivity()
+            assertEquals(1, loaded.size)
+            assertEquals(14, loaded.first().pagesRead)
+            store.clearReadingActivity()
+            assertEquals(0, store.getAllReadingActivity().size)
+
+            // CBZ processed chapter export test
+            val trSvc = com.kishore.kotatsu.ai.translation.DesktopTranslationService(
+                cacheRootDir = File(dir, "tcache")
+            )
+            val p1 = File(dir, "p1.png").apply { writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)) }
+            p1.writeBytes(ByteArray(200) { i -> i.toByte() })
+            val outCbz = File(dir, "ch_export.cbz")
+            val exRes = trSvc.exportProcessedChapterAsCbz(
+                mangaTitle = "Demo Series",
+                chapterTitle = "Ch. 1",
+                chapterNumber = 1f,
+                sourceName = "MangaTown",
+                pages = listOf(
+                    "k0" to suspend { byteArrayOf(1, 2, 3, 4) },
+                    "k1" to suspend { byteArrayOf(5, 6, 7, 8) }
+                ),
+                targetCbzFile = outCbz,
+                modeLabel = "Translated + Colorized"
+            ) { key -> if (key == "k0") p1 else null }
+            assertTrue(exRes.isSuccess)
+            assertEquals(1, exRes.getOrThrow().second)
+            val entries = mutableListOf<String>()
+            java.util.zip.ZipInputStream(outCbz.inputStream()).use { zis ->
+                while (true) {
+                    val e = zis.nextEntry ?: break
+                    entries.add(e.name)
+                }
+            }
+            assertTrue("ComicInfo.xml" in entries)
+            assertTrue("0001.png" in entries)
+            assertTrue("0002.jpg" in entries)
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

@@ -31,6 +31,7 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":companionCore"))
     implementation(project(":android:core:common"))
     implementation(project(":android:core:design"))
     implementation(project(":android:core:database"))
