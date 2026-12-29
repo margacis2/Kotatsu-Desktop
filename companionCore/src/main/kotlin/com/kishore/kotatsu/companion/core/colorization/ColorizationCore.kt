@@ -98,8 +98,23 @@ data class SharedModelSpec(
     val abFaintThreshold: Float = 0f,
     val modelSubdir: String = "",
     val primaryFileSizeBytes: Long = 0L,
-    val auxiliaryFiles: List<SharedModelComponentFile> = emptyList()
+    val auxiliaryFiles: List<SharedModelComponentFile> = emptyList(),
+    val supportedAbis: List<String> = listOf("arm64-v8a", "armeabi-v7a", "amd64", "x86_64", "aarch64"),
+    val supportedRuntime: String = "ONNX Runtime >= 1.16",
+    val precisionLabel: String = if (formatLabel.contains("INT8", true)) "INT8" else if (formatLabel.contains("FP16", true)) "FP16" else "FP32"
 ) {
+    fun estimatedMemoryMb(): Int {
+        val fileMb = (expectedSizeBytes / (1024L * 1024L)).toInt().coerceAtLeast(16)
+        return when (id) {
+            "sana_manga_coloring_int8" -> 3200
+            "ddcolor_artistic_large_512", "ddcolor_paper_large_512" -> 1150
+            "colorunet_manga_61m_ref" -> 720
+            "manga_light_colorizer_v6", "manga_light_colorizer_v6_sam" -> 640
+            "mini_unet_mobilenet_v3" -> 180
+            else -> (fileMb * 3 + 180).coerceAtLeast(256)
+        }
+    }
+
     fun allFiles(): List<SharedModelComponentFile> {
         val primary = SharedModelComponentFile(
             downloadUrl = downloadUrl,

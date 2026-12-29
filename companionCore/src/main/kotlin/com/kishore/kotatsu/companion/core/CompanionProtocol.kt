@@ -249,7 +249,12 @@ data class PcAiCapabilitiesDto(
     val installedPanelModels: List<String> = emptyList(),
     val activePanelModelId: String = "",
     val installedEnhancementModels: List<String> = emptyList(),
-    val activeEnhancementModelId: String = ""
+    val activeEnhancementModelId: String = "",
+    val capabilityProfile: String = "BALANCED",
+    val availableRamMb: Long = 0L,
+    val availableStorageMb: Long = 0L,
+    val detectedBackends: List<String> = emptyList(),
+    val cudaAvailable: Boolean = false
 )
 
 @Serializable

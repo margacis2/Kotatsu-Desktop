@@ -60,7 +60,8 @@ class CompanionQrAndThemeUnitTest {
             secondaryColorHex = 0xFF90CAF9,
             backgroundColorHex = 0xFF0B132B,
             surfaceColorHex = 0xFF111A36,
-            cardColorHex = 0xFF1C2541
+            cardColorHex = 0xFF1C2541,
+            updatedAt = 1_700_000_000_000L
         )
         val encoded = Json.encodeToString(dto)
         val decoded = Json.decodeFromString<CompanionThemeDto>(encoded)

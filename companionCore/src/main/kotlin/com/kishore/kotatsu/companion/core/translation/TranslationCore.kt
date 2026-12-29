@@ -56,8 +56,14 @@ data class SharedTranslationModelSpec(
     val padTokenId: Long = 0L,
     val decoderStartTokenId: Long = 0L,
     val eosTokenId: Long = 0L,
-    val inputSize: Int = 640
-)
+    val inputSize: Int = 640,
+    val supportedAbis: List<String> = listOf("arm64-v8a", "armeabi-v7a", "amd64", "x86_64", "aarch64"),
+    val supportedRuntime: String = "ONNX Runtime >= 1.16",
+    val precisionLabel: String = if (formatLabel.contains("INT8", true)) "INT8" else if (formatLabel.contains("FP16", true)) "FP16" else "FP32"
+) {
+    fun estimatedMemoryMb(): Int =
+        ((expectedSizeBytes / (1024L * 1024L)) * 2 + 160L).toInt().coerceAtLeast(180)
+}
 
 @Serializable
 data class PcTranslateCapabilitiesDto(
