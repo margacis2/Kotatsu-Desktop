@@ -389,7 +389,8 @@ data class AppSettings(
     val shikimoriAccessToken: String = "",
     val shikimoriRefreshToken: String = "",
     val shikimoriExpiresAt: Long = 0L,
-    val shikimoriUsername: String = ""
+    val shikimoriUsername: String = "",
+    val capabilityProfileOverride: String = "AUTO"
 )
 
 @Serializable

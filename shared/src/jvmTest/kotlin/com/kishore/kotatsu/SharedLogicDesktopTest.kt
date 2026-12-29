@@ -2054,4 +2054,121 @@ class SharedLogicDesktopTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun windowsHardwareDetectionAndArtifactSync_enforceAuthSha256AndNewerWins() {
+        val snap = DesktopHardwareMonitor.sampleSnapshotBlocking(preferGpu = true)
+        assertTrue(snap.cpuCores >= 1)
+        assertTrue(snap.totalRamMb > 0L)
+        val uCaps = DesktopHardwareMonitor.toUniversalCapabilities(true, snap)
+        val autoPlan = DesktopHardwareMonitor.buildExecutionPlan("AUTO", true, 576)
+        val lowPlan = DesktopHardwareMonitor.buildExecutionPlan("LOW_RESOURCE", true, 576)
+        assertEquals(com.kishore.kotatsu.companion.core.CapabilityProfile.LOW_RESOURCE, lowPlan.effectiveProfile)
+        assertTrue(com.kishore.kotatsu.companion.core.AiBackendType.CPU in autoPlan.preferredBackendOrder)
+        assertTrue(lowPlan.aiColorLongSide <= 384)
+        assertTrue(uCaps.cpuThreads >= 1)
+
+        val tempDir = Files.createTempDirectory("kotatsu_test_artifacts").toFile()
+        val store = UserDataStore(appDir = tempDir)
+        val dm = ChapterDownloadManager(MangaService(), store)
+        val companion = WindowsCompanionServer(store, dm)
+        companion.start(0)
+        try {
+            val ui = companion.uiState.value
+            val parsedQr = com.kishore.kotatsu.companion.core.CompanionPairingPayload.fromQrUri(ui.pairingQrUri)!!
+            val sslCtx = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedSslContext(ui.certFingerprint)
+            val tm = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedTrustManager(ui.certFingerprint)
+            val client = okhttp3.OkHttpClient.Builder()
+                .sslSocketFactory(sslCtx.socketFactory, tm)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+            val base = "https://127.0.0.1:${ui.port}"
+            val jsonFmt = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+            val jsonMedia = okhttp3.MediaType.Companion.let { with(it) { "application/json; charset=utf-8".toMediaType() } }
+
+            // Unauthenticated artifact manifest rejected (401)
+            client.newCall(okhttp3.Request.Builder().url("$base/api/v1/artifacts/manifest").get().build()).execute().use { r ->
+                assertEquals(401, r.code)
+            }
+
+            // Pair
+            val pairReq = com.kishore.kotatsu.companion.core.PairExchangeRequest(
+                code = parsedQr.code, deviceId = "android-art-test", deviceName = "Art Phone"
+            )
+            val tok = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(), pairReq)))
+                    .build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PairExchangeResponse.serializer(), r.body.string()).deviceToken
+            }
+
+            // Build valid PNG bytes
+            val pngBytes = ByteArrayOutputStream().use { baos ->
+                val bi = BufferedImage(48, 64, BufferedImage.TYPE_INT_RGB).apply {
+                    val g = createGraphics(); g.color = Color.WHITE; g.fillRect(0, 0, 48, 64); g.dispose()
+                }
+                ImageIO.write(bi, "png", baos)
+                baos.toByteArray()
+            }
+            val sha = java.security.MessageDigest.getInstance("SHA-256").digest(pngBytes).joinToString("") { "%02x".format(it) }
+            val artId = com.kishore.kotatsu.companion.core.ProcessedArtifactSyncPlanner.buildStableArtifactId(
+                "series_9", 101L, 0, "origsha", com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR, "en"
+            )
+            val desc = com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto(
+                artifactId = artId, seriesKey = "series_9", mangaId = 9L, chapterId = 101L, pageIndex = 0,
+                pageContentSha256 = "origsha", variant = com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR,
+                targetLanguage = "en", modelId = "mini_unet_mobilenet_v3", artifactSha256 = sha,
+                sizeBytes = pngBytes.size.toLong(), updatedAt = 5000L, sourceDeviceId = "android-art-test"
+            )
+
+            // Valid upload succeeds
+            val bodyNew = """{"descriptor":${jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto.serializer(), desc)},"imageBase64":"${java.util.Base64.getEncoder().encodeToString(pngBytes)}"}"""
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/artifacts/upload")
+                    .header("Authorization", "Bearer $tok")
+                    .post(okhttp3.RequestBody.create(jsonMedia, bodyNew)).build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val upResp = jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.ArtifactUploadResponseDto.serializer(), r.body.string())
+                assertTrue(upResp.accepted)
+                assertFalse(upResp.skippedAsStaleOrDuplicate)
+            }
+
+            // Older timestamp rejected/skipped without overwriting newer valid artifact
+            val olderDesc = desc.copy(updatedAt = 2000L)
+            val bodyOld = """{"descriptor":${jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto.serializer(), olderDesc)},"imageBase64":"${java.util.Base64.getEncoder().encodeToString(pngBytes)}"}"""
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/artifacts/upload")
+                    .header("Authorization", "Bearer $tok")
+                    .post(okhttp3.RequestBody.create(jsonMedia, bodyOld)).build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val upResp = jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.ArtifactUploadResponseDto.serializer(), r.body.string())
+                assertTrue(upResp.skippedAsStaleOrDuplicate)
+            }
+
+            // Download returns exact SHA-256 matching PNG bytes
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/artifacts/download?artifactId=$artId")
+                    .header("Authorization", "Bearer $tok").get().build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val got = r.body.bytes()
+                assertTrue(got.contentEquals(pngBytes))
+            }
+
+            // Path traversal ID is rejected
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/artifacts/download?artifactId=../secret")
+                    .header("Authorization", "Bearer $tok").get().build()
+            ).execute().use { r ->
+                assertEquals(400, r.code)
+            }
+        } finally {
+            companion.stop()
+            tempDir.deleteRecursively()
+        }
+    }
 }

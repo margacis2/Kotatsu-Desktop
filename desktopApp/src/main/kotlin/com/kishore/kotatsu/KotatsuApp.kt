@@ -289,6 +289,8 @@ fun KotatsuApp(
                     append(hw.gpuName.ifBlank { if (s.colorizationPreferGpu) "Windows DirectML / CPU" else "Windows CPU" })
                     if (hw.gpuVramMb > 0L) append(" (${"%.1f".format(hw.gpuVramMb / 1024.0)} GB VRAM)")
                 }
+                val caps = DesktopHardwareMonitor.toUniversalCapabilities(s.colorizationPreferGpu, hw)
+                val plan = DesktopHardwareMonitor.buildExecutionPlan(s.capabilityProfileOverride, s.colorizationPreferGpu, s.colorizationLongSide)
                 return PcAiCapabilitiesDto(
                     pcName = userStore.ensureCompanionDeviceIdentity().second,
                     colorizationReady = installedColor.isNotEmpty(),
@@ -313,7 +315,12 @@ fun KotatsuApp(
                     installedPanelModels = installedPanels,
                     activePanelModelId = s.selectedPanelModel,
                     installedEnhancementModels = installedEnhance,
-                    activeEnhancementModelId = s.enhancementModelId
+                    activeEnhancementModelId = s.enhancementModelId,
+                    capabilityProfile = plan.effectiveProfile.name,
+                    availableRamMb = caps.availableRamMb,
+                    availableStorageMb = hw.availableStorageMb,
+                    detectedBackends = caps.detectedBackends().map { it.name },
+                    cudaAvailable = caps.cudaSupported
                 )
             }
 
@@ -363,6 +370,20 @@ fun KotatsuApp(
                         errorMessage = err.message ?: "PC AI colorization failed"
                     )
                 }
+                registerArtifact(
+                    mangaId = req.mangaId,
+                    chapterId = req.chapterId,
+                    pageIndex = req.pageIndex,
+                    pageSha = req.pageSha256,
+                    variant = if (req.sourceVariant == ColorizationService.SOURCE_TRANSLATED) {
+                        com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR
+                    } else {
+                        com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.ORIGINAL_COLOR
+                    },
+                    targetLang = s.translationTargetLanguage,
+                    modelId = requestedModel,
+                    file = res.outputFile
+                )
                 return@withLock PcColorizePageResponse(
                     success = true,
                     modelUsed = requestedModel,
@@ -380,6 +401,7 @@ fun KotatsuApp(
                 val cfg = DesktopTranslationSettings(
                     mode = runCatching { DesktopTranslationMode.valueOf(s.translationMode) }.getOrDefault(DesktopTranslationMode.HYBRID),
                     sourceLanguageHint = req.sourceLanguageHint,
+                    targetLanguage = req.targetLanguage.ifBlank { s.translationTargetLanguage },
                     detectorModelId = s.translationDetectorModelId,
                     jaOcrModelId = s.translationJaOcrModelId,
                     koOcrModelId = s.translationKoOcrModelId,
@@ -399,6 +421,16 @@ fun KotatsuApp(
                 ImageSecurityValidator.validateImageBytes(imgBytes)
                 val key = "pc_${req.mangaId}_${req.chapterId}_${req.pageIndex}_${req.pageSha256.take(12)}"
                 val tr = translationService.translatePageBytes(key, imgBytes, cfg).getOrThrow()
+                registerArtifact(
+                    mangaId = req.mangaId,
+                    chapterId = req.chapterId,
+                    pageIndex = req.pageIndex,
+                    pageSha = req.pageSha256,
+                    variant = com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
+                    targetLang = cfg.targetLanguage,
+                    modelId = tr.meta.translationProviderId,
+                    file = tr.translatedFile
+                )
                 return@withLock PcTranslatePageResponse(
                     success = true,
                     detectedLanguage = tr.meta.detectedLanguage,
@@ -425,6 +457,86 @@ fun KotatsuApp(
                     providerName = tr.meta.translationProviderId,
                     processingMs = tr.meta.processingMs,
                     executionProvider = "CPUExecutionProvider"
+                )
+            }
+
+            private val artifactFilesById = java.util.concurrent.ConcurrentHashMap<String, Pair<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto, File>>()
+
+            private fun registerArtifact(
+                mangaId: Long,
+                chapterId: Long,
+                pageIndex: Int,
+                pageSha: String,
+                variant: com.kishore.kotatsu.companion.core.ProcessedArtifactVariant,
+                targetLang: String,
+                modelId: String,
+                file: File
+            ) {
+                if (!file.exists() || file.length() <= 128L) return
+                val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
+                val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                val seriesKey = "manga_$mangaId"
+                val id = com.kishore.kotatsu.companion.core.ProcessedArtifactSyncPlanner.buildStableArtifactId(
+                    seriesKey = seriesKey,
+                    chapterId = chapterId,
+                    pageIndex = pageIndex,
+                    pageContentSha256 = pageSha,
+                    variant = variant,
+                    targetLanguage = targetLang
+                )
+                val desc = com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto(
+                    artifactId = id,
+                    seriesKey = seriesKey,
+                    mangaId = mangaId,
+                    chapterId = chapterId,
+                    pageIndex = pageIndex,
+                    pageContentSha256 = pageSha,
+                    variant = variant,
+                    targetLanguage = targetLang,
+                    modelId = modelId,
+                    artifactSha256 = sha,
+                    sizeBytes = bytes.size.toLong(),
+                    updatedAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    sourceDeviceId = userStore.ensureCompanionDeviceIdentity().first
+                )
+                artifactFilesById[id] = desc to file
+            }
+
+            override fun listProcessedArtifacts(chapterIdFilter: Long?): List<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto> =
+                artifactFilesById.values
+                    .map { it.first }
+                    .filter { chapterIdFilter == null || it.chapterId == chapterIdFilter }
+
+            override fun readProcessedArtifactBytes(artifactId: String): ByteArray? =
+                artifactFilesById[artifactId]?.second?.takeIf { it.exists() && it.length() > 128L }?.readBytes()
+
+            override fun saveIncomingProcessedArtifact(
+                descriptor: com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto,
+                imageBytes: ByteArray
+            ): com.kishore.kotatsu.companion.core.ArtifactUploadResponseDto {
+                val existing = artifactFilesById[descriptor.artifactId]?.first
+                if (existing != null && existing.updatedAt >= descriptor.updatedAt) {
+                    return com.kishore.kotatsu.companion.core.ArtifactUploadResponseDto(
+                        accepted = true,
+                        artifactId = descriptor.artifactId,
+                        skippedAsStaleOrDuplicate = true,
+                        message = "Preserved newer PC artifact"
+                    )
+                }
+                val dir = File(userStore.getAppDir(), "companion_artifacts").apply { mkdirs() }
+                val dest = File(dir, "${descriptor.artifactId}.png")
+                val tmp = File(dir, "${descriptor.artifactId}.png.tmp")
+                tmp.writeBytes(imageBytes)
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                artifactFilesById[descriptor.artifactId] = descriptor to dest
+                return com.kishore.kotatsu.companion.core.ArtifactUploadResponseDto(
+                    accepted = true,
+                    artifactId = descriptor.artifactId,
+                    replacedOlder = existing != null
                 )
             }
 

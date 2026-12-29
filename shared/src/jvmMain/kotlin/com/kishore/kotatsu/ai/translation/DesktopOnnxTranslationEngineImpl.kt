@@ -824,11 +824,19 @@ class OnnxTranslationEngineImpl : DesktopTranslationEngine {
 
     private fun createSessionWithCpuFallback(modelPath: String, threads: Int, preferDml: Boolean): OrtSession {
         val env = OrtEnvironment.getEnvironment()
-        val opts = createOpts(threads, preferDml)
+        val tryDml = preferDml && !com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
+            modelPath,
+            com.kishore.kotatsu.companion.core.AiBackendType.DIRECTML
+        )
+        val opts = createOpts(threads, tryDml)
         return try {
             env.createSession(modelPath, opts)
         } catch (t: Throwable) {
-            if (!preferDml) throw t
+            if (!tryDml) throw t
+            com.kishore.kotatsu.companion.core.BackendFailureTracker.recordFailure(
+                modelPath,
+                com.kishore.kotatsu.companion.core.AiBackendType.DIRECTML
+            )
             runCatching { opts.close() }
             val cpuOpts = createOpts(threads, preferDml = false)
             try {

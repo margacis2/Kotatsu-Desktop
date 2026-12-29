@@ -66,18 +66,20 @@ object OnnxRuntimeLoader {
     )
     val runtimeStatus = _runtimeStatus.asStateFlow()
 
+    fun queryAvailableProviders(): List<String> {
+        val bridge = sharedBridgeLoader ?: return emptyList()
+        return runCatching {
+            val envCls = bridge.loadClass("ai.onnxruntime.OrtEnvironment")
+            val avail = envCls.getMethod("getAvailableProviders").invoke(null) as? Iterable<*>
+            avail?.map { it?.toString().orEmpty() }?.filter { it.isNotBlank() }.orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
     fun isDirectMlSupported(): Boolean {
         if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) return false
-        val bridge = sharedBridgeLoader
-        if (bridge != null) {
-            val providers = runCatching {
-                val envCls = bridge.loadClass("ai.onnxruntime.OrtEnvironment")
-                val avail = envCls.getMethod("getAvailableProviders").invoke(null) as? Iterable<*>
-                avail?.map { it?.toString().orEmpty() }.orEmpty()
-            }.getOrDefault(emptyList())
-            if (providers.any { it.contains("DIRECT_ML", ignoreCase = true) || it.contains("DML", ignoreCase = true) }) {
-                return true
-            }
+        val providers = queryAvailableProviders()
+        if (providers.any { it.contains("DIRECT_ML", ignoreCase = true) || it.contains("DML", ignoreCase = true) }) {
+            return true
         }
         return jarFile.exists() && jarFile.name.contains("-dml")
     }

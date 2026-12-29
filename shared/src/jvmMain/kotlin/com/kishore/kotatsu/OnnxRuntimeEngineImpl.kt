@@ -90,27 +90,41 @@ class OnnxRuntimeEngineImpl : PanelDetectorEngine {
         if (existing != null && activeModelPath == path) return existing
 
         closeSession()
-        val dmlOpts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(2)
-            setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
-            runCatching { setCPUArenaAllocator(false) }
-            val ok = runCatching {
-                val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
-                    "addExecutionProvider",
-                    String::class.java,
-                    Map::class.java
+        val tryDml = !com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
+            path,
+            com.kishore.kotatsu.companion.core.AiBackendType.DIRECTML
+        )
+        val created = if (tryDml) {
+            val dmlOpts = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(2)
+                setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                runCatching { setCPUArenaAllocator(false) }
+                val ok = runCatching {
+                    val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
+                        "addExecutionProvider",
+                        String::class.java,
+                        Map::class.java
+                    )
+                    m.isAccessible = true
+                    m.invoke(this, "DML", mapOf("device_id" to "0"))
+                }.isSuccess || runCatching {
+                    javaClass.getMethod("addDirectML", Int::class.javaPrimitiveType).invoke(this, 0)
+                }.isSuccess
+                if (ok) runCatching { setMemoryPatternOptimization(false) }
+            }
+            try {
+                dmlOpts.use { environment.createSession(path, it) }
+            } catch (_: Throwable) {
+                com.kishore.kotatsu.companion.core.BackendFailureTracker.recordFailure(
+                    path,
+                    com.kishore.kotatsu.companion.core.AiBackendType.DIRECTML
                 )
-                m.isAccessible = true
-                m.invoke(this, "DML", mapOf("device_id" to "0"))
-            }.isSuccess || runCatching {
-                javaClass.getMethod("addDirectML", Int::class.javaPrimitiveType).invoke(this, 0)
-            }.isSuccess
-            if (ok) runCatching { setMemoryPatternOptimization(false) }
-        }
-
-        val created = try {
-            dmlOpts.use { environment.createSession(path, it) }
-        } catch (_: Throwable) {
+                OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(2)
+                    runCatching { setCPUArenaAllocator(false) }
+                }.use { environment.createSession(path, it) }
+            }
+        } else {
             OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(2)
                 runCatching { setCPUArenaAllocator(false) }

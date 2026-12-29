@@ -23,7 +23,7 @@ class OnnxEnhancementEngineImpl : EnhancementEngine {
     private var session: OrtSession? = null
     private var providerUsed: String = "CPUExecutionProvider"
 
-    private fun buildOptions(cpuThreads: Int, preferDirectMl: Boolean): Pair<OrtSession.SessionOptions, String> {
+    private fun buildOptions(cpuThreads: Int, gpuBackend: String?): Pair<OrtSession.SessionOptions, String> {
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(cpuThreads.coerceIn(1, 8))
             setInterOpNumThreads(1)
@@ -32,7 +32,17 @@ class OnnxEnhancementEngineImpl : EnhancementEngine {
             runCatching { setCPUArenaAllocator(false) }
         }
         var prov = "CPUExecutionProvider"
-        if (preferDirectMl) {
+        if (gpuBackend == "CUDA") {
+            val ok = runCatching {
+                val m = OrtSession.SessionOptions::class.java.getDeclaredMethod("addExecutionProvider", String::class.java, Map::class.java)
+                m.isAccessible = true
+                m.invoke(opts, "CUDA", mapOf("device_id" to "0"))
+            }.isSuccess || runCatching { opts.javaClass.getMethod("addCUDA", Int::class.javaPrimitiveType).invoke(opts, 0) }.isSuccess
+            if (ok) {
+                runCatching { opts.setMemoryPatternOptimization(false) }
+                prov = "CUDAExecutionProvider"
+            }
+        } else if (gpuBackend == "DML") {
             val viaEp = runCatching {
                 val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
                     "addExecutionProvider",
@@ -65,34 +75,37 @@ class OnnxEnhancementEngineImpl : EnhancementEngine {
         session = null
 
         val env = OrtEnvironment.getEnvironment()
-        val (opts, prov) = buildOptions(cpuThreads, preferDirectMl)
-        val created: OrtSession
-        var finalProv = prov
-        created = try {
-            env.createSession(path, opts)
-        } catch (t: Throwable) {
-            runCatching { opts.close() }
+        val avail = runCatching { OrtEnvironment.getAvailableProviders().map { it.name } }.getOrDefault(emptyList())
+        val chain = buildList<String?> {
             if (preferDirectMl) {
-                val (cpuOpts, cpuProv) = buildOptions(cpuThreads, false)
-                try {
-                    finalProv = cpuProv
-                    env.createSession(path, cpuOpts)
-                } finally {
-                    runCatching { cpuOpts.close() }
-                }
-            } else {
-                throw t
+                if (avail.any { it.contains("CUDA", true) }) add("CUDA")
+                add("DML")
             }
-        } finally {
-            runCatching { opts.close() }
+            add(null)
         }
+        var created: OrtSession? = null
+        var finalProv = "CPUExecutionProvider"
+        var lastErr: Throwable? = null
+        for (backend in chain) {
+            val (opts, prov) = buildOptions(cpuThreads, backend)
+            try {
+                created = env.createSession(path, opts)
+                finalProv = prov
+                break
+            } catch (t: Throwable) {
+                lastErr = t
+            } finally {
+                runCatching { opts.close() }
+            }
+        }
+        val ready = created ?: throw (lastErr ?: IllegalStateException("Failed to initialize enhancement model"))
 
         providerUsed = finalProv
-        session = created
+        session = ready
         cachedPath = path
         cachedThreads = cpuThreads
         cachedDirectMl = preferDirectMl
-        return created
+        return ready
     }
 
     override fun inspectModelSummary(modelFile: File): String {

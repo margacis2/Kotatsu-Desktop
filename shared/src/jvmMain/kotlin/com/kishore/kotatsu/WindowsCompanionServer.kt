@@ -112,6 +112,8 @@ class WindowsCompanionServer(
 
     private val shareCacheDir = File(userStore.getAppDir(), "companion_share_cache").apply { mkdirs() }
     private val uploadStagingDir = File(userStore.getAppDir(), "companion_uploads").apply { mkdirs() }
+    private val sharedArtifactsDir = File(userStore.getAppDir(), "companion_artifacts").apply { mkdirs() }
+    private val sharedArtifactIndex = ConcurrentHashMap<String, ProcessedArtifactDescriptorDto>()
 
     private var tlsIdentity: CompanionCrypto.TlsIdentity? = null
     private var currentPairingCode: String = ""
@@ -1252,6 +1254,122 @@ class WindowsCompanionServer(
                 sendJson(ex, 200, json.encodeToString(JsonObject.serializer(), payload))
             }.onFailure { err ->
                 sendJson(ex, 502, json.encodeToString(buildJsonObject { put("error", err.message ?: "PC translation error") }))
+            }
+        }
+
+        // 11. Universal Processed Manga Artifact Synchronization (Original+Color, Translated, Translated+Color)
+        srv.createContext("/api/v1/artifacts/manifest") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            if (!ex.requestMethod.equals("GET", ignoreCase = true)) {
+                sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                return@createContext
+            }
+            val query = parseQuery(ex.requestURI.rawQuery.orEmpty())
+            val chFilter = query["chapterId"]?.toLongOrNull()
+            val handlerItems = pcAiHandler?.listProcessedArtifacts(chFilter).orEmpty()
+            val storedItems = sharedArtifactIndex.values.filter { chFilter == null || it.chapterId == chFilter }
+            val merged = (handlerItems + storedItems)
+                .groupBy { "${it.seriesKey}|${it.chapterId}|${it.pageIndex}|${it.variant.name}|${it.targetLanguage}" }
+                .values
+                .map { it.maxBy { d -> d.updatedAt } }
+                .sortedWith(compareBy({ it.chapterId }, { it.pageIndex }))
+            val (_, pcName) = userStore.ensureCompanionDeviceIdentity()
+            val dto = ProcessedArtifactManifestDto(
+                deviceId = userStore.getSettings().companionDeviceId,
+                deviceName = pcName,
+                artifacts = merged
+            )
+            sendJson(ex, 200, json.encodeToString(dto))
+        }
+
+        srv.createContext("/api/v1/artifacts/download") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            if (!ex.requestMethod.equals("GET", ignoreCase = true)) {
+                sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                return@createContext
+            }
+            val artifactId = parseQuery(ex.requestURI.rawQuery.orEmpty())["artifactId"].orEmpty().trim()
+            if (artifactId.isBlank() || artifactId.length > 96 || !artifactId.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+                sendJson(ex, 400, """{"error":"Invalid artifact identifier"}""")
+                return@createContext
+            }
+            val bytes = pcAiHandler?.readProcessedArtifactBytes(artifactId)
+                ?: File(sharedArtifactsDir, "$artifactId.png").takeIf { it.exists() && it.length() > 128L }?.readBytes()
+            if (bytes == null) {
+                sendJson(ex, 404, """{"error":"Artifact not found"}""")
+                return@createContext
+            }
+            ex.responseHeaders.add("Content-Type", "image/png")
+            ex.responseHeaders.add("Content-Length", bytes.size.toString())
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+
+        srv.createContext("/api/v1/artifacts/upload") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                return@createContext
+            }
+            runCatching {
+                val reqBody = readBoundedBody(ex, 24 * 1024 * 1024) ?: return@createContext
+                val root = json.parseToJsonElement(reqBody).jsonObject
+                val desc = json.decodeFromJsonElement<ProcessedArtifactDescriptorDto>(root["descriptor"]!!)
+                val b64 = root["imageBase64"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val imgBytes = java.util.Base64.getDecoder().decode(b64)
+                ImageSecurityValidator.validateImageBytes(imgBytes)
+                val actualSha = java.security.MessageDigest.getInstance("SHA-256").digest(imgBytes)
+                    .joinToString("") { "%02x".format(it) }
+                require(CompanionCrypto.constantTimeEquals(actualSha.lowercase(), desc.artifactSha256.lowercase())) {
+                    "Uploaded artifact SHA-256 mismatch"
+                }
+                val safeId = desc.artifactId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(80)
+                val existing = sharedArtifactIndex[safeId]
+                if (existing != null && existing.updatedAt >= desc.updatedAt) {
+                    sendJson(
+                        ex,
+                        200,
+                        json.encodeToString(
+                            ArtifactUploadResponseDto(
+                                accepted = true,
+                                artifactId = safeId,
+                                skippedAsStaleOrDuplicate = true,
+                                message = "Kept newer or identical PC artifact"
+                            )
+                        )
+                    )
+                    return@createContext
+                }
+                if (sharedArtifactsDir.usableSpace < imgBytes.size + 64L * 1024L * 1024L) {
+                    sendJson(
+                        ex,
+                        507,
+                        json.encodeToString(ArtifactUploadResponseDto(accepted = false, artifactId = safeId, message = "Insufficient PC disk space"))
+                    )
+                    return@createContext
+                }
+                val handlerResp = pcAiHandler?.saveIncomingProcessedArtifact(desc.copy(artifactId = safeId), imgBytes)
+                if (handlerResp != null) {
+                    sharedArtifactIndex[safeId] = desc.copy(artifactId = safeId, artifactSha256 = actualSha, sizeBytes = imgBytes.size.toLong())
+                    sendJson(ex, 200, json.encodeToString(handlerResp))
+                    return@createContext
+                }
+                val dest = File(sharedArtifactsDir, "$safeId.png")
+                val tmp = File(sharedArtifactsDir, "$safeId.png.tmp")
+                tmp.writeBytes(imgBytes)
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                sharedArtifactIndex[safeId] = desc.copy(artifactId = safeId, artifactSha256 = actualSha, sizeBytes = imgBytes.size.toLong())
+                sendJson(
+                    ex,
+                    200,
+                    json.encodeToString(ArtifactUploadResponseDto(accepted = true, artifactId = safeId, replacedOlder = existing != null))
+                )
+            }.onFailure { err ->
+                sendJson(ex, 400, json.encodeToString(ArtifactUploadResponseDto(accepted = false, message = err.message ?: "Artifact upload rejected")))
             }
         }
     }

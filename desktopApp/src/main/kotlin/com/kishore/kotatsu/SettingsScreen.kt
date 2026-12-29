@@ -2877,7 +2877,8 @@ fun SettingsScreen(
                         colorizationService = colorizationService,
                         translationService = translationService,
                         panelModelManager = panelModelManager,
-                        enhancementService = enhancementService
+                        enhancementService = enhancementService,
+                        onSettingsChanged = onSettingsChanged
                     )
 
                     val preloadLabel = when (appSettings.preloadPagesCount) {
@@ -4038,7 +4039,8 @@ fun SettingsScreen(
                         translationService = translationService,
                         panelModelManager = panelModelManager,
                         enhancementService = enhancementService,
-                        compact = false
+                        compact = false,
+                        onSettingsChanged = onSettingsChanged
                     )
 
                     if (showLicensesDialog) {
@@ -4150,7 +4152,8 @@ private fun LivePcHardwareAndModelsCard(
     panelModelManager: PanelModelManager,
     enhancementService: EnhancementService?,
     compact: Boolean = false,
-    onOpenDetails: (() -> Unit)? = null
+    onOpenDetails: (() -> Unit)? = null,
+    onSettingsChanged: ((AppSettings) -> Unit)? = null
 ) {
     var hw by remember {
         mutableStateOf(DesktopHardwareMonitor.sampleSnapshotBlocking(appSettings.colorizationPreferGpu))
@@ -4439,6 +4442,115 @@ private fun LivePcHardwareAndModelsCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            if (!compact) {
+                val uCaps = remember(hw, appSettings.colorizationPreferGpu) {
+                    DesktopHardwareMonitor.toUniversalCapabilities(appSettings.colorizationPreferGpu, hw)
+                }
+                val uPlan = remember(uCaps, appSettings.capabilityProfileOverride, appSettings.colorizationPreferGpu, appSettings.colorizationLongSide) {
+                    com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(
+                        caps = uCaps,
+                        profileOverride = appSettings.capabilityProfileOverride,
+                        preferGpuAcceleration = appSettings.colorizationPreferGpu,
+                        requestedColorLongSide = appSettings.colorizationLongSide
+                    )
+                }
+                val unsafeBackends = remember(hw) {
+                    com.kishore.kotatsu.companion.core.BackendFailureTracker.listMarkedUnsafe()
+                }
+                var deskBenchmarkOutput by remember { mutableStateOf<String?>(null) }
+                var deskBenchmarkBusy by remember { mutableStateOf(false) }
+                val deskScope = rememberCoroutineScope()
+
+                HorizontalDivider()
+                Text(
+                    "Adaptive Profile: ${uPlan.effectiveProfile.label} (Detected: ${uPlan.detectedProfile.label}) • Backends: ${uCaps.detectedBackends().joinToString { it.name }}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    "Display: ${hw.screenWidthPx}x${hw.screenHeightPx}@${hw.refreshRateHz.toInt()}Hz • Storage: ${hw.availableStorageMb / 1024} GB free • CUDA=${if (hw.cudaAvailable) "Driver Ready" else "No"} • DirectML=${if (hw.directMlAvailable) "Ready" else "No"} • Vulkan=${if (hw.vulkanAvailable) "Yes" else "No"} • OpenCL=${if (hw.openClAvailable) "Yes" else "No"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Plan: Decode<=${uPlan.maxImageDecodeLongSidePx}px • MemCache=${uPlan.imageMemoryCacheMb}MB • DiskCache=${uPlan.imageDiskCacheMb}MB • Batch=${uPlan.aiBatchSize} • Jobs=${uPlan.maxConcurrentAiJobs} • AI=${uPlan.aiColorLongSide}px/${uPlan.aiThreads}T",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (onSettingsChanged != null) {
+                    val profOpts = listOf("AUTO") + com.kishore.kotatsu.companion.core.CapabilityProfile.entries.map { it.name }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        profOpts.forEach { opt ->
+                            val lbl = if (opt == "AUTO") "Auto (${uPlan.detectedProfile.label})"
+                            else com.kishore.kotatsu.companion.core.CapabilityProfile.valueOf(opt).label
+                            FilterChip(
+                                selected = appSettings.capabilityProfileOverride.equals(opt, ignoreCase = true),
+                                onClick = { onSettingsChanged(appSettings.copy(capabilityProfileOverride = opt)) },
+                                label = { Text(lbl) }
+                            )
+                        }
+                    }
+                }
+                if (uPlan.adaptationReasons.isNotEmpty() || unsafeBackends.isNotEmpty()) {
+                    Text(
+                        (uPlan.adaptationReasons + if (unsafeBackends.isNotEmpty()) listOf("Bypassed failed backends: ${unsafeBackends.size}") else emptyList()).joinToString(" • "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        enabled = !deskBenchmarkBusy,
+                        onClick = {
+                            deskScope.launch {
+                                deskBenchmarkBusy = true
+                                deskBenchmarkOutput = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                    val startHeap = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
+                                    val (jpgBytes, encodeMs) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                        val img = java.awt.image.BufferedImage(1280, 1800, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                                        val g = img.createGraphics()
+                                        g.color = java.awt.Color(240, 240, 240); g.fillRect(0, 0, 1280, 1800)
+                                        g.color = java.awt.Color(20, 40, 90); g.fillRect(60, 60, 400, 600)
+                                        g.dispose()
+                                        val baos = java.io.ByteArrayOutputStream()
+                                        javax.imageio.ImageIO.write(img, "jpg", baos)
+                                        baos.toByteArray()
+                                    }
+                                    val (_, decodeMs) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                        javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(jpgBytes))
+                                    }
+                                    val peakHeap = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
+                                    val colorEval = com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.evaluateColorModelCompatibility(
+                                        com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog.getSpec(appSettings.colorizationModelId),
+                                        uCaps,
+                                        uPlan
+                                    )
+                                    "Measured (1280x1800) • Decode=${"%.1f".format(decodeMs)}ms • Encode=${"%.1f".format(encodeMs)}ms • Heap=${startHeap}->${peakHeap}MB • Backend=${colorEval.recommendedBackend.label} (${colorEval.modelName})"
+                                }
+                                deskBenchmarkBusy = false
+                            }
+                        }
+                    ) {
+                        Text(if (deskBenchmarkBusy) "Running Benchmark..." else "Run Benchmark")
+                    }
+                    if (unsafeBackends.isNotEmpty()) {
+                        OutlinedButton(onClick = { com.kishore.kotatsu.companion.core.BackendFailureTracker.reset() }) {
+                            Text("Reset Failed Backends")
+                        }
+                    }
+                }
+                if (!deskBenchmarkOutput.isNullOrBlank()) {
+                    Text(
+                        deskBenchmarkOutput!!,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
     }

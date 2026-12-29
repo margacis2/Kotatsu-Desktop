@@ -65,9 +65,11 @@ class OnnxColorizationEngineImpl : ColorizationEngine {
 
     private var sanaBundle: SanaSessionBundle? = null
 
-    private fun buildSessionOptions(
+    private enum class DesktopBackendChoice { CUDA, DIRECTML, CPU }
+
+    private fun buildSessionOptionsFor(
         cpuThreads: Int,
-        preferDirectMl: Boolean,
+        backend: DesktopBackendChoice,
         disableMemArena: Boolean = false
     ): Pair<OrtSession.SessionOptions, String> {
         val cappedThreads = cpuThreads.coerceIn(1, 8)
@@ -84,17 +86,49 @@ class OnnxColorizationEngineImpl : ColorizationEngine {
             }
         }
         var usedProvider = "CPUExecutionProvider"
-        if (preferDirectMl) {
-            val dmlResult = tryEnableDirectMl(opts)
-            if (dmlResult) {
-                runCatching { opts.setMemoryPatternOptimization(false) }
-                usedProvider = "DirectMLExecutionProvider"
+        when (backend) {
+            DesktopBackendChoice.CUDA -> {
+                if (tryEnableCuda(opts)) {
+                    runCatching { opts.setMemoryPatternOptimization(false) }
+                    usedProvider = "CUDAExecutionProvider"
+                }
             }
+            DesktopBackendChoice.DIRECTML -> {
+                if (tryEnableDirectMl(opts)) {
+                    runCatching { opts.setMemoryPatternOptimization(false) }
+                    usedProvider = "DirectMLExecutionProvider"
+                }
+            }
+            DesktopBackendChoice.CPU -> Unit
         }
         return opts to usedProvider
     }
 
+    private fun tryEnableCuda(opts: OrtSession.SessionOptions): Boolean {
+        val available = runCatching { OrtEnvironment.getAvailableProviders().map { it.name } }.getOrDefault(emptyList())
+        if (available.none { it.contains("CUDA", ignoreCase = true) }) return false
+        val viaEp = runCatching {
+            val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
+                "addExecutionProvider",
+                String::class.java,
+                Map::class.java
+            )
+            m.isAccessible = true
+            m.invoke(opts, "CUDA", mapOf("device_id" to "0"))
+        }
+        if (viaEp.isSuccess) return true
+        return runCatching {
+            val method = opts.javaClass.getMethod("addCUDA", Int::class.javaPrimitiveType)
+            method.invoke(opts, 0)
+        }.isSuccess
+    }
+
     private fun tryEnableDirectMl(opts: OrtSession.SessionOptions): Boolean {
+        val available = runCatching { OrtEnvironment.getAvailableProviders().map { it.name } }.getOrDefault(emptyList())
+        if (available.none { it.contains("DML", true) || it.contains("DIRECT_ML", true) || it.contains("DIRECTML", true) }) {
+            // Also allow direct reflection attempt on DML-bundled JARs when OS is Windows
+            if (!System.getProperty("os.name").orEmpty().contains("win", true)) return false
+        }
         val viaEp = runCatching {
             val m = OrtSession.SessionOptions::class.java.getDeclaredMethod(
                 "addExecutionProvider",
@@ -117,24 +151,51 @@ class OnnxColorizationEngineImpl : ColorizationEngine {
         preferDirectMl: Boolean,
         disableMemArena: Boolean = false
     ): Pair<OrtSession, String> {
-        val (opts, usedProvider) = buildSessionOptions(cpuThreads, preferDirectMl, disableMemArena)
-        return try {
-            envCreateSession(path, opts) to usedProvider
-        } catch (e: Throwable) {
-            runCatching { opts.close() }
+        val chain = buildList {
             if (preferDirectMl) {
-                val (cpuOpts, cpuProv) = buildSessionOptions(cpuThreads, false, disableMemArena)
-                try {
-                    envCreateSession(path, cpuOpts) to cpuProv
-                } finally {
-                    runCatching { cpuOpts.close() }
+                val available = runCatching { OrtEnvironment.getAvailableProviders().map { it.name } }.getOrDefault(emptyList())
+                if (available.any { it.contains("CUDA", true) } &&
+                    !com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
+                        path,
+                        com.kishore.kotatsu.companion.core.AiBackendType.CUDA
+                    )
+                ) {
+                    add(DesktopBackendChoice.CUDA)
                 }
-            } else {
-                throw e
+                if (!com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
+                        path,
+                        com.kishore.kotatsu.companion.core.AiBackendType.DIRECTML
+                    )
+                ) {
+                    add(DesktopBackendChoice.DIRECTML)
+                }
             }
-        } finally {
-            runCatching { opts.close() }
+            add(DesktopBackendChoice.CPU)
         }
+        var lastErr: Throwable? = null
+        for (choice in chain) {
+            val (opts, usedProvider) = buildSessionOptionsFor(cpuThreads, choice, disableMemArena)
+            try {
+                val sess = envCreateSession(path, opts)
+                return sess to usedProvider
+            } catch (e: Throwable) {
+                lastErr = e
+                when (choice) {
+                    DesktopBackendChoice.CUDA -> com.kishore.kotatsu.companion.core.BackendFailureTracker.recordFailure(
+                        path,
+                        com.kishore.kotatsu.companion.core.AiBackendType.CUDA
+                    )
+                    DesktopBackendChoice.DIRECTML -> com.kishore.kotatsu.companion.core.BackendFailureTracker.recordFailure(
+                        path,
+                        com.kishore.kotatsu.companion.core.AiBackendType.DIRECTML
+                    )
+                    DesktopBackendChoice.CPU -> Unit
+                }
+            } finally {
+                runCatching { opts.close() }
+            }
+        }
+        throw (lastErr ?: IllegalStateException("Failed to create ONNX colorization session"))
     }
 
     private fun envCreateSession(path: String, opts: OrtSession.SessionOptions): OrtSession =

@@ -25,7 +25,18 @@ data class DesktopHardwareSnapshot(
     val gpuLoadPercent: Int = -1,
     val directMlAvailable: Boolean = false,
     val osName: String,
-    val arch: String
+    val arch: String,
+    val cudaAvailable: Boolean = false,
+    val vulkanAvailable: Boolean = false,
+    val openClAvailable: Boolean = false,
+    val onnxProviders: List<String> = emptyList(),
+    val availableStorageMb: Long = 0L,
+    val totalStorageMb: Long = 0L,
+    val screenWidthPx: Int = 1920,
+    val screenHeightPx: Int = 1080,
+    val refreshRateHz: Float = 60f,
+    val isPowerSaveMode: Boolean = false,
+    val thermalStatusLabel: String = "Nominal"
 )
 
 private data class StaticHostHardware(
@@ -54,7 +65,60 @@ object DesktopHardwareMonitor {
             gpuVramMb = effectiveGpuVramMb,
             gpuUsedVramMb = gpuUsedVram,
             gpuLoadPercent = gpuLoadPct,
-            directMlAvailable = dmlReady
+            directMlAvailable = dmlReady,
+            onnxProviders = OnnxRuntimeLoader.queryAvailableProviders()
+        )
+    }
+
+    fun toUniversalCapabilities(
+        preferGpu: Boolean = true,
+        snapshot: DesktopHardwareSnapshot = sampleSnapshotBlocking(preferGpu)
+    ): com.kishore.kotatsu.companion.core.UniversalHardwareCapabilities {
+        val osLow = snapshot.osName.lowercase()
+        val platform = if ("win" in osLow) com.kishore.kotatsu.companion.core.DevicePlatform.WINDOWS
+        else com.kishore.kotatsu.companion.core.DevicePlatform.DESKTOP_OTHER
+        val vendor = com.kishore.kotatsu.companion.core.CapabilityProfileClassifier.inferGpuVendor(snapshot.gpuName)
+        return com.kishore.kotatsu.companion.core.UniversalHardwareCapabilities(
+            platform = platform,
+            cpuModel = snapshot.cpuName,
+            cpuArchitecture = snapshot.arch,
+            cpuCores = snapshot.cpuCores,
+            cpuThreads = snapshot.cpuCores,
+            totalRamMb = snapshot.totalRamMb,
+            availableRamMb = (snapshot.totalRamMb - snapshot.usedRamMb).coerceAtLeast(128L),
+            totalStorageMb = snapshot.totalStorageMb,
+            availableStorageMb = snapshot.availableStorageMb,
+            osVersionName = snapshot.osName,
+            screenWidthPx = snapshot.screenWidthPx,
+            screenHeightPx = snapshot.screenHeightPx,
+            refreshRateHz = snapshot.refreshRateHz,
+            gpuVendor = vendor,
+            gpuName = snapshot.gpuName,
+            gpuVramMb = snapshot.gpuVramMb,
+            vulkanSupported = snapshot.vulkanAvailable,
+            directMlSupported = snapshot.directMlAvailable,
+            cudaSupported = snapshot.cudaAvailable && snapshot.onnxProviders.any { it.contains("CUDA", true) },
+            openClSupported = snapshot.openClAvailable,
+            hardwareAccelerationAvailable = vendor != com.kishore.kotatsu.companion.core.GpuVendor.SOFTWARE_CPU,
+            onnxProviders = snapshot.onnxProviders,
+            thermalState = if (snapshot.thermalStatusLabel.contains("Hot", true)) com.kishore.kotatsu.companion.core.ThermalState.SEVERE
+            else com.kishore.kotatsu.companion.core.ThermalState.NOMINAL,
+            isPowerSaveMode = snapshot.isPowerSaveMode,
+            supportedImageFormats = listOf("PNG", "JPEG", "WEBP")
+        )
+    }
+
+    fun buildExecutionPlan(
+        profileOverride: String? = "AUTO",
+        preferGpu: Boolean = true,
+        requestedColorLongSide: Int = 576
+    ): com.kishore.kotatsu.companion.core.AdaptiveExecutionPlan {
+        val caps = toUniversalCapabilities(preferGpu)
+        return com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(
+            caps = caps,
+            profileOverride = profileOverride,
+            preferGpuAcceleration = preferGpu,
+            requestedColorLongSide = requestedColorLongSide
         )
     }
 
@@ -79,6 +143,18 @@ object DesktopHardwareMonitor {
 
         val dmlReady = preferGpu && OnnxRuntimeLoader.isDirectMlSupported() &&
             staticHw.gpuName.isNotBlank() && !staticHw.gpuName.contains("Microsoft Basic", ignoreCase = true)
+        val homeDir = runCatching { File(System.getProperty("user.home")) }.getOrNull()
+        val availStorageMb = (homeDir?.usableSpace ?: 0L) / (1024L * 1024L)
+        val totalStorageMb = (homeDir?.totalSpace ?: 0L) / (1024L * 1024L)
+        val (scrW, scrH, hz) = runCatching {
+            val dm = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.displayMode
+            Triple(dm.width.coerceAtLeast(800), dm.height.coerceAtLeast(600), dm.refreshRate.takeIf { it > 0 }?.toFloat() ?: 60f)
+        }.getOrDefault(Triple(1920, 1080, 60f))
+        val isWin = System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
+        val vulkanAvail = isWin && File("C:\\Windows\\System32\\vulkan-1.dll").exists()
+        val openClAvail = isWin && File("C:\\Windows\\System32\\OpenCL.dll").exists()
+        val cudaAvail = isWin && (File("C:\\Windows\\System32\\nvcuda.dll").exists() || findNvidiaSmiExecutable() != null)
+
         return DesktopHardwareSnapshot(
             cpuName = staticHw.cpuName,
             cpuCores = cpuCores,
@@ -94,7 +170,16 @@ object DesktopHardwareMonitor {
             gpuLoadPercent = -1,
             directMlAvailable = dmlReady,
             osName = System.getProperty("os.name").orEmpty().ifBlank { "Windows" },
-            arch = System.getProperty("os.arch").orEmpty().ifBlank { "amd64" }
+            arch = System.getProperty("os.arch").orEmpty().ifBlank { "amd64" },
+            cudaAvailable = cudaAvail,
+            vulkanAvailable = vulkanAvail,
+            openClAvailable = openClAvail,
+            onnxProviders = OnnxRuntimeLoader.queryAvailableProviders(),
+            availableStorageMb = availStorageMb,
+            totalStorageMb = totalStorageMb,
+            screenWidthPx = scrW,
+            screenHeightPx = scrH,
+            refreshRateHz = hz
         )
     }
 

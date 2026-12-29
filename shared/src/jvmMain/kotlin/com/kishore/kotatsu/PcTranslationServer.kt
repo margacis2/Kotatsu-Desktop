@@ -81,6 +81,12 @@ interface PcAiOffloadHandler {
     suspend fun colorizePage(req: PcColorizePageRequest): PcColorizePageResponse
     suspend fun translatePage(req: PcTranslatePageRequest): PcTranslatePageResponse
     suspend fun translateText(sourceLang: String, targetLang: String, items: List<Pair<Int, String>>): Map<Int, String>?
+    fun listProcessedArtifacts(chapterIdFilter: Long? = null): List<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto> = emptyList()
+    fun readProcessedArtifactBytes(artifactId: String): ByteArray? = null
+    fun saveIncomingProcessedArtifact(
+        descriptor: com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto,
+        imageBytes: ByteArray
+    ): com.kishore.kotatsu.companion.core.ArtifactUploadResponseDto? = null
 }
 
 class PcTranslationServer(
