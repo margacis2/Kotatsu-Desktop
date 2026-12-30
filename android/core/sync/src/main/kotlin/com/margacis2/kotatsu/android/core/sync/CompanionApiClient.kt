@@ -430,7 +430,7 @@ class CompanionApiClient(
                 deviceId = s.deviceId,
                 deviceName = s.deviceName.ifBlank { "Android Device" },
                 platform = "ANDROID",
-                appVersion = "1.0.2"
+                appVersion = "1.0.3"
             )
         )
         val req = Request.Builder()
@@ -705,6 +705,35 @@ class CompanionApiClient(
                 val dto = json.decodeFromString<PcAiCapabilitiesDto>(resp.body.string())
                 db.upsertPairedPc(pc.copy(pcName = dto.pcName.ifBlank { pc.pcName }, lastSeenAt = System.currentTimeMillis()))
                 dto
+            }
+        }
+    }
+
+    suspend fun togglePcModelActive(
+        pc: PairedPcEntity,
+        category: String,
+        modelId: String,
+        active: Boolean
+    ): Result<com.kishore.kotatsu.companion.core.PcModelToggleResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (base, client) = resolveBaseUrl(pc)
+            val payload = com.kishore.kotatsu.companion.core.PcModelToggleRequest(
+                category = category,
+                modelId = modelId,
+                active = active
+            )
+            val req = Request.Builder()
+                .url("$base/api/v1/ai/models/toggle")
+                .header("Authorization", "Bearer ${pc.bearerToken}")
+                .post(json.encodeToString(payload).toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val txt = resp.body.string()
+                val res = runCatching {
+                    json.decodeFromString<com.kishore.kotatsu.companion.core.PcModelToggleResponse>(txt)
+                }.getOrNull()
+                if (!resp.isSuccessful) error(res?.message ?: "PC model toggle failed: HTTP ${resp.code}")
+                res ?: error("Invalid PC model toggle response")
             }
         }
     }

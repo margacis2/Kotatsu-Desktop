@@ -51,6 +51,16 @@ class MangaInpainter(
                 InpaintOutcome(bitmap = null, inpaintingApplied = false, modelIdUsed = "none", fallbackNote = null)
             )
         }
+        if (modelId.isBlank()) {
+            return@withContext Result.success(
+                InpaintOutcome(
+                    bitmap = null,
+                    inpaintingApplied = false,
+                    modelIdUsed = "deactivated",
+                    fallbackNote = "Inpainting model is deactivated. Activate LaMa Manga in AI Studio to erase original text."
+                )
+            )
+        }
 
         val resolvedId = if (modelManager.isModelReady(modelId)) modelId else {
             listOf("lama_manga_int8", "lama_manga_fp16").firstOrNull { modelManager.isModelReady(it) }

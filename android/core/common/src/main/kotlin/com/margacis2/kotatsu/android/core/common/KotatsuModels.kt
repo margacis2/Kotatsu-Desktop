@@ -230,7 +230,9 @@ data class AndroidSettings(
     val preferredJaOcrModelId: String = "manga_ocr_kv_int8",
     val preferredKoOcrModelId: String = "ppocr_v5_korean_mobile",
     val preferredZhOcrModelId: String = "ppocr_v5_cjk_server",
+    val preferredEnOcrModelId: String = "ppocr_v5_english_mobile",
     val activeInpaintModelId: String = "lama_manga_int8",
+    val disabledTranslationModelIds: Set<String> = emptySet(),
     val onlineTranslateEnabled: Boolean = false,
     val onlineTranslateConsentGranted: Boolean = false,
     val onlineTranslateEndpoint: String = "https://api.openai.com/v1/chat/completions",
@@ -258,6 +260,13 @@ data class AndroidSettings(
     val cloudSyncDeviceEncryptedShare: Boolean = true,
     val showBrowseIncognitoButton: Boolean = true,
     val hiddenStudioChapterIds: Set<Long> = emptySet(),
+    val hiddenStudioMangaIds: Set<Long> = emptySet(),
+    // AI Output Cache Size Limit (MB; 0 = Unlimited) & Onboarding / Feature Tooltips
+    val aiCacheMaxSizeMb: Int = 512,
+    val seenTooltipFeatureKeys: Set<String> = emptySet(),
+    val onboardingTooltipsSkipped: Boolean = false,
+    val lastCheckedAppVersionTag: String = "",
+    val lastAppUpdateCheckAtMs: Long = 0L,
     // Reader Automation (Auto-Scroll / Auto-Swipe)
     val autoScrollSpeed: Float = 3.5f,
     val autoSwipeIntervalSec: Float = 6.0f,
@@ -404,7 +413,9 @@ data class PerMangaReaderPrefs(
     val selectedBranch: String? = null,
     val isExplicitModeSet: Boolean = false,
     val lockedZoomEnabled: Boolean = false,
-    val lockedZoomScale: Float = 1.0f
+    val lockedZoomScale: Float = 1.0f,
+    val chapterSortDescending: Boolean = true,
+    val chapterGridMode: Boolean = false
 )
 
 @Serializable

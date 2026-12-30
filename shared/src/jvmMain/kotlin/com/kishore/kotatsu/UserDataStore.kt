@@ -390,7 +390,8 @@ data class AppSettings(
     val shikimoriRefreshToken: String = "",
     val shikimoriExpiresAt: Long = 0L,
     val shikimoriUsername: String = "",
-    val capabilityProfileOverride: String = "AUTO"
+    val capabilityProfileOverride: String = "AUTO",
+    val aiCacheMaxSizeMb: Int = 512
 )
 
 @Serializable
@@ -443,6 +444,7 @@ data class PerMangaReaderSettings(
     val webtoonWidthPercent: Float = 0.75f,
     val selectedBranch: String? = null,
     val isReaderModeExplicitlySet: Boolean = false,
+    val chapterSortAscending: Boolean = true
 )
 
 @Serializable
@@ -557,6 +559,49 @@ class UserDataStore(
             File(appDir, "kotatsu.db-wal"),
             File(appDir, "kotatsu.db-shm")
         ).filter { it.exists() }.sumOf { it.length() }
+
+    private fun aiCacheRoots(): List<File> = listOf(
+        File(appDir, "colorization_cache"),
+        File(appDir, "cache/translation"),
+        File(appDir, "panel_cache"),
+        File(appDir, "enhancement_cache")
+    )
+
+    fun computeAiCacheSizeBytes(): Long =
+        aiCacheRoots()
+            .filter { it.exists() }
+            .sumOf { root -> root.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
+
+    fun clearAiCaches(): Long {
+        val before = computeAiCacheSizeBytes()
+        aiCacheRoots().forEach { root ->
+            if (root.exists()) {
+                root.deleteRecursively()
+                root.mkdirs()
+            }
+        }
+        return before
+    }
+
+    fun enforceAiCacheSizeLimit(maxSizeMb: Int = currentData.settings.aiCacheMaxSizeMb): Long {
+        if (maxSizeMb <= 0) return 0L
+        val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
+        val files = aiCacheRoots()
+            .filter { it.exists() }
+            .flatMap { it.walkTopDown().filter { f -> f.isFile }.toList() }
+        var total = files.sumOf { it.length() }
+        if (total <= maxBytes) return 0L
+        var freed = 0L
+        for (file in files.sortedBy { it.lastModified() }) {
+            if (total <= maxBytes) break
+            val len = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                total -= len
+                freed += len
+            }
+        }
+        return freed
+    }
 
     private fun loadInitialData(): KotatsuBackupData {
         val loaded = if (sqliteBackend.isInitialized()) {
@@ -831,10 +876,15 @@ class UserDataStore(
 
     @Synchronized
     fun removeFromHistory(mangaId: Long) {
+        val now = System.currentTimeMillis()
+        val updatedProgress = currentData.companionProgressByKey.mapValues { (_, rec) ->
+            if (rec.mangaId == mangaId) rec.copy(isDeleted = true, updatedAt = now) else rec
+        }
         currentData = currentData.copy(
             history = currentData.history.filterNot { it.manga.id == mangaId },
+            companionProgressByKey = updatedProgress,
             settings = currentData.settings.copy(
-                deletedHistoryIds = currentData.settings.deletedHistoryIds + (mangaId to System.currentTimeMillis())
+                deletedHistoryIds = currentData.settings.deletedHistoryIds + (mangaId to now)
             )
         )
         saveToDisk()
@@ -846,8 +896,12 @@ class UserDataStore(
         val now = System.currentTimeMillis()
         val deletedMap = currentData.settings.deletedHistoryIds.toMutableMap()
         mangaIds.forEach { deletedMap[it] = now }
+        val updatedProgress = currentData.companionProgressByKey.mapValues { (_, rec) ->
+            if (rec.mangaId in mangaIds) rec.copy(isDeleted = true, updatedAt = now) else rec
+        }
         currentData = currentData.copy(
             history = currentData.history.filterNot { it.manga.id in mangaIds },
+            companionProgressByKey = updatedProgress,
             settings = currentData.settings.copy(deletedHistoryIds = deletedMap)
         )
         saveToDisk()
@@ -2006,11 +2060,44 @@ class UserDataStore(
         }
 
         val bySeries = LinkedHashMap<String, CompanionProgressRecord>()
-        currentData.companionProgressByKey.values.forEach { bySeries[it.seriesKey] = it }
+        val deletedIds = currentData.settings.deletedHistoryIds
+        currentData.companionProgressByKey.values.forEach { rec ->
+            val delAt = deletedIds[rec.mangaId]
+            bySeries[rec.seriesKey] = if (delAt != null && delAt >= rec.updatedAt && !rec.isDeleted) {
+                rec.copy(isDeleted = true, updatedAt = delAt)
+            } else {
+                rec
+            }
+        }
         fromHistory.forEach { rec ->
             val prev = bySeries[rec.seriesKey]
             if (prev == null || CompanionSyncMerger.isNewerThan(rec, prev)) {
                 bySeries[rec.seriesKey] = rec
+            }
+        }
+        deletedIds.forEach { (delMangaId, delAt) ->
+            if (bySeries.values.none { it.mangaId == delMangaId && it.isDeleted && it.updatedAt >= delAt }) {
+                val matched = currentData.favorites.find { it.id == delMangaId }
+                val seriesKey = if (matched != null) {
+                    CompanionSyncMerger.buildSeriesKey(matched.id, matched.title, matched.sourceName)
+                } else {
+                    "online-series:UNKNOWN:$delMangaId"
+                }
+                val existing = bySeries[seriesKey]
+                if (existing == null || delAt >= existing.updatedAt) {
+                    bySeries[seriesKey] = CompanionProgressRecord(
+                        syncKey = "deleted:$delMangaId",
+                        seriesKey = existing?.seriesKey ?: seriesKey,
+                        mangaId = delMangaId,
+                        mangaTitle = existing?.mangaTitle ?: matched?.title.orEmpty(),
+                        sourceName = existing?.sourceName ?: matched?.sourceName.orEmpty(),
+                        chapterId = existing?.chapterId ?: 0L,
+                        updatedAt = delAt,
+                        deviceId = pcId,
+                        deviceName = pcName,
+                        isDeleted = true
+                    )
+                }
             }
         }
         return bySeries.values.sortedByDescending { it.updatedAt }
@@ -2034,7 +2121,28 @@ class UserDataStore(
         val deletedMap = currentData.settings.deletedHistoryIds.toMutableMap()
 
         merge.merged.forEach { rec ->
-            if (rec.isDeleted) return@forEach
+            if (rec.isDeleted) {
+                val targetMangaId = resolveLocalMangaIdForSync(rec)
+                val normRecTitle = CompanionSyncMerger.normalizeTitleKey(rec.mangaTitle)
+                val matchingIds = historyByMangaId.values.filter { h ->
+                    val sameId = h.manga.id == targetMangaId || h.manga.id == rec.mangaId
+                    val sameSeries = CompanionSyncMerger.buildSeriesKey(
+                        h.manga.id, h.manga.title, h.manga.sourceName, getCbzArchiveSha(h.manga.id, h.lastChapterId)
+                    ) == rec.seriesKey
+                    val sameTitle = normRecTitle != "untitled" &&
+                        CompanionSyncMerger.normalizeTitleKey(h.manga.title) == normRecTitle &&
+                        (rec.sourceName.isBlank() || h.manga.sourceName.equals(rec.sourceName, ignoreCase = true))
+                    (sameId || sameSeries || sameTitle) && rec.updatedAt >= h.updatedAt
+                }.map { it.manga.id }
+                matchingIds.forEach { mid ->
+                    historyByMangaId.remove(mid)
+                    deletedMap[mid] = maxOf(deletedMap[mid] ?: 0L, rec.updatedAt)
+                }
+                if (targetMangaId != 0L) {
+                    deletedMap[targetMangaId] = maxOf(deletedMap[targetMangaId] ?: 0L, rec.updatedAt)
+                }
+                return@forEach
+            }
             val targetMangaId = resolveLocalMangaIdForSync(rec)
             val existingHist = historyByMangaId[targetMangaId]
             val shouldUpdateHist = existingHist == null || rec.updatedAt > existingHist.updatedAt

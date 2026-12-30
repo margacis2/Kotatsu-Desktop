@@ -358,6 +358,7 @@ class ChapterDownloadManager(
                             )
                         }
 
+                        if (chIndex > 0) delay(450L)
                         downloadSingleChapterInternal(
                             manga = manga,
                             chapter = chapter,
@@ -496,18 +497,41 @@ class ChapterDownloadManager(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 )
             }
+            if (index > 0) delay(140L)
             val request = reqBuilder.build()
 
-            service.imageHttpClient.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("HTTP ${response.code}")
+            var attempt = 0
+            var savedBytes: ByteArray? = null
+            var lastErrMsg = "Download failed"
+            while (attempt < 4 && savedBytes == null) {
+                while (manga.id in pausedMangaIds) {
+                    delay(300L)
                 }
-                val bytes = response.body.bytes()
-                if (bytes.isEmpty()) throw IllegalStateException("Empty image body")
-                outFile.writeBytes(bytes)
-                downloadedFiles.add(outFile)
-                onPageProgress(index, pages.size, bytes.size.toLong())
+                val resultPair = service.imageHttpClient.newCall(request).execute().use { response ->
+                    val code = response.code
+                    val retryAfterHdr = response.header("Retry-After")
+                    val bodyBytes = if (response.isSuccessful) response.body.bytes() else ByteArray(0)
+                    Triple(code, retryAfterHdr, bodyBytes)
+                }
+                val (code, retryAfterHdr, bodyBytes) = resultPair
+                if (code in 200..299 && bodyBytes.isNotEmpty()) {
+                    savedBytes = bodyBytes
+                } else if (code == 429 || code in 502..504) {
+                    attempt++
+                    val headerSec = retryAfterHdr?.toLongOrNull()?.coerceIn(1L, 30L)
+                    val waitMs = if (headerSec != null) headerSec * 1000L else (1800L * (1 shl attempt)).coerceAtMost(16_000L)
+                    lastErrMsg = if (code == 429) "HTTP 429 rate limited (waiting ${waitMs / 1000}s)..." else "HTTP $code transient error"
+                    if (attempt < 4) {
+                        delay(waitMs)
+                    }
+                } else {
+                    throw IllegalStateException(if (code in 200..299) "Empty image body" else "HTTP $code")
+                }
             }
+            val bytes = savedBytes ?: throw IllegalStateException(lastErrMsg)
+            outFile.writeBytes(bytes)
+            downloadedFiles.add(outFile)
+            onPageProgress(index, pages.size, bytes.size.toLong())
         }
         if (format == DownloadFormat.CBZ) {
             val safeTitle = (chapter.title ?: "Chapter_${chapter.number}")

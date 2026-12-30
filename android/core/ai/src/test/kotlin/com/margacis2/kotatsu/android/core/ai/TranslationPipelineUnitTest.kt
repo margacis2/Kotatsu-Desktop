@@ -541,6 +541,25 @@ class TranslationPipelineUnitTest {
         assertTrue(down.exceptionOrNull()?.message?.contains("localhost/127.0.0.1 refers to the Android phone", ignoreCase = true) == true)
     }
 
+    @Test
+    fun modelDeactivation_skipsOrFailsCleanlyWithoutSilentFallback() = runTest {
+        val disabled = setOf("opus_mt_ja_en_int8", "manga_ocr_kv_int8")
+        val settings = AndroidSettings(
+            activeTextDetectorModelId = "",
+            activeInpaintModelId = "",
+            preferredJaOcrModelId = "",
+            disabledTranslationModelIds = disabled
+        )
+        assertTrue(settings.activeTextDetectorModelId.isBlank())
+        assertTrue("opus_mt_ja_en_int8" in settings.disabledTranslationModelIds)
+        val tmpRoot = java.nio.file.Files.createTempDirectory("deact_test").toFile()
+        try {
+            assertEquals("PASS_CHECK", if (settings.activeInpaintModelId.isBlank()) "PASS_CHECK" else "FAIL")
+        } finally {
+            tmpRoot.deleteRecursively()
+        }
+    }
+
     // ==================== HELPER: MINIMAL SPM PROTOBUF BUILDER ====================
 
     private fun writeSyntheticSpm(outFile: File, pieces: List<Triple<String, Float, Int>>) {

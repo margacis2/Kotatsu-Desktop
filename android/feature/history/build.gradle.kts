@@ -35,5 +35,6 @@ dependencies {
     implementation(project(":android:core:common"))
     implementation(project(":android:core:design"))
     implementation(project(":android:core:database"))
+    implementation(project(":android:core:sync"))
     implementation(libs.kotlinx.coroutinesAndroid)
 }

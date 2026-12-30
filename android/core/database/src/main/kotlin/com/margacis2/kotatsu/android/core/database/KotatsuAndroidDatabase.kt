@@ -531,6 +531,16 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
+    fun setPairedPcActive(pcId: String, active: Boolean) {
+        val cv = ContentValues().apply {
+            put("is_active", if (active) 1 else 0)
+            if (active) put("last_seen_at", System.currentTimeMillis())
+        }
+        writableDatabase.update("paired_pcs", cv, "pc_id = ?", arrayOf(pcId))
+        _pairedPcs.value = readPairedPcsLocked()
+    }
+
+    @Synchronized
     fun upsertManga(manga: AndroidMangaEntity) {
         val existing = _mangaList.value.firstOrNull { it.mangaId == manga.mangaId }
         val merged = if (existing != null) {
@@ -888,8 +898,35 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
                         matchingKeys.add(sKey to existing)
                     }
                 }
+                var wroteProgressTomb = false
                 matchingKeys.forEach { (sKey, existing) ->
                     val tomb = existing.copy(isDeleted = true, updatedAt = now)
+                    val cv = ContentValues().apply {
+                        put("series_key", sKey)
+                        put("manga_id", mId)
+                        put("record_json", json.encodeToString(tomb))
+                        put("updated_at", now)
+                        put("pending_sync", 1)
+                    }
+                    db.insertWithOnConflict("reading_progress", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                    wroteProgressTomb = true
+                }
+                if (!wroteProgressTomb) {
+                    val mEntity = _mangaList.value.firstOrNull { it.mangaId == mId }
+                    val sKey = mEntity?.seriesKey?.takeIf { it.isNotBlank() } ?: "online-series:${mEntity?.sourceName ?: "UNKNOWN"}:$mId"
+                    val s = _settings.value
+                    val tomb = CompanionProgressRecord(
+                        syncKey = "deleted:$mId",
+                        seriesKey = sKey,
+                        mangaId = mId,
+                        mangaTitle = mEntity?.title.orEmpty(),
+                        sourceName = mEntity?.sourceName.orEmpty(),
+                        chapterId = 0L,
+                        updatedAt = now,
+                        deviceId = s.deviceId,
+                        deviceName = s.deviceName,
+                        isDeleted = true
+                    )
                     val cv = ContentValues().apply {
                         put("series_key", sKey)
                         put("manga_id", mId)
@@ -1175,6 +1212,76 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
             put("updated_at", task.updatedAt)
         }
         writableDatabase.insertWithOnConflict("download_tasks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        _downloadTasks.value = readDownloadTasksLocked()
+    }
+
+    @Synchronized
+    fun upsertDownloadTasksBatch(tasks: List<DownloadTaskEntity>) {
+        if (tasks.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            tasks.forEach { task ->
+                val cv = ContentValues().apply {
+                    put("task_id", task.taskId)
+                    put("manga_id", task.mangaId)
+                    put("chapter_id", task.chapterId)
+                    put("payload_json", json.encodeToString(task))
+                    put("updated_at", task.updatedAt)
+                }
+                db.insertWithOnConflict("download_tasks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        _downloadTasks.value = readDownloadTasksLocked()
+    }
+
+    @Synchronized
+    fun updateDownloadTaskIfPresent(task: DownloadTaskEntity): Boolean {
+        val exists = readableDatabase.rawQuery(
+            "SELECT 1 FROM download_tasks WHERE task_id = ?",
+            arrayOf(task.taskId)
+        ).use { it.moveToFirst() }
+        if (!exists) return false
+        upsertDownloadTask(task)
+        return true
+    }
+
+    @Synchronized
+    fun batchUpdateDownloadTaskStates(
+        taskIds: Set<String>,
+        newState: String,
+        errorMessage: String? = null
+    ) {
+        if (taskIds.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val currentMap = _downloadTasks.value.associateBy { it.taskId }
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            taskIds.forEach { id ->
+                val prev = currentMap[id] ?: return@forEach
+                val updated = prev.copy(
+                    state = newState,
+                    speedBytesPerSec = 0L,
+                    errorMessage = errorMessage,
+                    updatedAt = now
+                )
+                val cv = ContentValues().apply {
+                    put("task_id", updated.taskId)
+                    put("manga_id", updated.mangaId)
+                    put("chapter_id", updated.chapterId)
+                    put("payload_json", json.encodeToString(updated))
+                    put("updated_at", updated.updatedAt)
+                }
+                db.insertWithOnConflict("download_tasks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
         _downloadTasks.value = readDownloadTasksLocked()
     }
 

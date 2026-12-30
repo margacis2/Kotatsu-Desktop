@@ -197,8 +197,12 @@ class AndroidNetworkStack(
                 throw SecurityException("Blocked oversized remote response ($contentLen bytes).")
             }
             val s = db.settings.value
-            if (s.flareSolverrEnabled && isCloudflareChallenge(response)) {
-                val solved = solveWithFlareSolverr(original.url, s.flareSolverrUrl)
+            if (isCloudflareChallenge(response)) {
+                val solved = if (s.flareSolverrEnabled && solveWithFlareSolverr(original.url, s.flareSolverrUrl)) {
+                    true
+                } else {
+                    tryWebViewChallenge(original.url, allowInteractiveUi = false)
+                }
                 if (solved) {
                     response.close()
                     response = chain.proceed(decorate(original))
@@ -253,9 +257,13 @@ class AndroidNetworkStack(
                 throw SecurityException("Blocked oversized remote image response ($imgLen bytes).")
             }
             val s = db.settings.value
-            if (s.flareSolverrEnabled && isCloudflareChallenge(response)) {
+            if (isCloudflareChallenge(response)) {
                 val reqUrl = chain.request().url
-                val solved = solveWithFlareSolverr(reqUrl, s.flareSolverrUrl)
+                val solved = if (s.flareSolverrEnabled && solveWithFlareSolverr(reqUrl, s.flareSolverrUrl)) {
+                    true
+                } else {
+                    tryWebViewChallenge(reqUrl, allowInteractiveUi = false)
+                }
                 if (solved) {
                     response.close()
                     response = if (hook != null) hook(chain) else chain.proceed(chain.request())
@@ -282,9 +290,14 @@ class AndroidNetworkStack(
         val diskBytes = (plan.imageDiskCacheMb.toLong().coerceIn(64L, 1024L)) * 1024L * 1024L
 
         val cacheDir = File(context.cacheDir, "kotatsu_image_cache").apply { mkdirs() }
+        // Disable OkHttp's own HTTP disk cache on the Coil copy so images aren't cached twice
+        // on disk while preserving imageRequestHook, smartDns, and security interceptors.
+        val coilHttpClient = imageHttpClient.newBuilder()
+            .cache(null)
+            .build()
         return ImageLoader.Builder(context.applicationContext)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { imageHttpClient }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { coilHttpClient }))
             }
             .memoryCache {
                 MemoryCache.Builder()
@@ -361,15 +374,64 @@ class AndroidNetworkStack(
             }
     }
 
-    private fun isCloudflareChallenge(response: Response): Boolean {
+    fun saveWebViewCookies(url: HttpUrl, rawCookieHeader: String, userAgent: String) {
+        val host = url.host.lowercase()
+        if (userAgent.isNotBlank()) clearedUaByHost[host] = userAgent
+        val parsed = rawCookieHeader.split(';')
+            .mapNotNull { part ->
+                val eq = part.indexOf('=')
+                if (eq <= 0) return@mapNotNull null
+                val name = part.substring(0, eq).trim()
+                val value = part.substring(eq + 1).trim()
+                if (name.isBlank()) return@mapNotNull null
+                runCatching {
+                    Cookie.Builder()
+                        .name(name)
+                        .value(value)
+                        .domain(host)
+                        .path("/")
+                        .expiresAt(System.currentTimeMillis() + 7L * 24 * 60 * 60 * 1000)
+                        .build()
+                }.getOrNull()
+            }
+        if (parsed.isNotEmpty()) {
+            cookieJar.saveFromResponse(url, parsed)
+            solvedAtByHost[host] = System.currentTimeMillis()
+        }
+    }
+
+    fun tryWebViewChallenge(targetUrl: HttpUrl, allowInteractiveUi: Boolean = true): Boolean {
+        val host = targetUrl.host.lowercase()
+        val ua = clearedUaByHost[host] ?: db.settings.value.customUserAgent
+        return WebViewChallengeCoordinator.attemptResolveBlocking(
+            context = context,
+            targetUrl = targetUrl,
+            userAgent = ua,
+            allowInteractiveUi = allowInteractiveUi
+        ) { rawCookies, effectiveUa ->
+            saveWebViewCookies(targetUrl, rawCookies, effectiveUa)
+        }
+    }
+
+    fun tryResolveChallenge(urlStr: String, allowInteractiveUi: Boolean = true): Boolean {
+        val parsed = runCatching { urlStr.toHttpUrl() }.getOrNull() ?: return false
+        val s = db.settings.value
+        if (s.flareSolverrEnabled && solveWithFlareSolverr(parsed, s.flareSolverrUrl)) return true
+        return tryWebViewChallenge(parsed, allowInteractiveUi = allowInteractiveUi)
+    }
+
+    fun isCloudflareChallenge(response: Response): Boolean {
         if (response.code !in setOf(403, 503, 429)) return false
         if (response.header("cf-mitigated")?.contains("challenge", ignoreCase = true) == true) return true
         val cType = response.header("Content-Type").orEmpty()
         if (!cType.contains("html", ignoreCase = true) && cType.isNotBlank()) return false
-        val body = runCatching { response.peekBody(2048).string() }.getOrDefault("")
+        val body = runCatching { response.peekBody(4096).string() }.getOrDefault("")
         return body.contains("Just a moment...", ignoreCase = true) ||
             body.contains("cf-chl-", ignoreCase = true) ||
-            body.contains("challenge-platform", ignoreCase = true)
+            body.contains("challenge-platform", ignoreCase = true) ||
+            body.contains("hcaptcha", ignoreCase = true) ||
+            body.contains("turnstile", ignoreCase = true) ||
+            body.contains("verify you are human", ignoreCase = true)
     }
 
     private fun solveWithFlareSolverr(targetUrl: HttpUrl, endpointUrl: String): Boolean {

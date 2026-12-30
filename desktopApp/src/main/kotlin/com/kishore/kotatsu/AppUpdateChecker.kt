@@ -37,7 +37,7 @@ data class AppReleaseInfo(
 )
 
 object AppUpdateChecker {
-    const val CURRENT_VERSION = "1.0.1"
+    const val CURRENT_VERSION = "1.0.3"
 
     /**
      * Optional Base64-encoded X.509 SubjectPublicKeyInfo (ECDSA SHA256withECDSA) for verifying

@@ -62,7 +62,8 @@ fun MangaDetailsScreen(
     onBack: () -> Unit,
     onOpenReader: (AndroidMangaEntity, AndroidChapterEntity, Int) -> Unit,
     onOpenRelatedManga: (AndroidMangaEntity) -> Unit,
-    onOpenSourceMigrationSearch: (String) -> Unit
+    onOpenSourceMigrationSearch: (String) -> Unit,
+    onOpenDownloads: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val mangaList by db.mangaList.collectAsState()
@@ -104,10 +105,34 @@ fun MangaDetailsScreen(
 
     var chapterQuery by remember { mutableStateOf("") }
     var chapterFilter by remember { mutableStateOf(ChapterFilterMode.ALL) }
-    var sortDescending by remember { mutableStateOf(true) }
-    var selectedBranch by remember { mutableStateOf<String?>(null) }
+    val perMangaPrefsMap by db.perMangaPrefs.collectAsState()
+    val savedMangaPrefs = perMangaPrefsMap[mangaId] ?: PerMangaReaderPrefs(mangaId = mangaId)
+    val sortDescending = savedMangaPrefs.chapterSortDescending
+    val chapterGridMode = savedMangaPrefs.chapterGridMode
+    var selectedBranch by remember { mutableStateOf(savedMangaPrefs.selectedBranch) }
     var selectedChapterIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var feedbackBanner by remember { mutableStateOf<String?>(null) }
+    var pendingBatchConfirmChapters by remember { mutableStateOf<List<AndroidChapterEntity>?>(null) }
+
+    fun setSortDescendingPersisted(descending: Boolean) {
+        db.savePerMangaReaderPrefs(savedMangaPrefs.copy(chapterSortDescending = descending))
+    }
+
+    fun toggleChapterGridPersisted() {
+        db.savePerMangaReaderPrefs(savedMangaPrefs.copy(chapterGridMode = !chapterGridMode))
+    }
+
+    fun triggerDownloadUnreadSafe(unread: List<AndroidChapterEntity>) {
+        val targetManga = manga ?: return
+        if (unread.isEmpty()) {
+            feedbackBanner = "No online unread chapters to download."
+        } else if (unread.size > 5) {
+            pendingBatchConfirmChapters = unread
+        } else {
+            val count = downloadRepo.enqueueBatchDownload(targetManga, unread)
+            feedbackBanner = "Downloading $count chapter(s) cleanly one-by-one."
+        }
+    }
 
     LaunchedEffect(mangaId) {
         val current = db.mangaList.value.firstOrNull { it.mangaId == mangaId } ?: return@LaunchedEffect
@@ -218,6 +243,11 @@ fun MangaDetailsScreen(
                         }) {
                             Icon(AppIcons.Sync, contentDescription = "Refresh Chapters")
                         }
+                        if (onOpenDownloads != null) {
+                            IconButton(onClick = onOpenDownloads) {
+                                Icon(AppIcons.Download, contentDescription = "Downloads & Queue")
+                            }
+                        }
                     }
                 }
             )
@@ -227,45 +257,10 @@ fun MangaDetailsScreen(
             modifier = Modifier.fillMaxSize().padding(padding),
             contentAlignment = Alignment.TopCenter
         ) {
-            val contentMaxWidth = if (maxWidth >= 760.dp) 960.dp else maxWidth
-        LazyColumn(
-            modifier = Modifier.fillMaxHeight().widthIn(max = contentMaxWidth).fillMaxWidth(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (isRefreshing) {
-                item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
-            }
+            val isLandscapePane = maxWidth >= 680.dp || (maxWidth > maxHeight && maxHeight < 520.dp)
+            val contentMaxWidth = if (maxWidth >= 760.dp) 1040.dp else maxWidth
 
-            if (feedbackBanner != null) {
-                item {
-                    EditorialCard(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(feedbackBanner.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                            TextButton(onClick = { feedbackBanner = null }) { Text("OK") }
-                        }
-                    }
-                }
-            }
-
-            if (refreshError != null) {
-                item {
-                    EditorialCard(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            "Offline/Error: $refreshError",
-                            modifier = Modifier.padding(12.dp),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
-            }
-
-            item {
+            val heroHeaderBlock: @Composable () -> Unit = {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -276,7 +271,7 @@ fun MangaDetailsScreen(
                         title = manga.title,
                         refererUrl = manga.publicUrl,
                         modifier = Modifier
-                            .size(width = 112.dp, height = 160.dp)
+                            .size(width = if (isLandscapePane) 96.dp else 112.dp, height = if (isLandscapePane) 136.dp else 160.dp)
                             .clickable { showCoverPreview = true }
                     )
                     Column(
@@ -332,32 +327,9 @@ fun MangaDetailsScreen(
                 }
             }
 
-            if (seriesConflict != null) {
-                item {
-                    EditorialCard(modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Sync Position Conflict", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
-                            Text(
-                                "This device: Ch.${seriesConflict.localRecord.chapterNumber} p.${seriesConflict.localRecord.pageIndex + 1} vs " +
-                                    "${seriesConflict.remoteRecord.deviceName.ifBlank { "PC" }}: Ch.${seriesConflict.remoteRecord.chapterNumber} p.${seriesConflict.remoteRecord.pageIndex + 1}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { db.resolveConflict(seriesConflict.conflictId, useRemote = false) }) {
-                                    Text("Keep Mine")
-                                }
-                                Button(onClick = { db.resolveConflict(seriesConflict.conflictId, useRemote = true) }) {
-                                    Text("Use PC Progress")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (resumeChapter != null) {
-                val fromOtherDevice = progress != null && progress.deviceId.isNotBlank() && progress.deviceId != settings.deviceId
-                item {
+            val resumeRowBlock: @Composable () -> Unit = {
+                if (resumeChapter != null) {
+                    val fromOtherDevice = progress != null && progress.deviceId.isNotBlank() && progress.deviceId != settings.deviceId
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -394,8 +366,8 @@ fun MangaDetailsScreen(
                 }
             }
 
-            if (!manga.description.isNullOrBlank()) {
-                item {
+            val synopsisBlock: @Composable () -> Unit = {
+                if (!manga.description.isNullOrBlank()) {
                     val formattedDescription = remember(manga.description) {
                         htmlToAnnotatedString(manga.description.orEmpty())
                     }
@@ -417,6 +389,253 @@ fun MangaDetailsScreen(
                         }
                     }
                 }
+            }
+
+            if (isLandscapePane) {
+                Row(
+                    modifier = Modifier.fillMaxHeight().widthIn(max = contentMaxWidth).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.weight(0.45f).fillMaxHeight(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (isRefreshing) item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
+                        if (feedbackBanner != null) {
+                            item {
+                                EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                                    Row(Modifier.padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        Text(feedbackBanner.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                        TextButton(onClick = { feedbackBanner = null }) { Text("OK") }
+                                    }
+                                }
+                            }
+                        }
+                        if (refreshError != null) {
+                            item {
+                                EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                                    Text("Offline/Error: $refreshError", modifier = Modifier.padding(10.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                        item { heroHeaderBlock() }
+                        item { resumeRowBlock() }
+                        item { synopsisBlock() }
+                        if (manga.tags.isNotEmpty()) {
+                            item {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(manga.tags) { tag -> SuggestionChip(onClick = {}, label = { Text(tag) }) }
+                                }
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.weight(0.55f).fillMaxHeight(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (availableBranches.size > 1) {
+                            item {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    item { FilterChip(selected = selectedBranch == null, onClick = { selectedBranch = null }, label = { Text("All Branches") }) }
+                                    items(availableBranches) { branch ->
+                                        FilterChip(selected = selectedBranch == branch, onClick = { selectedBranch = branch }, label = { Text(branch) })
+                                    }
+                                }
+                            }
+                        }
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Chapters (${filteredChapters.size})", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        TextButton(
+                                            onClick = { setSortDescendingPersisted(!sortDescending) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) { Text(if (sortDescending) "Newest" else "Oldest", maxLines = 1, softWrap = false) }
+                                        TextButton(
+                                            onClick = {
+                                                val unread = filteredChapters.filter { it.chapterId !in readIds && it.url.isNotBlank() && !it.isLocallyAvailable }
+                                                triggerDownloadUnreadSafe(unread)
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) { Text("DL Unread", maxLines = 1, softWrap = false) }
+                                        IconButton(onClick = { toggleChapterGridPersisted() }, modifier = Modifier.size(34.dp)) {
+                                            Icon(
+                                                imageVector = if (chapterGridMode) AppIcons.ListView else AppIcons.Grid,
+                                                contentDescription = if (chapterGridMode) "Switch to List View" else "Switch to Thumbnail Grid View"
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(value = chapterQuery, onValueChange = { chapterQuery = it }, placeholder = { Text("Filter chapters...") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    ChapterFilterMode.entries.forEach { mode ->
+                                        FilterChip(selected = chapterFilter == mode, onClick = { chapterFilter = mode }, label = { Text(mode.label) })
+                                    }
+                                }
+                            }
+                        }
+                        if (chapterGridMode) {
+                            val gridRows = filteredChapters.chunked(2)
+                            items(gridRows, key = { row -> "lgrid_${row.first().chapterId}" }) { rowChapters ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    rowChapters.forEach { ch ->
+                                        val isRead = ch.chapterId in readIds
+                                        val isSelected = ch.chapterId in selectedChapterIds
+                                        val activeDl = downloadTasks.firstOrNull { it.chapterId == ch.chapterId && it.state in setOf("QUEUED", "DOWNLOADING") }
+                                        ChapterGridThumbnailCard(
+                                            manga = manga,
+                                            chapter = ch,
+                                            isRead = isRead,
+                                            isSelected = isSelected,
+                                            activeDownload = activeDl,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                if (selectedChapterIds.isNotEmpty()) {
+                                                    selectedChapterIds = if (isSelected) selectedChapterIds - ch.chapterId else selectedChapterIds + ch.chapterId
+                                                } else {
+                                                    val startPage = if (progress?.chapterId == ch.chapterId) progress.pageIndex else 0
+                                                    onOpenReader(manga, ch, startPage)
+                                                }
+                                            },
+                                            onLongClick = { selectedChapterIds = if (isSelected) selectedChapterIds - ch.chapterId else selectedChapterIds + ch.chapterId },
+                                            onDownload = {
+                                                downloadRepo.enqueueChapterDownload(manga, ch)
+                                                feedbackBanner = "Queued '${ch.title}' for download."
+                                            },
+                                            onDeleteOffline = { db.deleteDownloadedChapter(mangaId, ch.chapterId) }
+                                        )
+                                    }
+                                    if (rowChapters.size == 1) Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        } else {
+                        items(filteredChapters, key = { it.chapterId }) { ch ->
+                            val isRead = ch.chapterId in readIds
+                            val isSelected = ch.chapterId in selectedChapterIds
+                            val activeDl = downloadTasks.firstOrNull { it.chapterId == ch.chapterId && it.state in setOf("QUEUED", "DOWNLOADING") }
+                            EditorialCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (selectedChapterIds.isNotEmpty()) {
+                                                    selectedChapterIds = if (isSelected) selectedChapterIds - ch.chapterId else selectedChapterIds + ch.chapterId
+                                                } else {
+                                                    val startPage = if (progress?.chapterId == ch.chapterId) progress.pageIndex else 0
+                                                    onOpenReader(manga, ch, startPage)
+                                                }
+                                            },
+                                            onLongClick = { selectedChapterIds = if (isSelected) selectedChapterIds - ch.chapterId else selectedChapterIds + ch.chapterId }
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            ch.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (isRead) FontWeight.Normal else FontWeight.SemiBold,
+                                            color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            if (ch.isLocallyAvailable) "Offline CBZ (${FormatUtils.formatSizeBytes(ch.fileSizeBytes)})" else ch.scanlator?.takeIf { it.isNotBlank() } ?: "Online",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (ch.isLocallyAvailable) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Checkbox(checked = true, onCheckedChange = { selectedChapterIds = selectedChapterIds - ch.chapterId })
+                                    } else if (activeDl != null) {
+                                        CircularProgressIndicator(progress = { activeDl.progress }, modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                                    } else if (ch.isLocallyAvailable) {
+                                        IconButton(onClick = { db.deleteDownloadedChapter(mangaId, ch.chapterId) }) { Icon(AppIcons.Delete, "Remove Offline") }
+                                    } else if (ch.url.isNotBlank()) {
+                                        IconButton(onClick = {
+                                            downloadRepo.enqueueChapterDownload(manga, ch)
+                                            feedbackBanner = "Queued '${ch.title}' for download."
+                                        }) { Icon(AppIcons.Download, "Download Chapter") }
+                                    }
+                                }
+                            }
+                        }
+                        }
+                    }
+                }
+            } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxHeight().widthIn(max = contentMaxWidth).fillMaxWidth(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (isRefreshing) {
+                item { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
+            }
+
+            if (feedbackBanner != null) {
+                item {
+                    EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(feedbackBanner.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { feedbackBanner = null }) { Text("OK") }
+                        }
+                    }
+                }
+            }
+
+            if (refreshError != null) {
+                item {
+                    EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            "Offline/Error: $refreshError",
+                            modifier = Modifier.padding(12.dp),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+
+            item { heroHeaderBlock() }
+
+            if (seriesConflict != null) {
+                item {
+                    EditorialCard(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Sync Position Conflict", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
+                            Text(
+                                "This device: Ch.${seriesConflict.localRecord.chapterNumber} p.${seriesConflict.localRecord.pageIndex + 1} vs " +
+                                    "${seriesConflict.remoteRecord.deviceName.ifBlank { "PC" }}: Ch.${seriesConflict.remoteRecord.chapterNumber} p.${seriesConflict.remoteRecord.pageIndex + 1}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { db.resolveConflict(seriesConflict.conflictId, useRemote = false) }) {
+                                    Text("Keep Mine")
+                                }
+                                Button(onClick = { db.resolveConflict(seriesConflict.conflictId, useRemote = true) }) {
+                                    Text("Use PC Progress")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (resumeChapter != null) {
+                item { resumeRowBlock() }
+            }
+
+            if (!manga.description.isNullOrBlank()) {
+                item { synopsisBlock() }
             }
 
             if (manga.tags.isNotEmpty()) {
@@ -456,9 +675,9 @@ fun MangaDetailsScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
                             TextButton(
-                                onClick = { sortDescending = !sortDescending },
+                                onClick = { setSortDescendingPersisted(!sortDescending) },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Text(if (sortDescending) "Newest" else "Oldest", maxLines = 1, softWrap = false)
@@ -466,12 +685,20 @@ fun MangaDetailsScreen(
                             TextButton(
                                 onClick = {
                                     val unread = filteredChapters.filter { it.chapterId !in readIds && it.url.isNotBlank() && !it.isLocallyAvailable }
-                                    val count = downloadRepo.enqueueBatchDownload(manga, unread)
-                                    feedbackBanner = if (count > 0) "Downloading $count unread chapters." else "No online unread chapters to download."
+                                    triggerDownloadUnreadSafe(unread)
                                 },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
                                 Text("DL Unread", maxLines = 1, softWrap = false)
+                            }
+                            IconButton(
+                                onClick = { toggleChapterGridPersisted() },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (chapterGridMode) AppIcons.ListView else AppIcons.Grid,
+                                    contentDescription = if (chapterGridMode) "Switch to List View" else "Switch to Thumbnail Grid View"
+                                )
                             }
                         }
                     }
@@ -494,6 +721,41 @@ fun MangaDetailsScreen(
                 }
             }
 
+            if (chapterGridMode) {
+                val gridRows = filteredChapters.chunked(2)
+                items(gridRows, key = { row -> "pgrid_${row.first().chapterId}" }) { rowChapters ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        rowChapters.forEach { ch ->
+                            val isRead = ch.chapterId in readIds
+                            val isSelected = ch.chapterId in selectedChapterIds
+                            val activeDl = downloadTasks.firstOrNull { it.chapterId == ch.chapterId && it.state in setOf("QUEUED", "DOWNLOADING") }
+                            ChapterGridThumbnailCard(
+                                manga = manga,
+                                chapter = ch,
+                                isRead = isRead,
+                                isSelected = isSelected,
+                                activeDownload = activeDl,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    if (selectedChapterIds.isNotEmpty()) {
+                                        selectedChapterIds = if (isSelected) selectedChapterIds - ch.chapterId else selectedChapterIds + ch.chapterId
+                                    } else {
+                                        val startPage = if (progress?.chapterId == ch.chapterId) progress.pageIndex else 0
+                                        onOpenReader(manga, ch, startPage)
+                                    }
+                                },
+                                onLongClick = { selectedChapterIds = if (isSelected) selectedChapterIds - ch.chapterId else selectedChapterIds + ch.chapterId },
+                                onDownload = {
+                                    downloadRepo.enqueueChapterDownload(manga, ch)
+                                    feedbackBanner = "Queued '${ch.title}' for download."
+                                },
+                                onDeleteOffline = { db.deleteDownloadedChapter(mangaId, ch.chapterId) }
+                            )
+                        }
+                        if (rowChapters.size == 1) Spacer(Modifier.weight(1f))
+                    }
+                }
+            } else {
             items(filteredChapters, key = { it.chapterId }) { ch ->
                 val isRead = ch.chapterId in readIds
                 val isSelected = ch.chapterId in selectedChapterIds
@@ -559,12 +821,16 @@ fun MangaDetailsScreen(
                                 Icon(AppIcons.Delete, "Remove Offline", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         } else if (ch.url.isNotBlank()) {
-                            IconButton(onClick = { downloadRepo.enqueueChapterDownload(manga, ch) }) {
+                            IconButton(onClick = {
+                                downloadRepo.enqueueChapterDownload(manga, ch)
+                                feedbackBanner = "Queued '${ch.title}' for download."
+                            }) {
                                 Icon(AppIcons.Download, "Download Chapter")
                             }
                         }
                     }
                 }
+            }
             }
 
             if (relatedManga.isNotEmpty()) {
@@ -597,7 +863,37 @@ fun MangaDetailsScreen(
                 }
             }
         }
+            }
         }
+    }
+
+    pendingBatchConfirmChapters?.let { batch ->
+        AlertDialog(
+            onDismissRequest = { pendingBatchConfirmChapters = null },
+            title = { Text("Download ${batch.size} Chapters?") },
+            text = {
+                Text(
+                    "Queuing ${batch.size} chapters at once will download them safely 1-by-1 with rate-limit protection so the server doesn't block you (HTTP 429). Choose how many to queue:"
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val count = downloadRepo.enqueueBatchDownload(manga, batch.take(10))
+                    pendingBatchConfirmChapters = null
+                    feedbackBanner = "Queued next $count chapters (safe sequential mode)."
+                }) { Text("Next 10 Chapters") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = {
+                        val count = downloadRepo.enqueueBatchDownload(manga, batch)
+                        pendingBatchConfirmChapters = null
+                        feedbackBanner = "Queued all $count chapters (safe 1-by-1 queue)."
+                    }) { Text("All ${batch.size}") }
+                    TextButton(onClick = { pendingBatchConfirmChapters = null }) { Text("Cancel") }
+                }
+            }
+        )
     }
 
     if (showCoverPreview) {
@@ -853,6 +1149,111 @@ fun MangaDetailsScreen(
                     }) { Text("Accept Remote Ch.${conf.remoteChapter}") }
                 }
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChapterGridThumbnailCard(
+    manga: AndroidMangaEntity,
+    chapter: AndroidChapterEntity,
+    isRead: Boolean,
+    isSelected: Boolean,
+    activeDownload: DownloadTaskEntity?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onDownload: () -> Unit,
+    onDeleteOffline: () -> Unit
+) {
+    EditorialCard(modifier = modifier, cornerRadius = 12.dp) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(modifier = Modifier.fillMaxWidth().height(92.dp)) {
+                MangaCoverArtwork(
+                    localCoverPath = manga.coverPath,
+                    remoteCoverUrl = manga.remoteCoverUrl,
+                    title = chapter.title,
+                    refererUrl = manga.publicUrl,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Surface(
+                    color = Color.Black.copy(alpha = 0.68f),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.align(Alignment.BottomStart).padding(4.dp)
+                ) {
+                    val chTag = if (chapter.number > 0f && chapter.number % 1f == 0f) "Ch.${chapter.number.toInt()}"
+                    else if (chapter.number > 0f) "Ch.${chapter.number}"
+                    else chapter.title.take(10)
+                    Text(
+                        chTag,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                if (chapter.isLocallyAvailable) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
+                    ) {
+                        Text(
+                            "CBZ",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+                if (isSelected) {
+                    Checkbox(
+                        checked = true,
+                        onCheckedChange = null,
+                        modifier = Modifier.align(Alignment.TopEnd)
+                    )
+                }
+            }
+            Text(
+                chapter.title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (isRead) FontWeight.Normal else FontWeight.SemiBold,
+                color = if (isRead) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    if (isRead) "Read" else if (chapter.isLocallyAvailable) FormatUtils.formatSizeBytes(chapter.fileSizeBytes) else "Online",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (chapter.isLocallyAvailable) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+                if (!isSelected) {
+                    if (activeDownload != null) {
+                        CircularProgressIndicator(progress = { activeDownload.progress }, modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else if (chapter.isLocallyAvailable) {
+                        IconButton(onClick = onDeleteOffline, modifier = Modifier.size(28.dp)) {
+                            Icon(AppIcons.Delete, "Remove Offline", modifier = Modifier.size(16.dp))
+                        }
+                    } else if (chapter.url.isNotBlank()) {
+                        IconButton(onClick = onDownload, modifier = Modifier.size(28.dp)) {
+                            Icon(AppIcons.Download, "Download", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
         }
     }
 }

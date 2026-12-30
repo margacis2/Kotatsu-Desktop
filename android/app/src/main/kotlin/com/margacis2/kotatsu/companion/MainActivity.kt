@@ -1,10 +1,15 @@
 package com.margacis2.kotatsu.companion
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -12,8 +17,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +37,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.margacis2.kotatsu.android.core.network.WebViewChallengeCoordinator
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.margacis2.kotatsu.android.core.common.AndroidChapterEntity
 import com.margacis2.kotatsu.android.core.common.AndroidMangaEntity
 import com.margacis2.kotatsu.android.core.design.AppIcons
@@ -123,10 +139,15 @@ private fun KotatsuAndroidRoot(
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        AndroidAppUpdateChecker.checkForUpdate(context, app.database, force = false)
     }
     val settings by app.database.settings.collectAsState()
     val downloadTasks by app.database.downloadTasks.collectAsState()
     val transfers by app.database.transfers.collectAsState()
+    val availableAppUpdate by AndroidAppUpdateChecker.availableUpdate.collectAsState()
+    val updateStatusMessage by AndroidAppUpdateChecker.statusMessage.collectAsState()
+    val activeWebViewChallenge by WebViewChallengeCoordinator.activeChallenge.collectAsState()
+    val rootScope = rememberCoroutineScope()
 
     LaunchedEffect(settings.autoSyncEnabled, settings.syncTargetModeName, settings.cloudSyncEnabled) {
         if (settings.autoSyncEnabled && settings.syncTargetMode != com.margacis2.kotatsu.android.core.common.AndroidSyncTargetMode.LOCAL_ONLY) {
@@ -152,25 +173,35 @@ private fun KotatsuAndroidRoot(
 
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.Home) }
     val currentRoute = backStack.lastOrNull() ?: AppRoute.Home
+    var navMotionKind by remember { mutableStateOf(0) } // 0 = tab crossfade, 1 = push forward, -1 = pop back
     var pendingScannedQrUri by remember { mutableStateOf<String?>(null) }
+    var discoverTabOverride by remember { mutableIntStateOf(0) }
+    var discoverTabNonce by remember { mutableIntStateOf(0) }
 
     fun navigateTo(route: AppRoute, asRootTab: Boolean = false) {
         if (asRootTab) {
+            navMotionKind = 0
             backStack.clear()
             backStack.add(route)
         } else if (backStack.lastOrNull() != route) {
+            navMotionKind = 1
             backStack.add(route)
         }
     }
 
     fun popBack() {
         if (backStack.size > 1) {
+            navMotionKind = -1
             backStack.removeAt(backStack.lastIndex)
         }
     }
 
-    BackHandler(enabled = backStack.size > 1) {
-        popBack()
+    BackHandler(enabled = backStack.size > 1 || currentRoute != AppRoute.Home) {
+        if (backStack.size > 1) {
+            popBack()
+        } else if (currentRoute != AppRoute.Home) {
+            navigateTo(AppRoute.Home, asRootTab = true)
+        }
     }
 
     val openDetails: (AndroidMangaEntity) -> Unit = { manga ->
@@ -193,7 +224,8 @@ private fun KotatsuAndroidRoot(
     val hideChrome = currentRoute is AppRoute.Reader || currentRoute is AppRoute.QrScanner
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useRail = maxWidth >= 600.dp
+        val isCompactLandscape = maxWidth > maxHeight && maxHeight < 520.dp
+        val useRail = maxWidth >= 600.dp || isCompactLandscape
         val navContainerColor = LocalThemeExtras.current.navBarColor
         val animDuration = effectiveAnimDuration(settings, context)
 
@@ -209,7 +241,10 @@ private fun KotatsuAndroidRoot(
                         )
                         NavigationBarItem(
                             selected = currentRoute == AppRoute.Discover,
-                            onClick = { navigateTo(AppRoute.Discover, asRootTab = true) },
+                            onClick = {
+                                discoverTabOverride = 0
+                                navigateTo(AppRoute.Discover, asRootTab = true)
+                            },
                             icon = { Icon(AppIcons.Discover, "Browse") },
                             label = { Text("Browse") }
                         )
@@ -250,7 +285,10 @@ private fun KotatsuAndroidRoot(
                         )
                         NavigationRailItem(
                             selected = currentRoute == AppRoute.Discover,
-                            onClick = { navigateTo(AppRoute.Discover, asRootTab = true) },
+                            onClick = {
+                                discoverTabOverride = 0
+                                navigateTo(AppRoute.Discover, asRootTab = true)
+                            },
                             icon = { Icon(AppIcons.Discover, "Browse") },
                             label = { Text("Browse") }
                         )
@@ -345,10 +383,26 @@ private fun KotatsuAndroidRoot(
                             }
                         }
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    Crossfade(
+                    AnimatedContent(
                         targetState = currentRoute,
-                        animationSpec = tween(durationMillis = animDuration),
-                        label = "route_crossfade"
+                        transitionSpec = {
+                            if (animDuration <= 0 || targetState is AppRoute.Reader || initialState is AppRoute.Reader || targetState is AppRoute.QrScanner) {
+                                fadeIn(tween(animDuration.coerceAtMost(140))) togetherWith fadeOut(tween(animDuration.coerceAtMost(110)))
+                            } else if (navMotionKind > 0) {
+                                (slideInHorizontally(tween(animDuration, easing = FastOutSlowInEasing)) { it / 6 } +
+                                    fadeIn(tween(animDuration))) togetherWith
+                                    (slideOutHorizontally(tween(animDuration, easing = FastOutSlowInEasing)) { -it / 8 } +
+                                        fadeOut(tween((animDuration * 0.8f).toInt())))
+                            } else if (navMotionKind < 0) {
+                                (slideInHorizontally(tween(animDuration, easing = FastOutSlowInEasing)) { -it / 8 } +
+                                    fadeIn(tween(animDuration))) togetherWith
+                                    (slideOutHorizontally(tween(animDuration, easing = FastOutSlowInEasing)) { it / 6 } +
+                                        fadeOut(tween((animDuration * 0.8f).toInt())))
+                            } else {
+                                fadeIn(tween(animDuration.coerceAtMost(170))) togetherWith fadeOut(tween((animDuration * 0.7f).toInt()))
+                            }
+                        },
+                        label = "route_animated_nav"
                     ) { route ->
                         when (route) {
                             AppRoute.Home -> HomeScreen(
@@ -359,7 +413,11 @@ private fun KotatsuAndroidRoot(
                                 onOpenMangaDetails = openDetails,
                                 onOpenReader = openReader,
                                 onOpenSearch = { navigateTo(AppRoute.Search()) },
-                                onOpenDiscover = { navigateTo(AppRoute.Discover, asRootTab = true) },
+                                onOpenDiscover = {
+                                    discoverTabOverride = 2
+                                    discoverTabNonce++
+                                    navigateTo(AppRoute.Discover, asRootTab = true)
+                                },
                                 onOpenDevices = { navigateTo(AppRoute.Devices) },
                                 onOpenDownloads = { navigateTo(AppRoute.Downloads) },
                                 onOpenHistory = { navigateTo(AppRoute.History, asRootTab = true) },
@@ -369,6 +427,9 @@ private fun KotatsuAndroidRoot(
                             AppRoute.Discover -> DiscoveryScreen(
                                 db = app.database,
                                 mangaRepo = app.mangaRepo,
+                                initialTab = discoverTabOverride,
+                                tabSelectionNonce = discoverTabNonce,
+                                onOpenDownloads = { navigateTo(AppRoute.Downloads) },
                                 onOpenMangaDetails = openDetails,
                                 onOpenGlobalSearch = { navigateTo(AppRoute.Search()) }
                             )
@@ -380,11 +441,14 @@ private fun KotatsuAndroidRoot(
                                 colorManager = app.colorManager,
                                 onOpenMangaDetails = openDetails,
                                 onManageCategories = { navigateTo(AppRoute.Categories) },
-                                onOpenDownloads = { navigateTo(AppRoute.Downloads) }
+                                onOpenDownloads = { navigateTo(AppRoute.Downloads) },
+                                onOpenDevices = { navigateTo(AppRoute.Devices) },
+                                onOpenTrackersSettings = { navigateTo(AppRoute.Settings) }
                             )
 
                             AppRoute.History -> HistoryScreen(
                                 db = app.database,
+                                transferManager = app.transferManager,
                                 onOpenMangaDetails = openDetails,
                                 onOpenReader = openReader,
                                 onBack = if (!useRail) ::popBack else null
@@ -406,6 +470,7 @@ private fun KotatsuAndroidRoot(
                                 transferManager = app.transferManager,
                                 colorManager = app.colorManager,
                                 onBack = ::popBack,
+                                onOpenDownloads = { navigateTo(AppRoute.Downloads) },
                                 onOpenReader = openReader,
                                 onOpenRelatedManga = openDetails,
                                 onOpenSourceMigrationSearch = { title -> navigateTo(AppRoute.Search(title)) }
@@ -469,6 +534,7 @@ private fun KotatsuAndroidRoot(
                                 colorManager = app.colorManager,
                                 panelDetector = app.panelDetector,
                                 translationManager = app.translationManager,
+                                transferManager = app.transferManager,
                                 initialTab = route.initialTab,
                                 onBack = ::popBack
                             )
@@ -483,6 +549,12 @@ private fun KotatsuAndroidRoot(
                                 onOpenCategories = { navigateTo(AppRoute.Categories) },
                                 onOpenDevices = { navigateTo(AppRoute.Devices) },
                                 onOpenTranslationModels = { navigateTo(AppRoute.AiStudio(initialTab = 2)) },
+                                onCheckAppUpdates = {
+                                    rootScope.launch {
+                                        AndroidAppUpdateChecker.checkForUpdate(context, app.database, force = true)
+                                    }
+                                },
+                                latestUpdateTag = settings.lastCheckedAppVersionTag,
                                 onOpenAbout = { navigateTo(AppRoute.About) }
                             )
 
@@ -494,5 +566,170 @@ private fun KotatsuAndroidRoot(
                 }
             }
         }
+
+            if (activeWebViewChallenge == null && availableAppUpdate != null) {
+                val rel = availableAppUpdate!!
+                Surface(
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .widthIn(max = 520.dp)
+                        .fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Update ${rel.versionTag} Available",
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "Tap Get Update to open GitHub Release (Current: v${BuildConfig.VERSION_NAME})",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(onClick = {
+                            AndroidAppUpdateChecker.dismissPrompt()
+                            AndroidAppUpdateChecker.clearStatusMessage()
+                        }) { Text("Later") }
+                        Button(onClick = {
+                            val target = rel.apkUrl ?: rel.releasePageUrl
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }
+                            AndroidAppUpdateChecker.dismissPrompt()
+                        }) { Text("Get Update") }
+                    }
+                }
+            } else if (activeWebViewChallenge == null && updateStatusMessage != null) {
+                Surface(
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    shadowElevation = 4.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(updateStatusMessage.orEmpty(), style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f, fill = false))
+                        TextButton(onClick = { AndroidAppUpdateChecker.clearStatusMessage() }) { Text("OK") }
+                    }
+                }
+            }
+
+            FeatureTooltipsOverlay(
+                settings = settings,
+                isHomeOrMainChromeVisible = !hideChrome && primaryTabRoute != null && activeWebViewChallenge == null && availableAppUpdate == null,
+                onMarkFeatureSeen = { key ->
+                    app.database.updateSettings(
+                        settings.copy(seenTooltipFeatureKeys = settings.seenTooltipFeatureKeys + key)
+                    )
+                },
+                onSkipAllTutorials = {
+                    val allKeys = KOTATSU_FEATURE_TOOLTIPS.map { it.featureKey }.toSet()
+                    app.database.updateSettings(
+                        settings.copy(
+                            onboardingTooltipsSkipped = true,
+                            seenTooltipFeatureKeys = settings.seenTooltipFeatureKeys + allKeys
+                        )
+                    )
+                }
+            )
+
+            activeWebViewChallenge?.let { req ->
+                var latestLoadedUrl by remember(req.id) { mutableStateOf(req.url) }
+                Dialog(
+                    onDismissRequest = {
+                        WebViewChallengeCoordinator.completeInteractiveChallenge(
+                            requestId = req.id,
+                            url = latestLoadedUrl,
+                            userAgent = req.userAgent,
+                            succeeded = false
+                        ) { cookies, ua ->
+                            latestLoadedUrl.toHttpUrlOrNull()?.let { app.networkStack.saveWebViewCookies(it, cookies, ua) }
+                        }
+                    },
+                    properties = DialogProperties(usePlatformDefaultWidth = false)
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize().padding(12.dp),
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface
+                    ) {
+                        Column(Modifier.fillMaxSize()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Site Verification (${req.host})", style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        "Complete any verification below, then tap Done to resume queued chapters.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(onClick = {
+                                    WebViewChallengeCoordinator.completeInteractiveChallenge(
+                                        requestId = req.id,
+                                        url = latestLoadedUrl,
+                                        userAgent = req.userAgent,
+                                        succeeded = false
+                                    ) { cookies, ua ->
+                                        latestLoadedUrl.toHttpUrlOrNull()?.let { app.networkStack.saveWebViewCookies(it, cookies, ua) }
+                                    }
+                                }) { Text("Cancel") }
+                                Button(onClick = {
+                                    WebViewChallengeCoordinator.completeInteractiveChallenge(
+                                        requestId = req.id,
+                                        url = latestLoadedUrl,
+                                        userAgent = req.userAgent,
+                                        succeeded = true
+                                    ) { cookies, ua ->
+                                        latestLoadedUrl.toHttpUrlOrNull()?.let { app.networkStack.saveWebViewCookies(it, cookies, ua) }
+                                    }
+                                }) { Text("Done") }
+                            }
+                            HorizontalDivider()
+                            AndroidView(
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                factory = { ctx ->
+                                    WebView(ctx).apply {
+                                        this.getSettings().javaScriptEnabled = true
+                                        this.getSettings().domStorageEnabled = true
+                                        if (req.userAgent.isNotBlank()) this.getSettings().userAgentString = req.userAgent
+                                        CookieManager.getInstance().setAcceptCookie(true)
+                                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                        webViewClient = object : WebViewClient() {
+                                            override fun onPageFinished(view: WebView?, url: String?) {
+                                                if (!url.isNullOrBlank()) latestLoadedUrl = url
+                                            }
+                                        }
+                                        loadUrl(req.url)
+                                    }
+                                },
+                                update = { }
+                            )
+                        }
+                    }
+                }
+            }
     }
 }

@@ -87,6 +87,8 @@ interface PcAiOffloadHandler {
         descriptor: com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto,
         imageBytes: ByteArray
     ): com.kishore.kotatsu.companion.core.ArtifactUploadResponseDto? = null
+    fun toggleModelActive(req: com.kishore.kotatsu.companion.core.PcModelToggleRequest): com.kishore.kotatsu.companion.core.PcModelToggleResponse =
+        com.kishore.kotatsu.companion.core.PcModelToggleResponse(false, req.category, req.modelId, false, "Model toggling unavailable")
 }
 
 class PcTranslationServer(

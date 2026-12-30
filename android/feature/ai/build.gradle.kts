@@ -39,6 +39,7 @@ dependencies {
     implementation(project(":android:core:parser"))
     implementation(project(":android:core:ai"))
     implementation(project(":android:core:reader"))
+    implementation(project(":android:core:sync"))
     implementation(libs.androidx.activity.compose)
     implementation(libs.kotlinx.coroutinesAndroid)
 }

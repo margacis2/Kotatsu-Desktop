@@ -63,8 +63,9 @@ class OpusMtOnnxTranslator(
         }
     }
 
-    fun canTranslateLanguage(langCode: String): Boolean {
+    fun canTranslateLanguage(langCode: String, disabledModelIds: Set<String> = emptySet()): Boolean {
         val modelId = SharedTranslationCatalog.resolveTranslatorIdForLanguage(langCode) ?: return false
+        if (modelId in disabledModelIds) return false
         return modelManager.isModelReady(modelId)
     }
 
@@ -72,7 +73,8 @@ class OpusMtOnnxTranslator(
         items: List<TranslationInputItem>,
         sourceLanguage: String,
         chapterContextHistory: List<String>,
-        threads: Int
+        threads: Int,
+        disabledModelIds: Set<String> = emptySet()
     ): Result<TranslationBatchOutput> = withContext(Dispatchers.IO) {
         runCatching {
             val lang = LanguageScriptDetector.normalizeLang(sourceLanguage)
@@ -84,6 +86,9 @@ class OpusMtOnnxTranslator(
             }
             val modelId = SharedTranslationCatalog.resolveTranslatorIdForLanguage(lang)
                 ?: error("Unsupported offline source language '$sourceLanguage'. Configure Online or PC translation for this language.")
+            if (modelId in disabledModelIds) {
+                error("Offline translator ($modelId) is deactivated. Tap Activate in AI Studio -> Translator.")
+            }
             val spec = modelManager.validateInstalledModelFiles(modelId).getOrThrow()
 
             val outMap = LinkedHashMap<Int, String>(items.size)
@@ -799,7 +804,7 @@ class HybridTranslatorRouter(
 
         return when (settings.translationMode) {
             AndroidTranslationMode.OFFLINE -> {
-                offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads)
+                offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds)
             }
             AndroidTranslationMode.ONLINE -> {
                 if (settings.freeOnlineTranslateEnabled && !onlineTranslator.isConfigured(settings)) {
@@ -812,8 +817,8 @@ class HybridTranslatorRouter(
                         ).map { (pId, map) -> TranslationBatchOutput(pId, map) }
                     }
                     if (freeRes.isSuccess) return freeRes
-                    if (settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang)) {
-                        return offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads)
+                    if (settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                        return offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds)
                             .map { out -> out.copy(providerId = "offline_fallback(${out.providerId})") }
                     }
                     return freeRes
@@ -830,8 +835,8 @@ class HybridTranslatorRouter(
                         ).map { (pId, map) -> TranslationBatchOutput(pId, map) }
                     }
                     if (freeRes.isSuccess) freeRes else onlineRes
-                } else if (settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang)) {
-                    offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads).map { out ->
+                } else if (settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                    offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds).map { out ->
                         out.copy(providerId = "offline_fallback(${out.providerId})")
                     }
                 } else {
@@ -841,8 +846,8 @@ class HybridTranslatorRouter(
             AndroidTranslationMode.PC_SERVER -> {
                 val pcRes = pcClient.translateTextBatchViaServer(items, normLang, targetLanguage, settings)
                 if (pcRes.isSuccess) pcRes
-                else if (settings.pcTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang)) {
-                    offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads).map { out ->
+                else if (settings.pcTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                    offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds).map { out ->
                         out.copy(providerId = "offline_fallback(${out.providerId})")
                     }
                 } else {
@@ -863,8 +868,8 @@ class HybridTranslatorRouter(
                     if (freeRes.isSuccess) return freeRes
                 }
                 // 2. Local OPUS-MT ONNX model when installed for the detected script
-                if (offlineTranslator.canTranslateLanguage(normLang)) {
-                    val localRes = offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads)
+                if (offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                    val localRes = offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds)
                     if (localRes.isSuccess) return localRes
                 }
                 // 3. Fallback to optional PC server if enabled

@@ -223,3 +223,124 @@ internal fun DesktopAiTutorialDialog(onDismiss: () -> Unit) {
         }
     )
 }
+
+private data class DesktopFaqItem(
+    val category: String,
+    val question: String,
+    val answer: String
+)
+
+private val desktopFaqItems = listOf(
+    DesktopFaqItem(
+        category = "AI Translator",
+        question = "Why doesn't AI Translation start even after downloading one model?",
+        answer = "Manga translation is a 4-stage pipeline. Download at least ONE model for each stage under AI Models:\n" +
+            "1. Text Detection (e.g. RT-DETR Comic Bubble Detector)\n" +
+            "2. OCR (Manga-OCR or PP-OCRv5 for Japanese / Korean / Chinese)\n" +
+            "3. Translator (OPUS-MT offline OR Free Online Google GTX / Ollama / API)\n" +
+            "4. Inpainting (LaMa Manga Inpainting to erase source text cleanly)."
+    ),
+    DesktopFaqItem(
+        category = "AI Colorizer",
+        question = "How do Translated + Colorized modes stay independent?",
+        answer = "Original manga pages stay immutable. Switching between Original, Original + Color, Translated, and Translated + Color reads separate cached layers so colors and translated English text never overwrite each other."
+    ),
+    DesktopFaqItem(
+        category = "PC -> Mobile AI",
+        question = "How does Mobile Benchmark compare fairly with Windows PC?",
+        answer = "Pair your Android device via QR code on the same Wi-Fi/Hotspot. In Android's AI Models & Benchmark tab, enabling 'Match Same Model Only' runs the exact same ONNX model ID on both Phone and PC so timing reflects real hardware differences."
+    ),
+    DesktopFaqItem(
+        category = "Downloads",
+        question = "How does the downloader prevent HTTP 429 rate-limit errors?",
+        answer = "Pages are fetched with polite sequential pacing and automatic Retry-After exponential backoff on transient 429 / 502-504 responses instead of hammering servers simultaneously."
+    ),
+    DesktopFaqItem(
+        category = "Storage & Sync",
+        question = "How do I cap AI output caches or sync deleted history with Android?",
+        answer = "Open Settings -> Downloads & Storage to set an AI Generated Cache Limit (256 MB to Unlimited) or clear generated AI caches without deleting offline chapters. Deleting history entries automatically syncs deletion tombstones with your paired Android app."
+    )
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun DesktopFaqDialog(onDismiss: () -> Unit) {
+    val categories = remember { listOf("All") + desktopFaqItems.map { it.category }.distinct() }
+    var selectedCat by remember { mutableStateOf("All") }
+    var query by remember { mutableStateOf("") }
+    var expandedIdx by remember { mutableStateOf(0) }
+
+    val filtered = remember(selectedCat, query) {
+        val q = query.trim().lowercase()
+        desktopFaqItems.filter { item ->
+            (selectedCat == "All" || item.category == selectedCat) &&
+                (q.isEmpty() || item.question.lowercase().contains(q) || item.answer.lowercase().contains(q))
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Icon(Icons.Rounded.HelpOutline, null, tint = MaterialTheme.colorScheme.primary)
+                Column {
+                    Text("FAQ & Setup Guides", fontWeight = FontWeight.Bold)
+                    Text("4-Stage AI Translator, Downloads 429, Cache Limits & Mobile Sync", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.widthIn(min = 540.dp, max = 680.dp).heightIn(max = 520.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    placeholder = { Text("Search FAQ (e.g. translate, 429, benchmark, cache)...") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    categories.forEach { cat ->
+                        FilterChip(
+                            selected = selectedCat == cat,
+                            onClick = { selectedCat = cat; expandedIdx = 0 },
+                            label = { Text(cat) }
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    filtered.forEachIndexed { idx, item ->
+                        val expanded = expandedIdx == idx
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (expanded) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                            else MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { expandedIdx = if (expanded) -1 else idx }
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(item.question, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    Surface(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f), shape = RoundedCornerShape(6.dp)) {
+                                        Text(item.category, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                    }
+                                }
+                                AnimatedVisibility(visible = expanded) {
+                                    Text(item.answer, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Close") }
+        }
+    )
+}

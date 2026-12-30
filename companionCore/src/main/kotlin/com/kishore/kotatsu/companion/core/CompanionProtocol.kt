@@ -158,7 +158,7 @@ data class PairExchangeRequest(
     val deviceId: String,
     val deviceName: String,
     val platform: String = "ANDROID",
-    val appVersion: String = "1.0.1"
+    val appVersion: String = "1.0.3"
 )
 
 @Serializable
@@ -242,6 +242,7 @@ data class PcAiCapabilitiesDto(
     val jvmMaxMb: Long = 0L,
     val gpuName: String = "",
     val gpuVramMb: Long = 0L,
+    val gpuUsedVramMb: Long = -1L,
     val gpuLoadPercent: Int = -1,
     val directMlAvailable: Boolean = false,
     val installedTranslationModels: List<String> = emptyList(),
@@ -250,11 +251,38 @@ data class PcAiCapabilitiesDto(
     val activePanelModelId: String = "",
     val installedEnhancementModels: List<String> = emptyList(),
     val activeEnhancementModelId: String = "",
+    val pcModelDetails: List<PcModelEntryDto> = emptyList(),
     val capabilityProfile: String = "BALANCED",
     val availableRamMb: Long = 0L,
     val availableStorageMb: Long = 0L,
     val detectedBackends: List<String> = emptyList(),
     val cudaAvailable: Boolean = false
+)
+
+@Serializable
+data class PcModelEntryDto(
+    val id: String,
+    val name: String,
+    val category: String, // COLOR, PANEL, TRANSLATE, ENHANCE
+    val stage: String = "",
+    val sizeMb: Int = 0,
+    val isActive: Boolean = false
+)
+
+@Serializable
+data class PcModelToggleRequest(
+    val category: String,
+    val modelId: String,
+    val active: Boolean
+)
+
+@Serializable
+data class PcModelToggleResponse(
+    val success: Boolean,
+    val category: String = "",
+    val modelId: String = "",
+    val active: Boolean = false,
+    val message: String = ""
 )
 
 @Serializable

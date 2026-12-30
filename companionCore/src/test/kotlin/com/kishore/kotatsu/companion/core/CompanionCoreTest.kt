@@ -534,4 +534,68 @@ class CompanionCoreTest {
             srv.stop(0)
         }
     }
+
+    @Test
+    fun sourceRank_prefersHealthyFastSourcesAndOpensCircuitBreakerAfterFiveFailures() {
+        var now = 1_000_000L
+        var healthy = SourceRankStats()
+        repeat(6) {
+            healthy = SourceRank.recordSuccess(healthy, latencyMs = 280L, nowMs = now)
+        }
+        var slow = SourceRankStats()
+        repeat(6) {
+            slow = SourceRank.recordSuccess(slow, latencyMs = 4_800L, nowMs = now)
+        }
+        var broken = SourceRankStats()
+        repeat(5) { i ->
+            broken = SourceRank.recordFailure(broken, latencyMs = 1_500L, isCloudflare = true, nowMs = now + i)
+        }
+
+        assertTrue(SourceRank.isCircuitOpen(broken, now + 10L))
+        assertFalse(SourceRank.isCircuitOpen(healthy, now + 10L))
+        assertTrue(SourceRank.compositeScore(healthy, now) > SourceRank.compositeScore(slow, now))
+        assertEquals(0.0, SourceRank.compositeScore(broken, now + 10L), 0.0001)
+
+        // Circuit expires after 2 minutes for 5 consecutive failures
+        assertFalse(SourceRank.isCircuitOpen(broken, now + 2L * 60L * 1000L + 10L))
+
+        val ordered = SourceRank.orderSources(
+            candidates = listOf("BROKEN", "SLOW", "HEALTHY", "UNSEEN"),
+            statsByKey = mapOf("BROKEN" to broken, "SLOW" to slow, "HEALTHY" to healthy),
+            keyOf = { it },
+            nowMs = now + 10L
+        )
+        assertEquals("HEALTHY", ordered.first())
+        assertEquals("BROKEN", ordered.last())
+
+        val filtered = SourceRank.orderSources(
+            candidates = listOf("BROKEN", "SLOW", "HEALTHY"),
+            statsByKey = mapOf("BROKEN" to broken, "SLOW" to slow, "HEALTHY" to healthy),
+            keyOf = { it },
+            skipOpenCircuits = true,
+            nowMs = now + 10L
+        )
+        assertFalse("BROKEN" in filtered)
+    }
+
+    @Test
+    fun readingStatsBentoHelper_computesPeriodComparisonAndSevenDayBars() {
+        val today = java.time.LocalDate.of(2026, 12, 29)
+        val records = listOf(
+            ReadingActivityRecord("p1", 1L, "A", ReadingStatsCalculator.toDayKey(today.minusDays(8)), 100L, 600_000L, 20, 1, 0),
+            ReadingActivityRecord("c1", 1L, "A", ReadingStatsCalculator.toDayKey(today.minusDays(2)), 200L, 900_000L, 30, 1, 0),
+            ReadingActivityRecord("c2", 1L, "A", ReadingStatsCalculator.toDayKey(today), 300L, 300_000L, 10, 1, 0)
+        )
+        val comp = ReadingStatsBentoHelper.computePeriodComparison(records, StatsTimePeriod.WEEK, today)
+        assertTrue(comp.hasPreviousData)
+        assertEquals(1_200_000L, comp.currentDurationMs)
+        assertEquals(600_000L, comp.previousDurationMs)
+        assertEquals(100, comp.deltaPercent)
+
+        val bars = ReadingStatsBentoHelper.computeLastSevenDaysBars(records, today)
+        assertEquals(7, bars.size)
+        assertTrue(bars.last().isToday)
+        assertTrue(bars.any { it.isPeak && it.durationMs == 900_000L })
+        assertEquals("1.5K", ReadingStatsBentoHelper.formatCompactNumber(1500))
+    }
 }

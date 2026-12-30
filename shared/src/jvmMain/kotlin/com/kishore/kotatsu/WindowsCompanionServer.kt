@@ -1012,6 +1012,28 @@ class WindowsCompanionServer(
             sendJson(ex, 200, json.encodeToString(merged))
         }
 
+        srv.createContext("/api/v1/ai/models/toggle") { ex ->
+            requireAuthenticatedDevice(ex) ?: return@createContext
+            if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
+                sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                return@createContext
+            }
+            val handler = pcAiHandler
+            if (handler == null) {
+                sendJson(ex, 503, json.encodeToString(PcModelToggleResponse(false, message = "PC AI engine unavailable")))
+                return@createContext
+            }
+            runCatching {
+                val body = readBoundedBody(ex, 256 * 1024) ?: return@createContext
+                val req = json.decodeFromString<PcModelToggleRequest>(body)
+                val res = handler.toggleModelActive(req)
+                if (res.success) onDataChanged()
+                sendJson(ex, if (res.success) 200 else 400, json.encodeToString(res))
+            }.onFailure { err ->
+                sendJson(ex, 400, json.encodeToString(PcModelToggleResponse(false, message = err.message ?: "Toggle failed")))
+            }
+        }
+
         srv.createContext("/api/v1/ai/jobs") { ex ->
             requireAuthenticatedDevice(ex) ?: return@createContext
             val path = ex.requestURI.path.trimEnd('/')

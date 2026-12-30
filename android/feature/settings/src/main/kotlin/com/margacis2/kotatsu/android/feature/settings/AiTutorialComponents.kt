@@ -29,6 +29,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.margacis2.kotatsu.android.core.design.AppIcons
 import kotlinx.coroutines.delay
 
 private data class TutorialTopic(
@@ -222,6 +223,202 @@ fun AiTutorialDialog(onDismiss: () -> Unit) {
         },
         confirmButton = {
             Button(onClick = onDismiss) { Text("Got It") }
+        }
+    )
+}
+
+data class FaqItem(
+    val category: String,
+    val question: String,
+    val answer: String
+)
+
+val kotatsuFaqItems: List<FaqItem> = listOf(
+    FaqItem(
+        category = "AI Translator",
+        question = "Why doesn't AI Translation start even after downloading one model?",
+        answer = "Manga translation is a 4-stage pipeline. You must download at least ONE model from EVERY stage in AI Studio -> Models:\n" +
+            "1. Text Detection stage (e.g., Text Detector)\n" +
+            "2. OCR stage (Optical Character Recognition for Japanese / Korean / Chinese)\n" +
+            "3. Offline Translator stage (or configure Free Online / API Translator)\n" +
+            "4. Text Removal & Inpainting stage (erases original text before rendering English).\n" +
+            "Once 1 model from each of the 4 stages is downloaded and active, Translate Page & Translate Chapter work offline."
+    ),
+    FaqItem(
+        category = "AI Translator",
+        question = "Can I translate extracted OCR text using free online translators without an API key?",
+        answer = "Yes. Go to AI Studio -> Models or Settings -> AI Translation, and choose Hybrid or Free Online mode. After local Text Detection & OCR extract the speech bubbles, the app translates text lines using the free online fallback or your own OpenAI-compatible key if configured."
+    ),
+    FaqItem(
+        category = "AI Colorizer",
+        question = "Can I combine Translated text and AI Colorization on the same page?",
+        answer = "Yes. Inside the Reader toolbar tap AI -> choose Original, Original + Color, Translated, or Translated + Color. Original pages stay untouched on disk while translated text is composited onto separate cached variants so switching views never loses colors or text."
+    ),
+    FaqItem(
+        category = "AI Colorizer",
+        question = "How do I remove a manga or chapter from AI Colorization / Translation Studio?",
+        answer = "Tap the three-dot menu on any chapter chip or card in Studio. You can choose Hide Manga (hides the series from Studio without deleting offline CBZ), Delete AI Output & Hide, or Delete Offline CBZ Completely. Hidden items will stay hidden even if adjacent chapters exist."
+    ),
+    FaqItem(
+        category = "AI Models & PC",
+        question = "How do I activate, deactivate, or verify downloaded models (Mobile & PC)?",
+        answer = "Open AI Studio -> Models to download and tap Verify inside any downloaded card for an instant file/integrity check. You can also tap any model chip inside Settings -> Live Hardware Telemetry (under Mobile Downloaded Models or Paired PC Models) to activate or deactivate it in place."
+    ),
+    FaqItem(
+        category = "AI Models & PC",
+        question = "How do I run Mobile AI translation & coloring using my Windows PC GPU?",
+        answer = "Pair Mobile and Kotatsu-Redo Windows Desktop over the same Wi-Fi/Hotspot (via QR or manual code in Paired Devices). Then set AI Processing Mode to Auto or PC Only in Settings -> AI Studio. Even with 0 AI models downloaded on your phone, pages securely offload over TLS to your PC."
+    ),
+    FaqItem(
+        category = "Downloads",
+        question = "Why did a chapter download pause or wait after many pages?",
+        answer = "To prevent HTTP 429 rate-limits and server IP bans, Kotatsu downloads chapters sequentially one-by-one with polite pacing and automatic Retry-After backoff. If a site requires human verification, an in-app verification popup opens so cookies pass back automatically."
+    ),
+    FaqItem(
+        category = "Storage",
+        question = "My app storage grew large from AI colorized/translated pages. How do I cap or clear it?",
+        answer = "Open Settings -> Storage & Maintenance or AI Studio Settings. Set 'AI Generated Cache Limit' (default 512 MB, adjustable from 128 MB to Unlimited) and tap 'Clear Image & AI Page Caches'. Clearing AI caches never deletes your offline CBZ chapters or downloaded AI models."
+    ),
+    FaqItem(
+        category = "Reader & Library",
+        question = "How do I keep chapter order Oldest-first or view chapters as thumbnails?",
+        answer = "On any Manga Details page, tap the Sort button (Newest/Oldest) or the Grid/List icon above the chapter list. Your choice is saved automatically per manga even after reading chapters and returning."
+    ),
+    FaqItem(
+        category = "Sync & Updates",
+        question = "Do deleting reading history items and app update checks sync automatically?",
+        answer = "Deleting a history item shows a 3-second Undo bar; once dismissed, the deletion syncs to your paired Windows PC on the next auto/manual sync. Both Windows Desktop and Android check GitHub Releases automatically on startup and alert you when a new version is posted."
+    )
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun FaqAndGuidesDialog(
+    onDismiss: () -> Unit,
+    onReplayTooltips: (() -> Unit)? = null
+) {
+    val categories = remember { listOf("All") + kotatsuFaqItems.map { it.category }.distinct() }
+    var selectedCategory by remember { mutableStateOf("All") }
+    var query by remember { mutableStateOf("") }
+    var expandedIdx by remember { mutableIntStateOf(0) }
+
+    val filtered = remember(selectedCategory, query) {
+        val q = query.trim().lowercase()
+        kotatsuFaqItems.filter { item ->
+            (selectedCategory == "All" || item.category == selectedCategory) &&
+                (q.isEmpty() || item.question.lowercase().contains(q) || item.answer.lowercase().contains(q) || item.category.lowercase().contains(q))
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(AppIcons.BookOpen, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Column {
+                    Text("FAQ & Setup Guides", style = MaterialTheme.typography.titleLarge)
+                    Text("AI 4-stage pipeline, downloads, cache limits & sync", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 500.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    placeholder = { Text("Search FAQ (e.g. translate, 429, cache, sync)") },
+                    leadingIcon = { Icon(AppIcons.Search, contentDescription = null) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    categories.forEach { cat ->
+                        FilterChip(
+                            selected = selectedCategory == cat,
+                            onClick = { selectedCategory = cat; expandedIdx = 0 },
+                            label = { Text(cat, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (filtered.isEmpty()) {
+                        Text(
+                            "No FAQ matched \"$query\".",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    }
+                    filtered.forEachIndexed { idx, item ->
+                        val isExpanded = expandedIdx == idx
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isExpanded) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { expandedIdx = if (isExpanded) -1 else idx }
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        item.question,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            item.category,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(
+                                    visible = isExpanded,
+                                    enter = expandVertically(tween(240)) + fadeIn(tween(240)),
+                                    exit = shrinkVertically(tween(200)) + fadeOut(tween(200))
+                                ) {
+                                    Text(
+                                        item.answer,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (onReplayTooltips != null) {
+                TextButton(onClick = { onReplayTooltips(); onDismiss() }) {
+                    Text("Replay Tips")
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Close") }
         }
     )
 }

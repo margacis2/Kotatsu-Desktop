@@ -179,6 +179,19 @@ data class ChapterExportReadiness(
     val missingPages: List<Int> // 1-based page numbers
 )
 
+data class FairAiBenchmarkSample(
+    val usageCategory: String, // "Colorize", "Panel", "Translate"
+    val modelId: String,
+    val modelLabel: String,
+    val targetDevice: String, // "Phone" or PC name
+    val isPcTarget: Boolean,
+    val executionProvider: String,
+    val inferenceMs: Long,
+    val totalWallMs: Long,
+    val resolutionLabel: String,
+    val detailNote: String
+)
+
 data class DeviceHardwareCapability(
     val totalRamMb: Long,
     val availRamMb: Long,
@@ -657,9 +670,11 @@ class AndroidColorizationManager(
         runCatching {
             val spec = SharedColorizationCatalog.getSpec(modelId)
             require(isSpecReadyOnDisk(spec)) { "${spec.name} is not installed." }
+            var totalDiskBytes = 0L
             for (comp in spec.allFiles()) {
                 val f = componentFile(spec, comp)
                 require(f.exists() && f.length() > 1024L) { "Missing or empty component: ${comp.fileName}" }
+                totalDiskBytes += f.length()
                 if (comp.sha256.isNotBlank()) {
                     val actual = computeSha256(f)
                     require(actual.equals(comp.sha256, ignoreCase = true)) {
@@ -667,7 +682,7 @@ class AndroidColorizationManager(
                     }
                 }
             }
-            "Verified ${spec.name} (${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}) — SHA-256 OK"
+            "Verified ${spec.name} (${FormatUtils.formatSizeBytes(totalDiskBytes)}) — ${if (spec.allFiles().any { it.sha256.isNotBlank() }) "SHA-256 OK" else "Files Verified (${spec.allFiles().size})"} • ONNX Ready"
         }
     }
 
@@ -701,6 +716,162 @@ class AndroidColorizationManager(
         updateModelState(modelId, AndroidModelDownloadState.NotInstalled)
     }
 
+    fun isModelInstalledOnPhone(modelId: String): Boolean =
+        isSpecReadyOnDisk(SharedColorizationCatalog.getSpec(modelId))
+
+    /**
+     * Executes a genuine, uncached single-page colorization run for fair Phone vs PC benchmarking
+     * without mutating user settings or overwriting cached reader outputs.
+     */
+    suspend fun benchmarkColorModel(
+        mangaId: Long,
+        chapter: AndroidChapterEntity,
+        pageIndex: Int,
+        pageKey: String,
+        imageBytes: ByteArray,
+        contentSha256: String,
+        modelId: String,
+        onPc: Boolean
+    ): Result<FairAiBenchmarkSample> = withContext(Dispatchers.IO) {
+        runCatching {
+            currentCoroutineContext().ensureActive()
+            ImageSecurityValidator.validateImageBytes(imageBytes)
+            val s = db.settings.value
+            val spec = SharedColorizationCatalog.getSpec(modelId)
+            val style = runCatching { SharedColorStyle.valueOf(s.colorStyleName) }.getOrDefault(SharedColorStyle.NATURAL_ANIME)
+            val preset = runCatching { SharedContentPreset.valueOf(s.colorPresetName) }.getOrDefault(SharedContentPreset.AUTO)
+                .let { if (it == SharedContentPreset.AUTO) SharedContentPreset.MANGA else it }
+            val execPref = runCatching { AndroidExecutionPreference.valueOf(s.executionPref) }.getOrDefault(AndroidExecutionPreference.AUTO)
+            val budget = resolveEffectiveAiBudget(s)
+            val sourceBitmap = decodeBoundedBitmap(imageBytes, maxSide = (budget.longSide * 3).coerceIn(1024, 1600))
+                ?: error("Unable to decode benchmark manga page.")
+            val origW = sourceBitmap.width
+            val origH = sourceBitmap.height
+            try {
+                if (onPc) {
+                    val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
+                        ?: error("No active paired Windows PC connected.")
+                    val pcCap = refreshPcCapabilities(force = true)
+                        ?: error(_pcStatusError.value ?: "Paired PC (${activePc.pcName}) unreachable.")
+                    if (!pcCap.colorizationReady) {
+                        error("PC (${pcCap.pcName}) has no AI colorization model installed.")
+                    }
+                    val transferBytes = if (imageBytes.size > 4 * 1024 * 1024) {
+                        val baos = java.io.ByteArrayOutputStream()
+                        sourceBitmap.compress(Bitmap.CompressFormat.JPEG, 92, baos)
+                        baos.toByteArray()
+                    } else imageBytes
+                    val reqDto = PcColorizePageRequest(
+                        mangaId = mangaId,
+                        chapterId = chapter.chapterId,
+                        pageIndex = pageIndex,
+                        pageSha256 = contentSha256,
+                        modelId = spec.id,
+                        presetName = s.colorPresetName,
+                        styleName = s.colorStyleName,
+                        longSideResolution = budget.longSide.coerceIn(384, 768),
+                        preserveLineArt = s.colorPreserveLineArt,
+                        descreenBeforeColorize = s.descreenBeforeColorize,
+                        sourceVariant = ColorizationTaskIdentity.SOURCE_ORIGINAL,
+                        imageWidth = origW,
+                        imageHeight = origH,
+                        imageBase64 = android.util.Base64.encodeToString(transferBytes, android.util.Base64.NO_WRAP),
+                        jobId = "bench_col_${System.currentTimeMillis()}"
+                    )
+                    val wallT0 = System.currentTimeMillis()
+                    val resp = companionApi.remoteColorizePage(activePc, reqDto).getOrThrow()
+                    val totalWall = (System.currentTimeMillis() - wallT0).coerceAtLeast(1L)
+                    val pcInf = resp.processingMs.coerceAtLeast(1L)
+                    FairAiBenchmarkSample(
+                        usageCategory = "Colorize",
+                        modelId = resp.modelUsed.ifBlank { spec.id },
+                        modelLabel = "${spec.name} (${pcCap.pcName})",
+                        targetDevice = pcCap.pcName,
+                        isPcTarget = true,
+                        executionProvider = resp.executionProvider.ifBlank { "PC GPU/CPU" },
+                        inferenceMs = pcInf,
+                        totalWallMs = totalWall,
+                        resolutionLabel = "${budget.longSide.coerceIn(384, 768)}px (${origW}x${origH})",
+                        detailNote = "PC compute ${pcInf}ms • Wi-Fi round-trip ${totalWall}ms"
+                    )
+                } else {
+                    if (!isSpecReadyOnDisk(spec)) {
+                        error("${spec.name} is not downloaded on phone.")
+                    }
+                    val rawOrigPixels = IntArray(origW * origH)
+                    sourceBitmap.getPixels(rawOrigPixels, 0, origW, 0, 0, origW, origH)
+                    val prepared = ColorizationPixelCore.prepareInputs(
+                        argbPixels = rawOrigPixels,
+                        origW = origW,
+                        origH = origH,
+                        spec = spec,
+                        longSide = budget.longSide,
+                        style = style,
+                        customPalette = SharedCustomPalette(),
+                        referenceColors = emptyList(),
+                        preset = preset
+                    )
+                    val wallT0 = System.currentTimeMillis()
+                    val infMs: Long
+                    val providerUsed: String
+                    val outPair = inferenceMutex.withLock {
+                        currentCoroutineContext().ensureActive()
+                        val infT0 = System.currentTimeMillis()
+                        val out = runOnnxInferenceWithFallback(
+                            spec = spec,
+                            prepared = prepared,
+                            origPixels = rawOrigPixels,
+                            origW = origW,
+                            origH = origH,
+                            execPref = execPref,
+                            threads = budget.threads,
+                            pageKey = "$pageKey|bench",
+                            style = style,
+                            preset = preset,
+                            mangaId = mangaId
+                        )
+                        infMs = (System.currentTimeMillis() - infT0).coerceAtLeast(1L)
+                        providerUsed = activeProviderLabel
+                        out
+                    }
+                    ColorizationPixelCore.decodeAndRestoreInk(
+                        output = outPair.first,
+                        prepared = prepared,
+                        spec = spec,
+                        origArgb = rawOrigPixels,
+                        origW = origW,
+                        origH = origH,
+                        preserveLineArt = s.colorPreserveLineArt,
+                        style = style,
+                        customPalette = SharedCustomPalette(),
+                        preset = preset
+                    )
+                    val totalWall = (System.currentTimeMillis() - wallT0).coerceAtLeast(1L)
+                    FairAiBenchmarkSample(
+                        usageCategory = "Colorize",
+                        modelId = spec.id,
+                        modelLabel = "${spec.name} (Phone)",
+                        targetDevice = "Phone",
+                        isPcTarget = false,
+                        executionProvider = providerUsed,
+                        inferenceMs = infMs,
+                        totalWallMs = totalWall,
+                        resolutionLabel = "${prepared.contentW}x${prepared.contentH} -> ${origW}x${origH}",
+                        detailNote = "ONNX ${infMs}ms • Pre/Post ${totalWall - infMs}ms"
+                    )
+                }
+            } finally {
+                sourceBitmap.recycle()
+            }
+        }
+    }
+
+    fun unloadActiveModelSession() {
+        runCatching { ortSession?.close() }
+        ortSession = null
+        ortSessionKey = ""
+    }
+
     fun buildTaskIdentity(
         mangaId: Long,
         chapter: AndroidChapterEntity,
@@ -709,6 +880,7 @@ class AndroidColorizationManager(
         s: AndroidSettings = db.settings.value,
         sourceVariant: String = ColorizationTaskIdentity.SOURCE_ORIGINAL
     ): ColorizationTaskIdentity {
+        val deactivated = s.activeColorModelId.isBlank()
         val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
         return ColorizationTaskIdentity(
             mangaId = mangaId,
@@ -716,8 +888,8 @@ class AndroidColorizationManager(
             archiveSha256 = chapter.archiveSha256,
             pageIndex = pageIndex,
             pageContentSha256 = pageContentSha256,
-            modelId = spec.id,
-            modelVersion = spec.formatLabel,
+            modelId = if (deactivated) "deactivated" else spec.id,
+            modelVersion = if (deactivated) "off" else spec.formatLabel,
             presetName = s.colorPresetName,
             styleName = s.colorStyleName,
             qualityScale = s.colorizeQualityScale,
@@ -771,8 +943,28 @@ class AndroidColorizationManager(
             check(ok && isValidColorImageFile(tmp)) { "Failed to write complete PNG image." }
             if (dest.exists()) dest.delete()
             check(tmp.renameTo(dest)) { "Failed to commit PNG file ${dest.name}" }
+            enforceAiCacheLimitLocked()
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
+    private fun enforceAiCacheLimitLocked() {
+        val maxMb = db.settings.value.aiCacheMaxSizeMb
+        if (maxMb <= 0) return
+        val maxBytes = maxMb.toLong() * 1024L * 1024L
+        val roots = listOf(
+            File(db.appFilesDir, "colorization/cache"),
+            File(db.appFilesDir, "translation/cache"),
+            File(db.appFilesDir, "panel_cache")
+        )
+        val files = roots.filter { it.exists() }.flatMap { it.walkTopDown().filter { f -> f.isFile }.toList() }
+        var total = files.sumOf { it.length() }
+        if (total <= maxBytes) return
+        for (f in files.sortedBy { it.lastModified() }) {
+            if (total <= maxBytes) break
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) total -= len
         }
     }
 
@@ -1004,9 +1196,13 @@ class AndroidColorizationManager(
             currentCoroutineContext().ensureActive()
             ImageSecurityValidator.validateImageBytes(imageBytes)
             val s = db.settings.value
+            val isColorModelDeactivated = s.activeColorModelId.isBlank()
             val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
             val offloadMode = s.pcAiOffloadMode
             val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
+            if (isColorModelDeactivated && (offloadMode == AndroidPcAiOffloadMode.PHONE_ONLY || activePc == null)) {
+                error("AI colorization model is deactivated. Tap Activate in AI Studio -> Color Models.")
+            }
 
             val preset = runCatching { SharedContentPreset.valueOf(s.colorPresetName) }.getOrDefault(SharedContentPreset.AUTO)
             val resolvedPreset = if (preset == SharedContentPreset.AUTO) SharedContentPreset.MANGA else preset
@@ -1256,6 +1452,9 @@ class AndroidColorizationManager(
                     error("No active paired PC connected. Pair on Wi-Fi / Hotspot or switch to Auto / Phone mode.")
                 }
 
+                if (s.activeColorModelId.isBlank()) {
+                    error("AI colorization model is deactivated on phone. Tap Activate in AI Studio -> Color Models.")
+                }
                 if (!isSpecReadyOnDisk(spec)) {
                     val pcHint = _pcStatusError.value?.let { " (PC status: $it)" } ?: ""
                     error("${spec.name} is not downloaded on phone$pcHint.")
@@ -1382,10 +1581,11 @@ class AndroidColorizationManager(
         pageHashAndBytesLoader: suspend (Int) -> Pair<ByteArray, String>
     ) {
         val s = db.settings.value
+        val modelActive = s.activeColorModelId.isNotBlank()
         val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
-        val hasLocalOrPc = isSpecReadyOnDisk(spec) || isPcOffloadAvailable(s)
+        val hasLocalOrPc = (modelActive && isSpecReadyOnDisk(spec)) || isPcOffloadAvailable(s)
         if (!s.autoColorizeEnabled || !hasLocalOrPc || totalPages <= 0) {
-            if (!s.autoColorizeEnabled) cancelAutoQueue()
+            if (!s.autoColorizeEnabled || !hasLocalOrPc) cancelAutoQueue()
             return
         }
         val budget = resolveEffectiveAiBudget(s)
@@ -1471,8 +1671,21 @@ class AndroidColorizationManager(
         onPageCompleted: (suspend (Int, File, ColorizationTaskIdentity?) -> Unit)? = null
     ) {
         if (chapterJobs[chapterId]?.isActive == true) return
-        val spec = SharedColorizationCatalog.getSpec(db.settings.value.activeColorModelId)
-        if (!isSpecReadyOnDisk(spec) && !isPcOffloadAvailable()) {
+        val s = db.settings.value
+        val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
+        if (s.activeColorModelId.isBlank() && !isPcOffloadAvailable()) {
+            updateChapterProgress(
+                chapterId,
+                AndroidChapterColorProgress(
+                    completed = 0,
+                    total = totalPages,
+                    isRunning = false,
+                    errorMessage = "AI colorization model is deactivated. Tap Activate in AI Studio -> Color Models."
+                )
+            )
+            return
+        }
+        if ((s.activeColorModelId.isBlank() || !isSpecReadyOnDisk(spec)) && !isPcOffloadAvailable()) {
             updateChapterProgress(
                 chapterId,
                 AndroidChapterColorProgress(
@@ -1502,8 +1715,9 @@ class AndroidColorizationManager(
         mangaId: Long,
         chapter: AndroidChapterEntity
     ): Boolean {
-        val spec = SharedColorizationCatalog.getSpec(db.settings.value.activeColorModelId)
-        if (!isSpecReadyOnDisk(spec) && !isPcOffloadAvailable()) {
+        val s = db.settings.value
+        val spec = SharedColorizationCatalog.getSpec(s.activeColorModelId)
+        if ((s.activeColorModelId.isBlank() || !isSpecReadyOnDisk(spec)) && !isPcOffloadAvailable()) {
             updateChapterProgress(
                 chapter.chapterId,
                 AndroidChapterColorProgress(
@@ -1511,7 +1725,11 @@ class AndroidColorizationManager(
                     total = chapter.pageCount.coerceAtLeast(1),
                     isRunning = false,
                     isBackgroundWorker = true,
-                    errorMessage = "${spec.name} is not downloaded yet and no paired PC is connected."
+                    errorMessage = if (s.activeColorModelId.isBlank()) {
+                        "AI colorization model is deactivated. Tap Activate in AI Studio -> Color Models."
+                    } else {
+                        "${spec.name} is not downloaded yet and no paired PC is connected."
+                    }
                 )
             )
             return false

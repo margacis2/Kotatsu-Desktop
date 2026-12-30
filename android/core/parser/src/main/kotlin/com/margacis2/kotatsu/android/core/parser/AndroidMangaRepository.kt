@@ -52,10 +52,18 @@ data class SourceHealthRecord(
     val lastErrorAt: Long = 0L,
     val lastLatencyMs: Long = -1L,
     val consecutiveFailures: Int = 0,
-    val lastErrorMessage: String? = null
+    val lastErrorMessage: String? = null,
+    val totalOk: Int = 0,
+    val totalFail: Int = 0,
+    val latencyEmaMs: Double = -1.0,
+    val rankScore: Double = 0.50,
+    val circuitOpenUntilMs: Long = 0L
 ) {
     val isHealthy: Boolean
         get() = consecutiveFailures == 0 && lastSuccessAt > 0L
+
+    val isCircuitOpen: Boolean
+        get() = circuitOpenUntilMs > System.currentTimeMillis()
 }
 
 data class RegisteredLanguageSummary(
@@ -260,11 +268,34 @@ class AndroidMangaRepository(
         disabledSourceNames: Set<String> = db.settings.value.disabledSourceNames,
         includeDisabled: Boolean = true
     ): List<MangaParserSource> {
-        val recommended = listOf(
-            MangaParserSource.MANGATOWN,
-            MangaParserSource.MANGAFOXFULL,
-            MangaParserSource.MANGADEX,
-            MangaParserSource.WEEBCENTRAL
+        val recommendedNames = listOf(
+            "MANGATOWN",
+            "WEEBCENTRAL",
+            "MANGADEX",
+            "MANGAFOXFULL",
+            "MANGABUDDY",
+            "MANGAPILL",
+            "MANGAFIRE",
+            "MANGAKAKALOT",
+            "MANGANELO",
+            "MANGAHERE",
+            "MANGAREADER",
+            "MANGALIFE",
+            "MANGASEE",
+            "BATOTO",
+            "COMICK",
+            "ASURASCANS",
+            "REAPERSCANS",
+            "FLAMESCANS",
+            "WEBTOON",
+            "WEBTOONS",
+            "DYNASTYSCANS",
+            "ACOMICS",
+            "TAPAS",
+            "MANGAPLUS",
+            "READM",
+            "TOONILY",
+            "MANHWACLAN"
         )
         val normLangs = selectedLanguages.map { it.trim().lowercase() }.filter { it.isNotBlank() && it != "all" }.toSet()
         val entries = MangaParserSource.entries.filter { source ->
@@ -279,8 +310,15 @@ class AndroidMangaRepository(
         }
         return entries.distinctBy { it.name }.sortedWith(
             compareBy<MangaParserSource> { src ->
-                val idx = recommended.indexOf(src)
-                if (idx >= 0) idx else Int.MAX_VALUE
+                val exactIdx = recommendedNames.indexOfFirst { src.name.equals(it, ignoreCase = true) }
+                if (exactIdx >= 0) exactIdx else Int.MAX_VALUE
+            }.thenBy { src ->
+                val loc = src.locale.trim().lowercase()
+                when {
+                    loc.startsWith("en") -> 0
+                    loc.isBlank() -> 1
+                    else -> 2
+                }
             }.thenBy { it.title.lowercase() }
         )
     }
@@ -422,7 +460,13 @@ class AndroidMangaRepository(
                     }
                     val filtered = if (hideNsfw) safeList.filterNot { isNsfwManga(it) } else safeList
                     val elapsed = System.currentTimeMillis() - startedAt
-                    recordHealth(source.name, success = true, latencyMs = elapsed, err = null)
+                    recordHealth(
+                        sourceName = source.name,
+                        success = true,
+                        latencyMs = elapsed,
+                        err = null,
+                        isEmpty = safeList.isEmpty()
+                    )
                     MangaBrowsePage(items = filtered, sourceError = null, latencyMs = elapsed)
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
@@ -503,8 +547,9 @@ class AndroidMangaRepository(
     ): Flow<SourceSearchResult> = channelFlow {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank() && filter.isEmpty()) return@channelFlow
+        val orderedSources = coordinator.orderSources(sources, skipOpenCircuits = false)
         val semaphore = Semaphore(maxConcurrent.coerceIn(1, 8))
-        sources.forEach { source ->
+        orderedSources.forEach { source ->
             launch(Dispatchers.IO) {
                 semaphore.withPermit {
                     currentCoroutineContext().ensureActive()
@@ -540,66 +585,77 @@ class AndroidMangaRepository(
         }
     }
 
-    suspend fun getMangaDetails(parserManga: Manga): Result<LoadedMangaDetails> = withContext(Dispatchers.IO) {
+    suspend fun getMangaDetails(
+        parserManga: Manga,
+        forceRefresh: Boolean = false
+    ): Result<LoadedMangaDetails> = withContext(Dispatchers.IO) {
         runCatching {
-            val source = resolveParserSource(parserManga.source)
-                ?: error("Unsupported manga source '${parserManga.source.name}'")
-            val parser = getParser(source)
-            val detailed = withTimeoutOrNull(20_000L) { parser.getDetails(parserManga) } ?: parserManga
-            registerImageHost(detailed.coverUrl, source)
-            registerImageHost(detailed.largeCoverUrl, source)
-            val rawChapters = detailed.chapters.orEmpty()
-            val langFiltered = filterChaptersByLanguage(source, rawChapters)
-            val entities = toAndroidChapters(detailed.id, source.name, langFiltered)
-            val existing = db.mangaList.value.firstOrNull { it.mangaId == detailed.id }
-            val mangaEntity = toAndroidMangaEntity(detailed, existing)
-            db.saveOnlineChapters(mangaEntity, entities)
+            coordinator.detailsCache.getOrLoad(
+                key = parserManga.id,
+                forceRefresh = forceRefresh
+            ) {
+                val source = resolveParserSource(parserManga.source)
+                    ?: error("Unsupported manga source '${parserManga.source.name}'")
+                val parser = getParser(source)
+                val detailed = withTimeoutOrNull(20_000L) { parser.getDetails(parserManga) } ?: parserManga
+                registerImageHost(detailed.coverUrl, source)
+                registerImageHost(detailed.largeCoverUrl, source)
+                val rawChapters = detailed.chapters.orEmpty()
+                val langFiltered = filterChaptersByLanguage(source, rawChapters)
+                val entities = toAndroidChapters(detailed.id, source.name, langFiltered)
+                val existing = db.mangaList.value.firstOrNull { it.mangaId == detailed.id }
+                val mangaEntity = toAndroidMangaEntity(detailed, existing)
+                db.saveOnlineChapters(mangaEntity, entities)
 
-            val related = runCatching {
-                withTimeoutOrNull(8_000L) { parser.getRelatedManga(detailed) }.orEmpty()
-            }.getOrDefault(emptyList())
+                val related = runCatching {
+                    withTimeoutOrNull(8_000L) { parser.getRelatedManga(detailed) }.orEmpty()
+                }.getOrDefault(emptyList())
 
-            val branches = langFiltered.mapNotNull { it.branch?.trim()?.takeIf { b -> b.isNotBlank() } }.distinct()
-            LoadedMangaDetails(
-                parserManga = detailed,
-                entity = db.mangaList.value.firstOrNull { it.mangaId == detailed.id } ?: mangaEntity,
-                chapters = db.chaptersByManga.value[detailed.id].orEmpty().ifEmpty { entities },
-                parserChapters = langFiltered,
-                branches = branches,
-                relatedManga = if (db.settings.value.hideNsfw) related.filterNot { isNsfwManga(it) } else related
-            )
+                val branches = langFiltered.mapNotNull { it.branch?.trim()?.takeIf { b -> b.isNotBlank() } }.distinct()
+                LoadedMangaDetails(
+                    parserManga = detailed,
+                    entity = db.mangaList.value.firstOrNull { it.mangaId == detailed.id } ?: mangaEntity,
+                    chapters = db.chaptersByManga.value[detailed.id].orEmpty().ifEmpty { entities },
+                    parserChapters = langFiltered,
+                    branches = branches,
+                    relatedManga = if (db.settings.value.hideNsfw) related.filterNot { isNsfwManga(it) } else related
+                )
+            }
         }
     }
 
     suspend fun refreshMangaDetailsFromEntity(entity: AndroidMangaEntity): Result<LoadedMangaDetails> {
         val stub = toParserManga(entity)
             ?: return Result.failure(IllegalStateException("Source '${entity.sourceName}' is offline/local."))
-        return getMangaDetails(stub)
+        return getMangaDetails(stub, forceRefresh = true)
     }
 
     suspend fun getChapterPages(chapter: AndroidChapterEntity): Result<List<MangaPage>> = withContext(Dispatchers.IO) {
         runCatching {
-            val source = findSourceByName(chapter.sourceName)
-                ?: error("Local-only chapter '${chapter.title}' has no online source '${chapter.sourceName}'.")
-            val parser = getParser(source)
-            val pChapter = MangaChapter(
-                id = chapter.chapterId,
-                title = chapter.title,
-                number = chapter.number,
-                volume = chapter.volume,
-                url = chapter.url,
-                scanlator = chapter.scanlator,
-                uploadDate = chapter.uploadDate,
-                branch = chapter.branch,
-                source = source
-            )
-            val pages = withTimeoutOrNull(18_000L) { parser.getPages(pChapter) }
-                ?: error("Timed out loading chapter pages from ${source.title}")
-            pages.forEach { p ->
-                registerImageHost(p.url, source)
-                registerImageHost(p.preview, source)
+            val cacheKey = "${chapter.sourceName}|${chapter.chapterId}|${chapter.url}"
+            coordinator.pagesCache.getOrLoad(key = cacheKey) {
+                val source = findSourceByName(chapter.sourceName)
+                    ?: error("Local-only chapter '${chapter.title}' has no online source '${chapter.sourceName}'.")
+                val parser = getParser(source)
+                val pChapter = MangaChapter(
+                    id = chapter.chapterId,
+                    title = chapter.title,
+                    number = chapter.number,
+                    volume = chapter.volume,
+                    url = chapter.url,
+                    scanlator = chapter.scanlator,
+                    uploadDate = chapter.uploadDate,
+                    branch = chapter.branch,
+                    source = source
+                )
+                val pages = withTimeoutOrNull(18_000L) { parser.getPages(pChapter) }
+                    ?: error("Timed out loading chapter pages from ${source.title}")
+                pages.forEach { p ->
+                    registerImageHost(p.url, source)
+                    registerImageHost(p.preview, source)
+                }
+                pages
             }
-            pages
         }
     }
 
@@ -763,13 +819,85 @@ class AndroidMangaRepository(
         return filtered.ifEmpty { chapters }
     }
 
-    private fun recordHealth(sourceName: String, success: Boolean, latencyMs: Long, err: String?) {
+    private val coordinator by lazy {
+        DiscoverAndRankCoordinator(java.io.File(db.appFilesDir, "discover_cache_root").apply { mkdirs() })
+    }
+
+    internal fun registerImageHostFromCache(url: String?, source: MangaParserSource) {
+        registerImageHost(url, source)
+    }
+
+    fun rankSources(
+        sources: List<MangaParserSource>,
+        skipOpenCircuits: Boolean = false
+    ): List<MangaParserSource> = coordinator.orderSources(sources, skipOpenCircuits = skipOpenCircuits)
+
+    fun observeDiscoverFeed(
+        selectedLanguages: Set<String> = db.settings.value.selectedBrowseLanguages,
+        hideNsfw: Boolean = db.settings.value.hideNsfw,
+        forceRefresh: Boolean = false
+    ): Flow<DiscoverFeedState> {
+        val pool = getCatalogSources(
+            selectedLanguages = selectedLanguages,
+            hideNsfw = hideNsfw,
+            includeDisabled = false
+        )
+        return coordinator.streamMultiSourceDiscover(
+            repo = this,
+            sources = pool,
+            hideNsfw = hideNsfw,
+            forceRefresh = forceRefresh
+        )
+    }
+
+    fun clearDiscoverCache() {
+        coordinator.discoverCache.clearAll()
+        coordinator.detailsCache.clear()
+        coordinator.pagesCache.clear()
+    }
+
+    private fun recordHealth(
+        sourceName: String,
+        success: Boolean,
+        latencyMs: Long,
+        err: String?,
+        isEmpty: Boolean = false
+    ) {
         val now = System.currentTimeMillis()
+        val isCf = err != null && (err.contains("Cloudflare", ignoreCase = true) || err.contains("403"))
+        val rankStats = coordinator.recordResult(
+            sourceName = sourceName,
+            success = success,
+            latencyMs = latencyMs,
+            isEmpty = isEmpty,
+            isCloudflare = isCf
+        )
+        val score = com.kishore.kotatsu.companion.core.SourceRank.compositeScore(rankStats, now)
         val prev = _healthRecords.value[sourceName] ?: SourceHealthRecord(sourceName)
         val updated = if (success) {
-            prev.copy(lastSuccessAt = now, lastLatencyMs = latencyMs, consecutiveFailures = 0, lastErrorMessage = null)
+            prev.copy(
+                lastSuccessAt = now,
+                lastLatencyMs = latencyMs,
+                consecutiveFailures = 0,
+                lastErrorMessage = null,
+                totalOk = rankStats.okCount,
+                totalFail = rankStats.failCount,
+                latencyEmaMs = rankStats.latencyEmaMs,
+                rankScore = score,
+                circuitOpenUntilMs = rankStats.breakerOpenUntilMs
+            )
         } else {
-            prev.copy(lastErrorAt = now, lastLatencyMs = latencyMs, consecutiveFailures = prev.consecutiveFailures + 1, lastErrorMessage = err)
+            prev.copy(
+                lastErrorAt = now,
+                lastLatencyMs = latencyMs,
+                consecutiveFailures = rankStats.consecutiveFails,
+                lastErrorMessage = err,
+                totalOk = rankStats.okCount,
+                totalFail = rankStats.failCount,
+                latencyEmaMs = rankStats.latencyEmaMs,
+                rankScore = score,
+                circuitOpenUntilMs = rankStats.breakerOpenUntilMs
+            )
         }
         _healthRecords.value = _healthRecords.value + (sourceName to updated)
     }

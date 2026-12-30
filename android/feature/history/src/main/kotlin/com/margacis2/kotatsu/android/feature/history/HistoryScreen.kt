@@ -26,14 +26,19 @@ import com.margacis2.kotatsu.android.core.common.FormatUtils
 import com.margacis2.kotatsu.android.core.database.HistoryEntryEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.design.*
+import com.margacis2.kotatsu.android.core.sync.TransferManager
 import com.kishore.kotatsu.companion.core.ReadingStatsCalculator
 import com.kishore.kotatsu.companion.core.StatsTimePeriod
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun HistoryScreen(
     db: KotatsuAndroidDatabase,
+    transferManager: TransferManager? = null,
     onOpenMangaDetails: (AndroidMangaEntity) -> Unit,
     onOpenReader: (AndroidMangaEntity, AndroidChapterEntity, Int) -> Unit,
     onBack: (() -> Unit)? = null
@@ -76,13 +81,30 @@ fun HistoryScreen(
         if (removed.isNotEmpty()) {
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
-                val res = snackbarHostState.showSnackbar(
-                    message = message,
-                    actionLabel = "Undo",
-                    duration = SnackbarDuration.Short
-                )
-                if (res == SnackbarResult.ActionPerformed) {
-                    db.restoreHistoryEntries(removed)
+                var undone = false
+                val snackJob = launch {
+                    val res = snackbarHostState.showSnackbar(
+                        message = message,
+                        actionLabel = "Undo",
+                        duration = SnackbarDuration.Indefinite
+                    )
+                    if (res == SnackbarResult.ActionPerformed) {
+                        undone = true
+                        db.restoreHistoryEntries(removed)
+                    }
+                }
+                delay(3000L)
+                if (snackJob.isActive) {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                }
+                snackJob.join()
+                if (!undone && transferManager != null && db.settings.value.syncTargetMode != com.margacis2.kotatsu.android.core.common.AndroidSyncTargetMode.LOCAL_ONLY) {
+                    val pc = db.pairedPcs.value.firstOrNull { it.isActive }
+                    if (pc != null) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { transferManager.api.syncProgressWithPc(pc) }
+                        }
+                    }
                 }
             }
         }
@@ -138,101 +160,277 @@ fun HistoryScreen(
         }
     ) { padding ->
         if (showStatsView) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Track Reading Activity", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Local-only reading time, pages & streaks",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = settings.trackReadingActivity,
-                        onCheckedChange = { db.updateSettings(settings.copy(trackReadingActivity = it)) }
-                    )
-                }
+            val comparison = remember(readingActivity, selectedPeriod) {
+                com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.computePeriodComparison(
+                    records = readingActivity,
+                    period = selectedPeriod
+                )
+            }
+            val sevenDayBars = remember(readingActivity) {
+                com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.computeLastSevenDaysBars(
+                    records = readingActivity
+                )
+            }
+            val selectedPeriodIndex = StatsTimePeriod.entries.indexOf(selectedPeriod).coerceAtLeast(0)
+            val tabularStyle = MaterialTheme.typography.headlineSmall.copy(
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum"
+            )
 
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(StatsTimePeriod.entries) { period ->
-                        FilterChip(
-                            selected = selectedPeriod == period,
-                            onClick = { selectedPeriod = period },
-                            label = { Text(period.label) }
-                        )
-                    }
-                }
+            BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(padding)) {
+                val isLandscapePane = maxWidth >= 680.dp || (maxWidth > maxHeight && maxHeight < 520.dp)
 
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    EditorialCard(Modifier.weight(1f)) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Reading Time", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                            Text(ReadingStatsCalculator.formatDuration(statsSummary.totalDurationMs), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                            Text("${statsSummary.sessionsCount} session(s)", style = MaterialTheme.typography.labelSmall)
+                val kpiSection: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Track Reading Activity", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "Local-only reading time, pages & streaks",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = settings.trackReadingActivity,
+                                    onCheckedChange = { db.updateSettings(settings.copy(trackReadingActivity = it)) }
+                                )
+                            }
                         }
-                    }
-                    EditorialCard(Modifier.weight(1f)) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Pages Read", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                            Text("${statsSummary.totalPagesRead}", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                            Text("${statsSummary.chaptersCompleted} ch • ${statsSummary.mangaCompleted} completed", style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
 
-                EditorialCard(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("Current Streak", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                            Text("${statsSummary.currentStreakDays} day(s)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text("Longest Streak", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                            Text("${statsSummary.longestStreakDays} day(s)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                EditorialCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Daily Activity (Last 12 Weeks)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        val weeks = statsSummary.heatmapDays.chunked(7)
-                        Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        SecondaryScrollableTabRow(
+                            selectedTabIndex = selectedPeriodIndex,
+                            edgePadding = 0.dp
                         ) {
-                            weeks.forEach { week ->
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    week.forEach { cell ->
-                                        val col = when (cell.level) {
-                                            1 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
-                                            2 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
-                                            3 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
-                                            4 -> MaterialTheme.colorScheme.primary
+                            StatsTimePeriod.entries.forEach { period ->
+                                Tab(
+                                    selected = selectedPeriod == period,
+                                    onClick = { selectedPeriod = period },
+                                    text = { Text(period.label, maxLines = 1) }
+                                )
+                            }
+                        }
+
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedCard(Modifier.weight(1f)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Reading Time", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(ReadingStatsCalculator.formatDuration(statsSummary.totalDurationMs), style = tabularStyle)
+                                    val subtitle = if (comparison.hasPreviousData) {
+                                        val sign = if (comparison.deltaPercent >= 0) "+" else ""
+                                        "$sign${comparison.deltaPercent}% vs prior • ${statsSummary.sessionsCount} sess"
+                                    } else {
+                                        "${statsSummary.sessionsCount} session(s)"
+                                    }
+                                    Text(
+                                        subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when {
+                                            comparison.hasPreviousData && comparison.deltaPercent > 0 -> MaterialTheme.colorScheme.primary
+                                            comparison.hasPreviousData && comparison.deltaPercent < 0 -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                            OutlinedCard(Modifier.weight(1f)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Pages Read", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.formatCompactNumber(statsSummary.totalPagesRead),
+                                        style = tabularStyle
+                                    )
+                                    Text(
+                                        "${statsSummary.chaptersCompleted} ch • ${statsSummary.mangaCompleted} done",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedCard(Modifier.weight(1f)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Current Streak", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${statsSummary.currentStreakDays}d", style = tabularStyle)
+                                    Text(
+                                        "Best ${statsSummary.longestStreakDays}d",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            val activeDaysCount = statsSummary.heatmapDays.count { it.durationMs > 0L }
+                            val avgPerSessionMs = if (statsSummary.sessionsCount > 0) statsSummary.totalDurationMs / statsSummary.sessionsCount else 0L
+                            OutlinedCard(Modifier.weight(1f)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("Avg Session", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(ReadingStatsCalculator.formatDuration(avgPerSessionMs), style = tabularStyle)
+                                    Text(
+                                        "$activeDaysCount active days (12w)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val chartsAndTopSection: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Last 7 Days", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    val week7Ms = sevenDayBars.sumOf { it.durationMs }
+                                    Text(
+                                        ReadingStatsCalculator.formatDuration(week7Ms),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                val maxDayMs = (sevenDayBars.maxOfOrNull { it.durationMs } ?: 0L).coerceAtLeast(1L)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().height(104.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.Bottom
+                                ) {
+                                    sevenDayBars.forEach { bar ->
+                                        val fraction = if (bar.durationMs > 0L) (bar.durationMs.toFloat() / maxDayMs.toFloat()).coerceIn(0.10f, 1f) else 0.04f
+                                        val barColor = when {
+                                            bar.isToday && bar.durationMs > 0L -> MaterialTheme.colorScheme.primary
+                                            bar.isPeak -> MaterialTheme.colorScheme.tertiary
+                                            bar.durationMs > 0L -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
                                             else -> MaterialTheme.colorScheme.surfaceVariant
                                         }
-                                        Box(
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.Bottom
+                                        ) {
+                                            if (bar.durationMs > 0L) {
+                                                Text(
+                                                    ReadingStatsCalculator.formatDuration(bar.durationMs),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            Spacer(Modifier.height(4.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(0.56f)
+                                                    .height((64f * fraction).dp)
+                                                    .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp))
+                                                    .background(barColor)
+                                            )
+                                            Spacer(Modifier.height(4.dp))
+                                            Text(
+                                                if (bar.isToday) "Today" else bar.shortDayLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (bar.isToday || bar.isPeak) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (bar.isToday) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Activity Heatmap (Last 12 Weeks)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                val weeks = statsSummary.heatmapDays.chunked(7)
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    weeks.forEach { week ->
+                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            week.forEach { cell ->
+                                                val col = when (cell.level) {
+                                                    1 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                                                    2 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+                                                    3 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+                                                    4 -> MaterialTheme.colorScheme.primary
+                                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(13.dp)
+                                                        .clip(RoundedCornerShape(3.dp))
+                                                        .background(col)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        OutlinedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Top Series (${selectedPeriod.label})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                if (statsSummary.topManga.isEmpty()) {
+                                    Text("No local sessions recorded yet in this period.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                } else {
+                                    val maxDur = (statsSummary.topManga.maxOfOrNull { it.totalDurationMs } ?: 1L).coerceAtLeast(1L)
+                                    statsSummary.topManga.forEachIndexed { idx, item ->
+                                        val mangaEntity = mangaById[item.mangaId]
+                                        val totalChapters = chaptersByManga[item.mangaId].orEmpty().size
+                                        val hist = history.firstOrNull { it.mangaId == item.mangaId }
+                                        val progress = if (totalChapters > 0 && hist != null) {
+                                            (hist.lastChapterNumber / totalChapters.toFloat()).coerceIn(0f, 1f)
+                                        } else {
+                                            (item.totalDurationMs.toFloat() / maxDur.toFloat()).coerceIn(0.05f, 1f)
+                                        }
+                                        Column(
                                             modifier = Modifier
-                                                .size(13.dp)
-                                                .clip(RoundedCornerShape(3.dp))
-                                                .background(col)
-                                        )
+                                                .fillMaxWidth()
+                                                .then(
+                                                    if (mangaEntity != null) Modifier.clickable { onOpenMangaDetails(mangaEntity) }
+                                                    else Modifier
+                                                ),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = if (idx == 0) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                                                ) {
+                                                    Text(
+                                                        "#${idx + 1}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                                Text(
+                                                    item.title,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    "${ReadingStatsCalculator.formatDuration(item.totalDurationMs)} • ${item.totalPagesRead}p",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { progress },
+                                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -240,20 +438,28 @@ fun HistoryScreen(
                     }
                 }
 
-                EditorialCard(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Most-Read Manga (${selectedPeriod.label})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        if (statsSummary.topManga.isEmpty()) {
-                            Text("No local sessions recorded yet in this period.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        } else {
-                            statsSummary.topManga.forEach { item ->
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text(item.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text("${ReadingStatsCalculator.formatDuration(item.totalDurationMs)} • ${item.totalPagesRead}p", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
+                if (isLandscapePane) {
+                    Row(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(0.95f).fillMaxHeight().verticalScroll(rememberScrollState())) {
+                            kpiSection()
                         }
+                        Column(modifier = Modifier.weight(1.05f).fillMaxHeight().verticalScroll(rememberScrollState())) {
+                            chartsAndTopSection()
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        kpiSection()
+                        chartsAndTopSection()
                     }
                 }
             }

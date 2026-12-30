@@ -31,8 +31,13 @@ import com.kishore.kotatsu.companion.core.CompanionMangaMetaDto
 import com.kishore.kotatsu.companion.core.CompanionSyncMerger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
@@ -45,7 +50,9 @@ data class StorageStats(
     val cacheBytes: Long,
     val colorizationBytes: Long,
     val freeDeviceBytes: Long,
-    val aiModelsBytes: Long = 0L
+    val aiModelsBytes: Long = 0L,
+    val translationCacheBytes: Long = 0L,
+    val panelCacheBytes: Long = 0L
 )
 
 class DownloadRepository(
@@ -55,11 +62,10 @@ class DownloadRepository(
     private val mangaRepo: AndroidMangaRepository
 ) {
     private val workManager by lazy { WorkManager.getInstance(context.applicationContext) }
-    private val controlFlags = ConcurrentHashMap<String, String>() // PAUSE / CANCEL
-    private val activeWorkerSemaphoreLock = Any()
-
-    @Volatile
-    private var maxConcurrentObserved = 2
+    private val controlFlags = ConcurrentHashMap<String, String>() // PAUSE / CANCEL / DELETE
+    private val activeCallByTaskId = ConcurrentHashMap<String, Call>()
+    private val queueExecutionMutex = Mutex()
+    private val hostCooldownUntilMs = ConcurrentHashMap<String, Long>()
 
     val libraryCbzRoot: File = File(db.appFilesDir, "library_cbz").apply { mkdirs() }
 
@@ -81,76 +87,115 @@ class DownloadRepository(
     }
 
     fun enqueueChapterDownload(manga: AndroidMangaEntity, chapter: AndroidChapterEntity): DownloadTaskEntity {
+        enqueueBatchDownload(manga, listOf(chapter))
         val taskId = "dl_${manga.mangaId}_${chapter.chapterId}"
-        val existing = db.downloadTasks.value.firstOrNull { it.taskId == taskId }
-        if (existing != null && existing.state in setOf("QUEUED", "DOWNLOADING")) {
-            return existing
-        }
-        val task = DownloadTaskEntity(
-            taskId = taskId,
-            mangaId = manga.mangaId,
-            mangaTitle = manga.title,
-            sourceName = manga.sourceName,
-            chapterId = chapter.chapterId,
-            chapterTitle = chapter.title,
-            chapterNumber = chapter.number,
-            chapterUrl = chapter.url,
-            completedPages = existing?.completedPages ?: 0,
-            totalPages = existing?.totalPages ?: chapter.pageCount,
-            bytesDownloaded = existing?.bytesDownloaded ?: 0L,
-            state = "QUEUED",
-            errorMessage = null,
-            updatedAt = System.currentTimeMillis()
-        )
-        controlFlags.remove(taskId)
-        db.upsertManga(manga)
-        db.upsertDownloadTask(task)
-        enqueueWorker(taskId)
-        return task
+        return db.downloadTasks.value.firstOrNull { it.taskId == taskId }
+            ?: DownloadTaskEntity(
+                taskId = taskId,
+                mangaId = manga.mangaId,
+                mangaTitle = manga.title,
+                sourceName = manga.sourceName,
+                chapterId = chapter.chapterId,
+                chapterTitle = chapter.title,
+                chapterNumber = chapter.number,
+                chapterUrl = chapter.url
+            )
     }
 
     fun enqueueBatchDownload(manga: AndroidMangaEntity, chapters: List<AndroidChapterEntity>): Int {
-        var count = 0
-        chapters.filter { it.url.isNotBlank() }.forEach { ch ->
-            enqueueChapterDownload(manga, ch)
-            count++
+        val existingMap = db.downloadTasks.value.associateBy { it.taskId }
+        val now = System.currentTimeMillis()
+        val toInsert = mutableListOf<DownloadTaskEntity>()
+        chapters.filter { it.url.isNotBlank() }.forEach { chapter ->
+            val taskId = "dl_${manga.mangaId}_${chapter.chapterId}"
+            val existing = existingMap[taskId]
+            if (existing != null && existing.state in setOf("QUEUED", "DOWNLOADING")) {
+                return@forEach
+            }
+            controlFlags.remove(taskId)
+            toInsert.add(
+                DownloadTaskEntity(
+                    taskId = taskId,
+                    mangaId = manga.mangaId,
+                    mangaTitle = manga.title,
+                    sourceName = manga.sourceName,
+                    chapterId = chapter.chapterId,
+                    chapterTitle = chapter.title,
+                    chapterNumber = chapter.number,
+                    chapterUrl = chapter.url,
+                    completedPages = existing?.completedPages ?: 0,
+                    totalPages = existing?.totalPages ?: chapter.pageCount,
+                    bytesDownloaded = existing?.bytesDownloaded ?: 0L,
+                    state = "QUEUED",
+                    errorMessage = null,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now
+                )
+            )
         }
-        return count
+        if (toInsert.isEmpty()) return 0
+        db.upsertManga(manga)
+        db.upsertDownloadTasksBatch(toInsert)
+        enqueueQueueRunner()
+        return toInsert.size
     }
 
     fun pauseDownload(taskId: String) {
-        controlFlags[taskId] = "PAUSE"
-        db.downloadTasks.value.firstOrNull { it.taskId == taskId }?.let {
-            db.upsertDownloadTask(it.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+        pauseDownloads(setOf(taskId))
+    }
+
+    fun pauseDownloads(taskIds: Set<String>) {
+        if (taskIds.isEmpty()) return
+        taskIds.forEach { id ->
+            controlFlags[id] = "PAUSE"
+            activeCallByTaskId.remove(id)?.let { runCatching { it.cancel() } }
         }
-        workManager.cancelUniqueWork("dl_$taskId")
+        db.batchUpdateDownloadTaskStates(taskIds, newState = "PAUSED", errorMessage = null)
     }
 
     fun resumeDownload(taskId: String) {
-        controlFlags.remove(taskId)
-        val item = db.downloadTasks.value.firstOrNull { it.taskId == taskId } ?: return
-        db.upsertDownloadTask(item.copy(state = "QUEUED", errorMessage = null, updatedAt = System.currentTimeMillis()))
-        enqueueWorker(taskId)
+        resumeDownloads(setOf(taskId))
+    }
+
+    fun resumeDownloads(taskIds: Set<String>) {
+        if (taskIds.isEmpty()) return
+        taskIds.forEach { controlFlags.remove(it) }
+        db.batchUpdateDownloadTaskStates(taskIds, newState = "QUEUED", errorMessage = null)
+        enqueueQueueRunner()
     }
 
     fun retryDownload(taskId: String) = resumeDownload(taskId)
 
+    fun retryAllFailed(): Int {
+        val failedIds = db.downloadTasks.value
+            .filter { it.state == "FAILED" || it.state == "CANCELLED" }
+            .map { it.taskId }
+            .toSet()
+        if (failedIds.isEmpty()) return 0
+        resumeDownloads(failedIds)
+        return failedIds.size
+    }
+
     fun cancelDownload(taskId: String) {
         controlFlags[taskId] = "CANCEL"
-        workManager.cancelUniqueWork("dl_$taskId")
-        db.downloadTasks.value.firstOrNull { it.taskId == taskId }?.let {
-            db.upsertDownloadTask(it.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
-        }
+        activeCallByTaskId.remove(taskId)?.let { runCatching { it.cancel() } }
+        db.batchUpdateDownloadTaskStates(setOf(taskId), newState = "CANCELLED", errorMessage = null)
         File(db.appFilesDir, "dl_staging/$taskId").deleteRecursively()
     }
 
     fun deleteTasks(taskIds: Set<String>) {
+        if (taskIds.isEmpty()) return
         taskIds.forEach { id ->
-            workManager.cancelUniqueWork("dl_$id")
-            controlFlags[id] = "CANCEL"
-            File(db.appFilesDir, "dl_staging/$id").deleteRecursively()
+            controlFlags[id] = "DELETE"
+            activeCallByTaskId.remove(id)?.let { runCatching { it.cancel() } }
+            runCatching { workManager.cancelUniqueWork("dl_$id") }
+            runCatching { File(db.appFilesDir, "dl_staging/$id").deleteRecursively() }
         }
         db.removeDownloadTasks(taskIds)
+        val remainingQueued = db.downloadTasks.value.any { it.state in setOf("QUEUED", "DOWNLOADING") }
+        if (!remainingQueued) {
+            runCatching { workManager.cancelUniqueWork(QUEUE_RUNNER_WORK) }
+        }
     }
 
     fun clearCompletedAndCancelled() {
@@ -161,16 +206,25 @@ class DownloadRepository(
         deleteTasks(removable)
     }
 
+    fun deleteAllTasks() {
+        val allIds = db.downloadTasks.value.map { it.taskId }.toSet()
+        deleteTasks(allIds)
+    }
+
     fun pauseAll() {
-        db.downloadTasks.value.filter { it.state in setOf("QUEUED", "DOWNLOADING") }.forEach {
-            pauseDownload(it.taskId)
-        }
+        val activeIds = db.downloadTasks.value
+            .filter { it.state in setOf("QUEUED", "DOWNLOADING") }
+            .map { it.taskId }
+            .toSet()
+        pauseDownloads(activeIds)
     }
 
     fun resumeAll() {
-        db.downloadTasks.value.filter { it.state in setOf("PAUSED", "FAILED") }.forEach {
-            resumeDownload(it.taskId)
-        }
+        val pausedOrFailed = db.downloadTasks.value
+            .filter { it.state in setOf("PAUSED", "FAILED") }
+            .map { it.taskId }
+            .toSet()
+        resumeDownloads(pausedOrFailed)
     }
 
     fun computeStorageStats(): StorageStats {
@@ -189,7 +243,7 @@ class DownloadRepository(
             dirSize(File(db.appFilesDir, "panel_models"))
         val cache = dirSize(context.cacheDir)
         val free = StatFs(libraryCbzRoot.absolutePath).availableBytes
-        return StorageStats(downloaded, cache, aiPageCache, free, aiModels)
+        return StorageStats(downloaded, cache, aiPageCache, free, aiModels, transCache, panelCache)
     }
 
     fun clearAllAppAndAiCaches() {
@@ -203,6 +257,86 @@ class DownloadRepository(
         }
         context.cacheDir.listFiles()?.forEach { child ->
             runCatching { child.deleteRecursively() }
+        }
+    }
+
+    fun clearAiCachesOnly(): Long {
+        fun dirSize(f: File): Long =
+            if (!f.exists()) 0L
+            else if (f.isFile) f.length()
+            else f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val before = dirSize(File(db.appFilesDir, "colorization/cache")) +
+            dirSize(File(db.appFilesDir, "translation/cache")) +
+            dirSize(File(db.appFilesDir, "panel_cache"))
+        db.clearColorizationCacheFiles()
+        db.clearTranslatedPageRecords()
+        listOf("colorization/cache", "translation/cache", "panel_cache").forEach { rel ->
+            val dir = File(db.appFilesDir, rel)
+            if (dir.exists()) {
+                dir.deleteRecursively()
+                dir.mkdirs()
+            }
+        }
+        return before
+    }
+
+    fun enforceAiCacheSizeLimit(maxSizeMb: Int = db.settings.value.aiCacheMaxSizeMb): Long {
+        if (maxSizeMb <= 0) return 0L
+        val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
+        val cacheRoots = listOf(
+            File(db.appFilesDir, "colorization/cache"),
+            File(db.appFilesDir, "translation/cache"),
+            File(db.appFilesDir, "panel_cache")
+        )
+        val allFiles = cacheRoots
+            .filter { it.exists() }
+            .flatMap { it.walkTopDown().filter { f -> f.isFile }.toList() }
+        var total = allFiles.sumOf { it.length() }
+        if (total <= maxBytes) return 0L
+        val oldestFirst = allFiles.sortedBy { it.lastModified() }
+        var freed = 0L
+        for (file in oldestFirst) {
+            if (total <= maxBytes) break
+            val len = file.length()
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                total -= len
+                freed += len
+            }
+        }
+        return freed
+    }
+
+    private suspend fun sleepRespectingControl(taskId: String, ms: Long): Boolean {
+        var remaining = ms
+        while (remaining > 0L) {
+            currentCoroutineContext().ensureActive()
+            val flag = controlFlags[taskId]
+            if (flag == "PAUSE" || flag == "CANCEL" || flag == "DELETE") return false
+            val slice = minOf(250L, remaining)
+            delay(slice)
+            remaining -= slice
+        }
+        return controlFlags[taskId] == null
+    }
+
+    suspend fun runSequentialQueue(
+        onProgress: suspend (DownloadTaskEntity) -> Unit
+    ): kotlin.Result<Unit> = queueExecutionMutex.withLock {
+        withContext(Dispatchers.IO) {
+            while (true) {
+                coroutineContext.ensureActive()
+                val nextTask = db.downloadTasks.value
+                    .filter { it.state == "QUEUED" }
+                    .minWithOrNull(compareBy<DownloadTaskEntity> { it.createdAt }.thenBy { it.chapterNumber }.thenBy { it.taskId })
+                    ?: break
+                if (controlFlags[nextTask.taskId] in setOf("PAUSE", "CANCEL", "DELETE")) {
+                    continue
+                }
+                executeDownloadTask(nextTask.taskId, onProgress)
+                // Polite inter-chapter pause so remote hosts never trigger HTTP 429 or Captcha
+                delay(550L)
+            }
+            kotlin.Result.success(Unit)
         }
     }
 
@@ -256,7 +390,9 @@ class DownloadRepository(
 
         val stagingDir = File(db.appFilesDir, "dl_staging/$taskId").apply { mkdirs() }
         var taskState = initial.copy(state = "DOWNLOADING", errorMessage = null, updatedAt = System.currentTimeMillis())
-        db.upsertDownloadTask(taskState)
+        if (!db.updateDownloadTaskIfPresent(taskState)) {
+            return@withContext kotlin.Result.success(Unit)
+        }
         onProgress(taskState)
 
         try {
@@ -267,19 +403,22 @@ class DownloadRepository(
             val completedCount = AtomicInteger(0)
             var bytesDownloaded = 0L
             val startedAt = System.currentTimeMillis()
+            var lastUiEmitMs = 0L
 
             for ((idx, page) in pages.withIndex()) {
                 coroutineContext.ensureActive()
                 val flag = controlFlags[taskId]
+                if (flag == "DELETE") {
+                    stagingDir.deleteRecursively()
+                    return@withContext kotlin.Result.success(Unit)
+                }
                 if (flag == "CANCEL") {
-                    val canceled = taskState.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis())
-                    db.upsertDownloadTask(canceled)
+                    db.updateDownloadTaskIfPresent(taskState.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
                     stagingDir.deleteRecursively()
                     return@withContext kotlin.Result.success(Unit)
                 }
                 if (flag == "PAUSE") {
-                    val paused = taskState.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis())
-                    db.upsertDownloadTask(paused)
+                    db.updateDownloadTaskIfPresent(taskState.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
                     return@withContext kotlin.Result.success(Unit)
                 }
 
@@ -293,32 +432,109 @@ class DownloadRepository(
                         bytesDownloaded = bytesDownloaded,
                         updatedAt = System.currentTimeMillis()
                     )
-                    db.upsertDownloadTask(taskState)
+                    if (!db.updateDownloadTaskIfPresent(taskState)) return@withContext kotlin.Result.success(Unit)
                     onProgress(taskState)
                     continue
                 }
 
+                // Honor any active host cooldown before requesting next image
+                val hostKey = runCatching { java.net.URI(page.url).host?.lowercase() }.getOrNull().orEmpty()
+                val coolUntil = hostCooldownUntilMs[hostKey] ?: 0L
+                val waitRemaining = coolUntil - System.currentTimeMillis()
+                if (waitRemaining > 0L) {
+                    if (!sleepRespectingControl(taskId, waitRemaining.coerceAtMost(30_000L))) {
+                        when (controlFlags[taskId]) {
+                            "DELETE" -> stagingDir.deleteRecursively()
+                            "CANCEL" -> {
+                                db.updateDownloadTaskIfPresent(taskState.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                                stagingDir.deleteRecursively()
+                            }
+                            "PAUSE" -> db.updateDownloadTaskIfPresent(taskState.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                        }
+                        return@withContext kotlin.Result.success(Unit)
+                    }
+                }
+
                 val resolvedUrl = mangaRepo.resolvePageUrl(page).getOrThrow()
                 val parserSource = mangaRepo.resolveParserSource(page.source)
-                val reqBuilder = Request.Builder().url(resolvedUrl).get()
-                if (parserSource != null) {
-                    reqBuilder.tag(org.koitharu.kotatsu.parsers.model.MangaParserSource::class.java, parserSource)
-                    val hdrs = mangaRepo.getParserRequestHeaders(parserSource)
-                    for (i in 0 until hdrs.size) {
-                        reqBuilder.header(hdrs.name(i), hdrs.value(i))
+
+                var downloadedPage = false
+                var attempt = 0
+                while (!downloadedPage && attempt < 4) {
+                    attempt++
+                    coroutineContext.ensureActive()
+                    val loopFlag = controlFlags[taskId]
+                    if (loopFlag == "DELETE") {
+                        stagingDir.deleteRecursively()
+                        return@withContext kotlin.Result.success(Unit)
+                    }
+                    if (loopFlag == "CANCEL") {
+                        db.updateDownloadTaskIfPresent(taskState.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                        stagingDir.deleteRecursively()
+                        return@withContext kotlin.Result.success(Unit)
+                    }
+                    if (loopFlag == "PAUSE") {
+                        db.updateDownloadTaskIfPresent(taskState.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                        return@withContext kotlin.Result.success(Unit)
+                    }
+
+                    val reqBuilder = Request.Builder().url(resolvedUrl).get()
+                    if (parserSource != null) {
+                        reqBuilder.tag(org.koitharu.kotatsu.parsers.model.MangaParserSource::class.java, parserSource)
+                        val hdrs = mangaRepo.getParserRequestHeaders(parserSource)
+                        for (i in 0 until hdrs.size) {
+                            reqBuilder.header(hdrs.name(i), hdrs.value(i))
+                        }
+                    }
+                    val call = networkStack.imageHttpClient.newCall(reqBuilder.build())
+                    activeCallByTaskId[taskId] = call
+                    try {
+                        call.execute().use { resp ->
+                            if (resp.code == 429) {
+                                val retryAfterSec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                                val backoffMs = ((retryAfterSec ?: (3L * attempt * attempt)) * 1000L).coerceIn(2500L, 30_000L)
+                                if (hostKey.isNotBlank()) hostCooldownUntilMs[hostKey] = System.currentTimeMillis() + backoffMs
+                                if (attempt >= 4) error("Rate limited (HTTP 429) on page ${idx + 1}. Wait a moment and Resume.")
+                                taskState = taskState.copy(
+                                    errorMessage = "Rate limited (429) — cooling down ${backoffMs / 1000}s (attempt $attempt/4)...",
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                                db.updateDownloadTaskIfPresent(taskState)
+                                onProgress(taskState)
+                                if (!sleepRespectingControl(taskId, backoffMs)) {
+                                    when (controlFlags[taskId]) {
+                                        "DELETE" -> stagingDir.deleteRecursively()
+                                        "CANCEL" -> {
+                                            db.updateDownloadTaskIfPresent(taskState.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                                            stagingDir.deleteRecursively()
+                                        }
+                                        "PAUSE" -> db.updateDownloadTaskIfPresent(taskState.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                                    }
+                                    return@withContext kotlin.Result.success(Unit)
+                                }
+                                return@use
+                            }
+                            if ((resp.code == 403 || resp.code == 503) && attempt == 1 && networkStack.isCloudflareChallenge(resp)) {
+                                val solved = networkStack.tryResolveChallenge(resolvedUrl, allowInteractiveUi = true)
+                                if (solved) return@use
+                            }
+                            if (!resp.isSuccessful) error("HTTP ${resp.code} on page ${idx + 1}")
+                            val body = resp.body
+                            val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
+                            val ext = guessImageExt(resolvedUrl, contentType)
+                            val pageFile = File(stagingDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
+                            FileOutputStream(pageFile).use { out ->
+                                body.byteStream().copyTo(out)
+                            }
+                            bytesDownloaded += pageFile.length()
+                            downloadedPage = true
+                        }
+                    } finally {
+                        activeCallByTaskId.remove(taskId, call)
                     }
                 }
-                networkStack.imageHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) error("HTTP ${resp.code} on page ${idx + 1}")
-                    val body = resp.body
-                    val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
-                    val ext = guessImageExt(resolvedUrl, contentType)
-                    val pageFile = File(stagingDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
-                    FileOutputStream(pageFile).use { out ->
-                        body.byteStream().copyTo(out)
-                    }
-                    bytesDownloaded += pageFile.length()
-                }
+                if (!downloadedPage) error("Failed downloading page ${idx + 1} cleanly")
+
                 val done = completedCount.incrementAndGet()
                 val elapsedSec = ((System.currentTimeMillis() - startedAt).coerceAtLeast(350L)) / 1000.0
                 val speed = (bytesDownloaded / elapsedSec).toLong()
@@ -327,10 +543,31 @@ class DownloadRepository(
                     totalPages = totalPages,
                     bytesDownloaded = bytesDownloaded,
                     speedBytesPerSec = speed,
+                    errorMessage = null,
                     updatedAt = System.currentTimeMillis()
                 )
-                db.upsertDownloadTask(taskState)
-                onProgress(taskState)
+                if (!db.updateDownloadTaskIfPresent(taskState)) return@withContext kotlin.Result.success(Unit)
+                val now = System.currentTimeMillis()
+                if (now - lastUiEmitMs >= 350L || done == totalPages) {
+                    lastUiEmitMs = now
+                    onProgress(taskState)
+                }
+                // Polite one-by-one request pacing to avoid triggering host 429 / Captcha walls
+                if (idx < pages.lastIndex && !sleepRespectingControl(taskId, 160L)) {
+                    when (controlFlags[taskId]) {
+                        "DELETE" -> stagingDir.deleteRecursively()
+                        "CANCEL" -> {
+                            db.updateDownloadTaskIfPresent(taskState.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                            stagingDir.deleteRecursively()
+                        }
+                        "PAUSE" -> db.updateDownloadTaskIfPresent(taskState.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                    }
+                    return@withContext kotlin.Result.success(Unit)
+                }
+            }
+
+            if (controlFlags[taskId] in setOf("DELETE", "CANCEL", "PAUSE")) {
+                return@withContext kotlin.Result.success(Unit)
             }
 
             // Package into normalized CBZ with ComicInfo.xml & kotatsu_companion.json
@@ -389,20 +626,30 @@ class DownloadRepository(
                 errorMessage = null,
                 updatedAt = System.currentTimeMillis()
             )
-            db.upsertDownloadTask(completedTask)
+            db.updateDownloadTaskIfPresent(completedTask)
             onProgress(completedTask)
             kotlin.Result.success(Unit)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
-            val failed = taskState.copy(
-                state = "FAILED",
-                speedBytesPerSec = 0L,
-                errorMessage = msg,
-                updatedAt = System.currentTimeMillis()
-            )
-            db.upsertDownloadTask(failed)
+            when (controlFlags[taskId]) {
+                "DELETE" -> stagingDir.deleteRecursively()
+                "CANCEL" -> {
+                    db.updateDownloadTaskIfPresent(taskState.copy(state = "CANCELLED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                    stagingDir.deleteRecursively()
+                }
+                "PAUSE" -> db.updateDownloadTaskIfPresent(taskState.copy(state = "PAUSED", speedBytesPerSec = 0L, updatedAt = System.currentTimeMillis()))
+                else -> {
+                    val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                    val failed = taskState.copy(
+                        state = "FAILED",
+                        speedBytesPerSec = 0L,
+                        errorMessage = msg,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                    db.updateDownloadTaskIfPresent(failed)
+                }
+            }
             kotlin.Result.failure(t)
         }
     }
@@ -429,18 +676,19 @@ class DownloadRepository(
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
     }
 
-    private fun enqueueWorker(taskId: String) {
+    private fun enqueueQueueRunner() {
         val networkReq = if (db.settings.value.wifiOnlyDownloads) NetworkType.UNMETERED else NetworkType.CONNECTED
         val req = OneTimeWorkRequestBuilder<ChapterDownloadWorker>()
-            .setInputData(workDataOf(KEY_TASK_ID to taskId))
+            .setInputData(workDataOf(KEY_TASK_ID to QUEUE_RUNNER_WORK))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(networkReq).build())
             .build()
-        workManager.enqueueUniqueWork("dl_$taskId", ExistingWorkPolicy.REPLACE, req)
+        workManager.enqueueUniqueWork(QUEUE_RUNNER_WORK, ExistingWorkPolicy.KEEP, req)
     }
 
     companion object {
         const val CHANNEL_ID = "kotatsu_chapter_downloads"
         const val KEY_TASK_ID = "download_task_id"
+        const val QUEUE_RUNNER_WORK = "kotatsu_download_queue_runner"
 
         @Volatile
         private var instance: DownloadRepository? = null
@@ -464,22 +712,36 @@ class ChapterDownloadWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
-    override suspend fun getForegroundInfo(): ForegroundInfo = createForegroundInfo("Downloading chapter...", 0)
+    @Volatile
+    private var lastForegroundUpdateMs = 0L
+
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        runCatching { DownloadRepository.getInstance(applicationContext).ensureNotificationChannel() }
+        return createForegroundInfo("Downloading chapters...", 0)
+    }
 
     override suspend fun doWork(): Result {
-        val taskId = inputData.getString(DownloadRepository.KEY_TASK_ID) ?: return Result.failure()
         val repo = DownloadRepository.getInstance(applicationContext)
         repo.ensureNotificationChannel()
-        val res = repo.executeDownloadTask(taskId) { task ->
-            val pct = (task.progress * 100).toInt().coerceIn(0, 100)
-            setForegroundAsync(
-                createForegroundInfo(
-                    "${task.mangaTitle} — ${task.chapterTitle} (${task.completedPages}/${task.totalPages})",
-                    pct
-                )
-            )
+        runCatching { setForegroundAsync(createForegroundInfo("Preparing download queue...", 0)) }
+        repo.runSequentialQueue { task ->
+            val now = System.currentTimeMillis()
+            if (now - lastForegroundUpdateMs >= 450L || task.completedPages == task.totalPages) {
+                lastForegroundUpdateMs = now
+                val pct = (task.progress * 100).toInt().coerceIn(0, 100)
+                val statusSuffix = if (!task.errorMessage.isNullOrBlank()) " (${task.errorMessage})"
+                else " (${task.completedPages}/${task.totalPages})"
+                runCatching {
+                    setForegroundAsync(
+                        createForegroundInfo(
+                            "${task.mangaTitle} — ${task.chapterTitle}$statusSuffix",
+                            pct
+                        )
+                    )
+                }
+            }
         }
-        return if (res.isSuccess) Result.success() else Result.retry()
+        return Result.success()
     }
 
     private fun createForegroundInfo(text: String, progress: Int): ForegroundInfo {

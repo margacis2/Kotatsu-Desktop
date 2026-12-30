@@ -40,6 +40,17 @@ fun SearchScreen(
     var isSearching by remember { mutableStateOf(false) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
     var resultsBySource by remember { mutableStateOf<List<SourceSearchResult>>(emptyList()) }
+    var popularFeed by remember { mutableStateOf(com.margacis2.kotatsu.android.core.parser.DiscoverFeedState()) }
+
+    LaunchedEffect(settings.hideNsfw, settings.selectedBrowseLanguages, settings.disabledSourceNames) {
+        mangaRepo.observeDiscoverFeed(
+            selectedLanguages = settings.selectedBrowseLanguages,
+            hideNsfw = settings.hideNsfw,
+            forceRefresh = false
+        ).collect { feed ->
+            popularFeed = feed
+        }
+    }
 
     fun triggerSearch() {
         val clean = query.trim()
@@ -48,23 +59,29 @@ fun SearchScreen(
         resultsBySource = emptyList()
         isSearching = true
         searchJob = scope.launch {
-            val effectiveHideNsfw = if (contentFilter == ContentType.HENTAI) settings.hideNsfw else settings.hideNsfw
+            val effectiveHideNsfw = settings.hideNsfw
             val baseSources = mangaRepo.getFilteredSources(hideNsfw = effectiveHideNsfw)
             val scoped = when (contentFilter) {
                 null -> baseSources
                 ContentType.HENTAI -> baseSources.filter { mangaRepo.isNsfwSource(it) }
                 else -> baseSources.filter { it.contentType == contentFilter }
-            }.take(settings.maxSearchSources.coerceIn(5, 40))
+            }
+            val prioritized = mangaRepo.rankSources(scoped, skipOpenCircuits = false)
+                .take(settings.maxSearchSources.coerceIn(5, 40))
 
             try {
                 mangaRepo.searchAcrossSources(
                     clean,
-                    scoped,
-                    maxConcurrent = 5,
+                    prioritized,
+                    maxConcurrent = 6,
                     hideNsfw = effectiveHideNsfw
                 ).collect { chunk ->
+                    val healthSnap = mangaRepo.healthRecords.value
                     resultsBySource = (resultsBySource.filterNot { it.source == chunk.source } + chunk)
-                        .sortedByDescending { it.results.size }
+                        .sortedWith(
+                            compareByDescending<SourceSearchResult> { it.results.size }
+                                .thenByDescending { healthSnap[it.source.name]?.rankScore ?: 0.50 }
+                        )
                 }
             } finally {
                 isSearching = false
@@ -84,9 +101,27 @@ fun SearchScreen(
                     onValueChange = { query = it },
                     placeholder = { Text("Search manga across sources...") },
                     singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                    ),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                        onSearch = { triggerSearch() }
+                    ),
                     trailingIcon = {
-                        IconButton(onClick = ::triggerSearch) {
-                            Icon(AppIcons.Search, contentDescription = "Run Search")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (query.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    searchJob?.cancel()
+                                    isSearching = false
+                                    query = ""
+                                    resultsBySource = emptyList()
+                                }) {
+                                    Icon(AppIcons.Close, contentDescription = "Clear Query")
+                                }
+                            }
+                            IconButton(onClick = ::triggerSearch) {
+                                Icon(AppIcons.Search, contentDescription = "Run Search")
+                            }
                         }
                     },
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
@@ -139,16 +174,86 @@ fun SearchScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             if (resultsBySource.isEmpty() && !isSearching) {
-                item {
-                    StatePlaceholderCard(
-                        title = "Multi-Source Search",
-                        subtitle = "Enter a manga title and tap Search to query enabled sources concurrently.",
-                        actionLabel = "Search Popular",
-                        onAction = {
-                            query = "Solo Leveling"
-                            triggerSearch()
+                val popularShelves = popularFeed.sections.filter { sec ->
+                    sec.items.isNotEmpty() && when (contentFilter) {
+                        null -> true
+                        ContentType.HENTAI -> mangaRepo.isNsfwSource(sec.source)
+                        else -> sec.source.contentType == contentFilter
+                    }
+                }
+                if (popularShelves.isEmpty() && popularFeed.isRefreshing) {
+                    item {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Loading popular manga across working sites...", style = MaterialTheme.typography.bodySmall)
                         }
-                    )
+                    }
+                } else if (popularShelves.isEmpty()) {
+                    item {
+                        StatePlaceholderCard(
+                            title = "Multi-Source Search",
+                            subtitle = "Enter any manga title above and tap Search to query working sources concurrently."
+                        )
+                    }
+                } else {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Popular Across Sites (${popularShelves.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (popularFeed.isRefreshing) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            }
+                        }
+                    }
+                    items(popularShelves, key = { "pop_${it.source.name}" }) { shelf ->
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                shelf.source.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                items(shelf.items, key = { "pop_${shelf.source.name}_${it.id}" }) { m ->
+                                    Column(
+                                        modifier = Modifier.width(114.dp).clickable {
+                                            val entity = mangaRepo.toAndroidMangaEntity(
+                                                m,
+                                                db.mangaList.value.firstOrNull { it.mangaId == m.id }
+                                            )
+                                            db.upsertManga(entity)
+                                            onOpenMangaDetails(entity)
+                                        },
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        MangaCoverArtwork(
+                                            localCoverPath = null,
+                                            remoteCoverUrl = m.largeCoverUrl ?: m.coverUrl,
+                                            title = m.title,
+                                            refererUrl = m.publicUrl,
+                                            modifier = Modifier.fillMaxWidth().height(160.dp)
+                                        )
+                                        Text(
+                                            m.title,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

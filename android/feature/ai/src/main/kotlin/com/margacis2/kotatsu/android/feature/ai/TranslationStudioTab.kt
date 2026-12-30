@@ -26,7 +26,6 @@ import com.margacis2.kotatsu.android.core.reader.ReaderPageSource
 import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
 import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.launch
-import java.io.File
 
 @Composable
 internal fun TranslationStudioTab(
@@ -42,7 +41,8 @@ internal fun TranslationStudioTab(
     onSelectChapter: (Long) -> Unit = {},
     onRemoveChapter: (Long) -> Unit = {},
     hiddenCount: Int = 0,
-    onRestoreHidden: () -> Unit = {}
+    onRestoreHidden: () -> Unit = {},
+    onOpenTranslationModelsTab: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val settings by db.settings.collectAsState()
@@ -51,7 +51,6 @@ internal fun TranslationStudioTab(
     val chapterProgressMap by translationManager.chapterProgress.collectAsState()
     val completionEpoch by translationManager.completionEpoch.collectAsState()
 
-    var showModelsOnly by remember { mutableStateOf(true) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var origBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var transBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -61,6 +60,7 @@ internal fun TranslationStudioTab(
     val meta = remember(pageKey, pageStates[pageKey], completionEpoch) {
         pageStates[pageKey]?.metadata ?: if (pageKey.isNotBlank()) translationManager.getMetadataForPage(pageKey) else null
     }
+    val installedTrCount = translationManager.modelManager.availableModels.count { modelStates[it.id] is AndroidModelDownloadState.Installed }
 
     LaunchedEffect(activePageSource, pageIndex, completionEpoch, settings.translationModeName) {
         val src = activePageSource ?: return@LaunchedEffect
@@ -70,141 +70,41 @@ internal fun TranslationStudioTab(
         transBitmap = trFile?.let { BitmapFactory.decodeFile(it.absolutePath) }
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        if (statusBanner != null) {
-            item {
-                EditorialCard {
-                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(statusBanner.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { statusBanner = null }) { Text("OK") }
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isLandscapePane = maxWidth >= 680.dp || (maxWidth > maxHeight && maxHeight < 520.dp)
+        val previewH = if (isLandscapePane) (maxHeight - 125.dp).coerceIn(170.dp, 300.dp) else 300.dp
+
+        val headerAndChapterCard: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (statusBanner != null) {
+                    EditorialCard {
+                        Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(statusBanner.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { statusBanner = null }) { Text("OK") }
+                        }
                     }
                 }
-            }
-        }
 
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = showModelsOnly,
-                    onClick = { showModelsOnly = true },
-                    label = { Text("Models (${translationManager.modelManager.availableModels.size})") }
-                )
-                FilterChip(
-                    selected = !showModelsOnly,
-                    onClick = { showModelsOnly = false },
-                    label = { Text("Test & Compare") }
-                )
-            }
-        }
-
-        if (showModelsOnly) {
-            item {
-                val installedModelsBytes = remember(modelStates) { translationManager.modelManager.installedSizeBytes() }
-                val cacheBytes = remember(completionEpoch) { translationManager.totalCacheBytes() }
-                val freeBytes = remember { translationManager.modelManager.freeStorageBytes() }
                 EditorialCard {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Hybrid Translation Pipeline Storage", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Models: ${FormatUtils.formatSizeBytes(installedModelsBytes)} • Translation Cache: ${FormatUtils.formatSizeBytes(cacheBytes)} • Free: ${FormatUtils.formatSizeBytes(freeBytes)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text("Mode & Profile", style = MaterialTheme.typography.labelMedium)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(AndroidTranslationMode.entries) { m ->
-                                FilterChip(
-                                    selected = settings.translationMode == m,
-                                    onClick = { db.updateSettings(settings.copy(translationModeName = m.name)) },
-                                    label = { Text(m.label, maxLines = 1) }
-                                )
-                            }
-                        }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(AndroidAiPerformanceProfile.entries) { prof ->
-                                FilterChip(
-                                    selected = settings.translationProfile == prof,
-                                    onClick = { db.updateSettings(settings.copy(translationProfileName = prof.name)) },
-                                    label = { Text(prof.label, maxLines = 1) }
-                                )
-                            }
-                        }
-                        OutlinedButton(onClick = {
-                            scope.launch {
-                                translationManager.clearAllTranslationCache()
-                                transBitmap = null
-                                statusBanner = "Cleared translation cache (models & downloads kept)."
-                            }
-                        }) { Text("Clear Translation Cache") }
-                        HorizontalDivider()
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("Free Online OCR Translator (No API Key)", style = MaterialTheme.typography.titleSmall)
-                                Text("Translates locally extracted OCR text via free online providers", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("Translate Test & Compare", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "Mode: ${settings.translationMode.label} • $installedTrCount models installed",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                            Switch(
-                                checked = settings.freeOnlineTranslateEnabled,
-                                onCheckedChange = { db.updateSettings(settings.copy(freeOnlineTranslateEnabled = it)) }
-                            )
-                        }
-                        if (settings.freeOnlineTranslateEnabled) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(AndroidFreeOnlineTranslator.entries) { p ->
-                                    FilterChip(
-                                        selected = settings.freeOnlineTranslator == p,
-                                        onClick = { db.updateSettings(settings.copy(freeOnlineTranslateProvider = p.name)) },
-                                        label = { Text(p.label, maxLines = 1) }
-                                    )
-                                }
+                            TextButton(onClick = onOpenTranslationModelsTab) {
+                                Text("Models")
                             }
                         }
-                    }
-                }
-            }
-
-            SharedTranslationPurpose.entries.forEach { purpose ->
-                val list = translationManager.modelManager.modelsForPurpose(purpose)
-                item(key = "hdr_${purpose.name}") {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(purpose.label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(purpose.subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                items(list, key = { it.id }) { spec ->
-                    val st = modelStates[spec.id] ?: AndroidModelDownloadState.NotInstalled
-                    val isSelected = isModelSelectedForSettings(spec, settings)
-                    TranslationModelCard(
-                        spec = spec,
-                        state = st,
-                        isSelected = isSelected,
-                        onSelect = { applyModelSelection(db, settings, spec) },
-                        onDownload = { translationManager.modelManager.startOrResumeDownload(spec.id) },
-                        onPause = { translationManager.modelManager.pauseDownload(spec.id) },
-                        onCancel = { translationManager.modelManager.cancelDownload(spec.id) },
-                        onVerify = {
-                            scope.launch {
-                                translationManager.modelManager.verifyModelIntegrity(spec.id)
-                                    .onSuccess { statusBanner = it }
-                                    .onFailure { statusBanner = it.message }
-                            }
-                        },
-                        onDelete = { translationManager.modelManager.deleteModel(spec.id) }
-                    )
-                }
-            }
-        } else {
-            item {
-                EditorialCard {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 selectedPair?.let { "${it.first.title} — ${it.second.title}" }
-                                    ?: "Download, import, or restore a chapter to test page translation",
-                                style = MaterialTheme.typography.titleSmall,
+                                    ?: "Download, import, or restore a chapter to test translation",
+                                style = MaterialTheme.typography.bodySmall,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
@@ -213,11 +113,11 @@ internal fun TranslationStudioTab(
                                 IconButton(
                                     onClick = {
                                         onRemoveChapter(selectedPair.second.chapterId)
-                                        statusBanner = "Removed '${selectedPair.first.title}' from Translator Test & Compare."
+                                        statusBanner = "Removed '${selectedPair.first.title}' from AI Studio."
                                     },
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.size(30.dp)
                                 ) {
-                                    Icon(AppIcons.Close, contentDescription = "Remove from Test & Compare", modifier = Modifier.size(18.dp))
+                                    Icon(AppIcons.Close, contentDescription = "Remove chapter", modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
@@ -234,7 +134,7 @@ internal fun TranslationStudioTab(
                                                 contentDescription = "Remove chapter",
                                                 modifier = Modifier.size(16.dp).clickable {
                                                     onRemoveChapter(ch.chapterId)
-                                                    statusBanner = "Removed '${ch.title}' from Test & Compare."
+                                                    statusBanner = "Removed '${ch.title}' from AI Studio."
                                                 }
                                             )
                                         }
@@ -242,10 +142,7 @@ internal fun TranslationStudioTab(
                                 }
                                 if (hiddenCount > 0) {
                                     item {
-                                        AssistChip(
-                                            onClick = onRestoreHidden,
-                                            label = { Text("Restore ($hiddenCount)") }
-                                        )
+                                        AssistChip(onClick = onRestoreHidden, label = { Text("Restore ($hiddenCount)") })
                                     }
                                 }
                             }
@@ -255,24 +152,6 @@ internal fun TranslationStudioTab(
                                 OutlinedButton(enabled = pageIndex > 0, onClick = { onPageIndexChange(pageIndex - 1) }) { Text("Prev") }
                                 Text("Page ${pageIndex + 1} / $pageCount", style = MaterialTheme.typography.labelLarge)
                                 OutlinedButton(enabled = pageIndex < pageCount - 1, onClick = { onPageIndexChange(pageIndex + 1) }) { Text("Next") }
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth().height(300.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(Modifier.weight(1f).fillMaxHeight()) {
-                                origBitmap?.let { Image(it.asImageBitmap(), "Original", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
-                                Text("Original", style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.TopStart).padding(4.dp))
-                            }
-                            Box(Modifier.weight(1f).fillMaxHeight()) {
-                                (transBitmap ?: origBitmap)?.let { Image(it.asImageBitmap(), "Translated", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
-                                Text(
-                                    if (transBitmap != null) "Translated (EN)" else "Not Rendered",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
-                                )
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -305,7 +184,7 @@ internal fun TranslationStudioTab(
                                     }
                                 },
                                 modifier = Modifier.weight(1f)
-                            ) { Text(if (runningPage) "Translating..." else "Translate Page") }
+                            ) { Text(if (runningPage) "Translating..." else "Translate Page", maxLines = 1) }
 
                             val chProg = selectedPair?.second?.chapterId?.let { chapterProgressMap[it] }
                             OutlinedButton(
@@ -322,21 +201,86 @@ internal fun TranslationStudioTab(
                                 },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text(if (chProg?.isRunning == true) "Stop (${chProg.completedPages}/${chProg.totalPages})" else "Translate Chapter")
+                                Text(if (chProg?.isRunning == true) "Stop (${chProg.completedPages}/${chProg.totalPages})" else "Translate Chapter", maxLines = 1)
                             }
                         }
                     }
                 }
             }
+        }
 
-            if (meta != null && meta.regions.isNotEmpty()) {
-                item { Text("Extracted Regions (${meta.regions.size} • ${meta.detectedLanguage.uppercase()} → EN)", style = MaterialTheme.typography.titleSmall) }
-                items(meta.regions, key = { it.index }) { reg ->
-                    EditorialCard {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("#${reg.index + 1} (${(reg.ocrConfidence * 100).toInt()}%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            Text("OCR: ${reg.sourceText}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("EN: ${reg.effectiveEnglishText}", style = MaterialTheme.typography.bodyMedium)
+        val previewCompareCard: @Composable () -> Unit = {
+            EditorialCard {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().height(previewH),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(Modifier.weight(1f).fillMaxHeight()) {
+                            origBitmap?.let { Image(it.asImageBitmap(), "Original", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+                            Text("Original", style = MaterialTheme.typography.labelSmall, modifier = Modifier.align(Alignment.TopStart).padding(4.dp))
+                        }
+                        Box(Modifier.weight(1f).fillMaxHeight()) {
+                            (transBitmap ?: origBitmap)?.let { Image(it.asImageBitmap(), "Translated", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+                            Text(
+                                if (transBitmap != null) "Translated (EN)" else "Not Rendered",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.align(Alignment.TopStart).padding(4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isLandscapePane) {
+            Row(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                LazyColumn(
+                    modifier = Modifier.weight(1.05f).fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item { previewCompareCard() }
+                }
+                LazyColumn(
+                    modifier = Modifier.weight(0.95f).fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item { headerAndChapterCard() }
+                    if (meta != null && meta.regions.isNotEmpty()) {
+                        item { Text("Extracted Regions (${meta.regions.size} • ${meta.detectedLanguage.uppercase()} -> EN)", style = MaterialTheme.typography.titleSmall) }
+                        items(meta.regions, key = { it.index }) { reg ->
+                            EditorialCard {
+                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("#${reg.index + 1} (${(reg.ocrConfidence * 100).toInt()}%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    Text("OCR: ${reg.sourceText}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("EN: ${reg.effectiveEnglishText}", style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item { headerAndChapterCard() }
+                item { previewCompareCard() }
+                if (meta != null && meta.regions.isNotEmpty()) {
+                    item { Text("Extracted Regions (${meta.regions.size} • ${meta.detectedLanguage.uppercase()} -> EN)", style = MaterialTheme.typography.titleSmall) }
+                    items(meta.regions, key = { it.index }) { reg ->
+                        EditorialCard {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("#${reg.index + 1} (${(reg.ocrConfidence * 100).toInt()}%)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                Text("OCR: ${reg.sourceText}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("EN: ${reg.effectiveEnglishText}", style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
                 }
@@ -345,100 +289,55 @@ internal fun TranslationStudioTab(
     }
 }
 
-@Composable
-private fun TranslationModelCard(
-    spec: SharedTranslationModelSpec,
-    state: AndroidModelDownloadState,
-    isSelected: Boolean,
-    onSelect: () -> Unit,
-    onDownload: () -> Unit,
-    onPause: () -> Unit,
-    onCancel: () -> Unit,
-    onVerify: () -> Unit,
-    onDelete: () -> Unit
-) {
-    EditorialCard {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(spec.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                    Text(
-                        "${spec.tier.label} • ${spec.formatLabel} • ${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)} • ${spec.license}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                if (isSelected && state is AndroidModelDownloadState.Installed) {
-                    Badge { Text("Active") }
-                }
-            }
-            Text("Languages: ${spec.supportedLanguages}", style = MaterialTheme.typography.labelSmall)
-            Text("Limitations: ${spec.limitationsNote}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-            when (state) {
-                is AndroidModelDownloadState.Downloading -> {
-                    val pct = if (state.totalBytes > 0L) (state.downloadedBytes.toFloat() / state.totalBytes).coerceIn(0f, 1f) else 0f
-                    LinearProgressIndicator(progress = { pct }, modifier = Modifier.fillMaxWidth())
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        val sp = if (state.speedBytesPerSec > 0L) " • ${FormatUtils.formatSizeBytes(state.speedBytesPerSec)}/s" else ""
-                        Text("${FormatUtils.formatSizeBytes(state.downloadedBytes)} / ${FormatUtils.formatSizeBytes(state.totalBytes)}$sp", style = MaterialTheme.typography.labelSmall)
-                        Row {
-                            TextButton(onClick = onPause) { Text("Pause") }
-                            TextButton(onClick = onCancel) { Text("Cancel") }
-                        }
-                    }
-                }
-                is AndroidModelDownloadState.Paused -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onDownload) { Text("Resume") }
-                        OutlinedButton(onClick = onCancel) { Text("Cancel") }
-                    }
-                }
-                is AndroidModelDownloadState.Installed -> {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (spec.purpose != SharedTranslationPurpose.TRANSLATION) {
-                            Button(onClick = onSelect) { Text(if (isSelected) "Active" else "Select") }
-                        }
-                        OutlinedButton(onClick = onVerify) { Text("Verify") }
-                        OutlinedButton(onClick = onDelete) { Text("Delete") }
-                    }
-                }
-                is AndroidModelDownloadState.Error -> {
-                    Text(state.message, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onDownload) { Text("Retry") }
-                        OutlinedButton(onClick = onCancel) { Text("Clear") }
-                    }
-                }
-                AndroidModelDownloadState.NotInstalled -> {
-                    Button(onClick = onDownload) {
-                        Icon(AppIcons.Download, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Download (${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)})")
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun isModelSelectedForSettings(spec: SharedTranslationModelSpec, s: AndroidSettings): Boolean = when (spec.purpose) {
-    SharedTranslationPurpose.TEXT_DETECTION -> s.activeTextDetectorModelId == spec.id
-    SharedTranslationPurpose.OCR -> spec.id == s.preferredJaOcrModelId || spec.id == s.preferredKoOcrModelId || spec.id == s.preferredZhOcrModelId
-    SharedTranslationPurpose.TRANSLATION -> true
-    SharedTranslationPurpose.INPAINTING -> s.activeInpaintModelId == spec.id
-}
-
-private fun applyModelSelection(db: KotatsuAndroidDatabase, s: AndroidSettings, spec: SharedTranslationModelSpec) {
-    val updated = when (spec.purpose) {
-        SharedTranslationPurpose.TEXT_DETECTION -> s.copy(activeTextDetectorModelId = spec.id)
+internal fun isTranslationModelActive(spec: SharedTranslationModelSpec, s: AndroidSettings): Boolean {
+    if (spec.id in s.disabledTranslationModelIds) return false
+    return when (spec.purpose) {
+        SharedTranslationPurpose.TEXT_DETECTION -> s.activeTextDetectorModelId == spec.id
         SharedTranslationPurpose.OCR -> when (spec.id) {
-            "ppocr_v5_korean_mobile" -> s.copy(preferredKoOcrModelId = spec.id)
-            "ppocr_v5_cjk_server" -> s.copy(preferredZhOcrModelId = spec.id)
-            else -> s.copy(preferredJaOcrModelId = spec.id)
+            "ppocr_v5_korean_mobile" -> s.preferredKoOcrModelId == spec.id
+            "ppocr_v5_cjk_server" -> s.preferredZhOcrModelId == spec.id
+            "ppocr_v5_english_mobile" -> s.preferredEnOcrModelId == spec.id
+            else -> s.preferredJaOcrModelId == spec.id
         }
-        SharedTranslationPurpose.INPAINTING -> s.copy(activeInpaintModelId = spec.id)
-        SharedTranslationPurpose.TRANSLATION -> s
+        SharedTranslationPurpose.TRANSLATION -> true
+        SharedTranslationPurpose.INPAINTING -> s.activeInpaintModelId == spec.id
+    }
+}
+
+internal fun activateTranslationModel(db: KotatsuAndroidDatabase, s: AndroidSettings, spec: SharedTranslationModelSpec) {
+    val nextDisabled = s.disabledTranslationModelIds - spec.id
+    val updated = when (spec.purpose) {
+        SharedTranslationPurpose.TEXT_DETECTION -> s.copy(activeTextDetectorModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+        SharedTranslationPurpose.OCR -> when (spec.id) {
+            "ppocr_v5_korean_mobile" -> s.copy(preferredKoOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+            "ppocr_v5_cjk_server" -> s.copy(preferredZhOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+            "ppocr_v5_english_mobile" -> s.copy(preferredEnOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+            else -> s.copy(preferredJaOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+        }
+        SharedTranslationPurpose.INPAINTING -> s.copy(activeInpaintModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+        SharedTranslationPurpose.TRANSLATION -> s.copy(disabledTranslationModelIds = nextDisabled)
+    }
+    db.updateSettings(updated)
+}
+
+internal fun deactivateTranslationModel(db: KotatsuAndroidDatabase, s: AndroidSettings, spec: SharedTranslationModelSpec) {
+    val nextDisabled = s.disabledTranslationModelIds + spec.id
+    val updated = when (spec.purpose) {
+        SharedTranslationPurpose.TEXT_DETECTION -> s.copy(
+            activeTextDetectorModelId = if (s.activeTextDetectorModelId == spec.id) "" else s.activeTextDetectorModelId,
+            disabledTranslationModelIds = nextDisabled
+        )
+        SharedTranslationPurpose.OCR -> when (spec.id) {
+            "ppocr_v5_korean_mobile" -> s.copy(preferredKoOcrModelId = if (s.preferredKoOcrModelId == spec.id) "" else s.preferredKoOcrModelId, disabledTranslationModelIds = nextDisabled)
+            "ppocr_v5_cjk_server" -> s.copy(preferredZhOcrModelId = if (s.preferredZhOcrModelId == spec.id) "" else s.preferredZhOcrModelId, disabledTranslationModelIds = nextDisabled)
+            "ppocr_v5_english_mobile" -> s.copy(preferredEnOcrModelId = if (s.preferredEnOcrModelId == spec.id) "" else s.preferredEnOcrModelId, disabledTranslationModelIds = nextDisabled)
+            else -> s.copy(preferredJaOcrModelId = if (s.preferredJaOcrModelId == spec.id) "" else s.preferredJaOcrModelId, disabledTranslationModelIds = nextDisabled)
+        }
+        SharedTranslationPurpose.INPAINTING -> s.copy(
+            activeInpaintModelId = if (s.activeInpaintModelId == spec.id) "" else s.activeInpaintModelId,
+            disabledTranslationModelIds = nextDisabled
+        )
+        SharedTranslationPurpose.TRANSLATION -> s.copy(disabledTranslationModelIds = nextDisabled)
     }
     db.updateSettings(updated)
 }

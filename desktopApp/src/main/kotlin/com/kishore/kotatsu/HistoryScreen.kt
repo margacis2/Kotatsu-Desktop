@@ -182,6 +182,13 @@ fun ReadingHistoryScreen(
         onDataChanged()
     }
 
+    LaunchedEffect(undoDeletedEntries) {
+        if (undoDeletedEntries.isNotEmpty()) {
+            kotlinx.coroutines.delay(3000L)
+            undoDeletedEntries = emptyList()
+        }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         val gridColumns = (maxWidth / 185.dp).toInt().coerceAtLeast(2)
 

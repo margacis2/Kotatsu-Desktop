@@ -161,7 +161,9 @@ fun MangaDetailsScreen(
     var downloadRefreshTick by remember { mutableStateOf(0) }
 
     var chapterFilterQuery by remember { mutableStateOf("") }
-    var sortChaptersAscending by remember { mutableStateOf(true) }
+    var sortChaptersAscending by remember(initialManga.id) {
+        mutableStateOf(userStore.getPerMangaReaderSettings(initialManga.id)?.chapterSortAscending ?: true)
+    }
     var showUnreadOnly by remember { mutableStateOf(false) }
     var selectedBranch by remember(initialManga.id) {
         mutableStateOf(userStore.getPerMangaReaderSettings(initialManga.id)?.selectedBranch)
@@ -741,7 +743,15 @@ fun MangaDetailsScreen(
                 }
             }
 
-            OutlinedButton(onClick = { sortChaptersAscending = !sortChaptersAscending }) {
+            OutlinedButton(onClick = {
+                val nextSort = !sortChaptersAscending
+                sortChaptersAscending = nextSort
+                val existingPrefs = userStore.getPerMangaReaderSettings(initialManga.id) ?: PerMangaReaderSettings()
+                userStore.savePerMangaReaderSettings(
+                    initialManga.id,
+                    existingPrefs.copy(chapterSortAscending = nextSort)
+                )
+            }) {
                 Text(if (sortChaptersAscending) "Sort: Oldest ↑" else "Sort: Newest ↓")
             }
         }

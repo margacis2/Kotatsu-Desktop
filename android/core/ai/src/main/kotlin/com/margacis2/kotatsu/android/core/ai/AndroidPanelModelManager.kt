@@ -109,6 +109,7 @@ class AndroidPanelModelManager(
         fileFor(variant).takeIf { isInstalled(variant) }
 
     fun resolveActiveVariant(selectedId: String): AndroidPanelModelVariant? {
+        if (selectedId.isBlank()) return null
         val preferred = AndroidPanelModelVariant.entries.firstOrNull { it.id == selectedId && isInstalled(it) }
         return preferred ?: AndroidPanelModelVariant.entries.firstOrNull { isInstalled(it) }
     }
@@ -241,6 +242,17 @@ class AndroidPanelModelManager(
             fileFor(variant).delete()
             File(modelsDir, "${variant.fileName}.tmp").delete()
             _statuses.update { it + (variant to AndroidPanelModelStatus.NotInstalled) }
+        }
+    }
+
+    suspend fun verifyModelIntegrity(variant: AndroidPanelModelVariant): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val f = fileFor(variant)
+            require(f.exists() && f.length() >= MIN_VALID_BYTES) {
+                "${variant.displayName} is not installed or truncated."
+            }
+            val sizeMb = "%.1f MB".format(f.length() / (1024.0 * 1024.0))
+            "Verified ${variant.displayName} ($sizeMb • ONNX ready)"
         }
     }
 

@@ -47,16 +47,41 @@ private data class StaticHostHardware(
 
 object DesktopHardwareMonitor {
     private val cachedStatic = AtomicReference<StaticHostHardware?>(null)
+    private val cachedLiveGpu = AtomicReference<Pair<Long, Quadruple<String, Int, Long, Long>>?>(null)
+    private val gpuRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var nvidiaSmiAvailable: Boolean? = null
 
+    private fun refreshLiveGpuCacheAsync() {
+        val prev = cachedLiveGpu.get()
+        val now = System.currentTimeMillis()
+        if (prev != null && now - prev.first < 1800L) return
+        if (!gpuRefreshInFlight.compareAndSet(false, true)) return
+        val t = Thread {
+            try {
+                val live = queryLiveNvidiaMetrics() ?: queryWindowsGenericGpuMetrics()
+                if (live != null) {
+                    cachedLiveGpu.set(System.currentTimeMillis() to live)
+                }
+            } finally {
+                gpuRefreshInFlight.set(false)
+            }
+        }
+        t.isDaemon = true
+        t.name = "kotatsu-gpu-telemetry"
+        t.start()
+    }
+
     suspend fun sampleSnapshot(preferGpu: Boolean = true): DesktopHardwareSnapshot = withContext(Dispatchers.IO) {
         val base = sampleSnapshotBlocking(preferGpu)
-        val gpuMetrics = queryLiveNvidiaMetrics()
+        val gpuMetrics = queryLiveNvidiaMetrics() ?: queryWindowsGenericGpuMetrics()
+        if (gpuMetrics != null) {
+            cachedLiveGpu.set(System.currentTimeMillis() to gpuMetrics)
+        }
         val effectiveGpuName = gpuMetrics?.first?.takeIf { it.isNotBlank() } ?: base.gpuName
         val effectiveGpuVramMb = gpuMetrics?.third?.takeIf { it > 0L } ?: base.gpuVramMb
-        val gpuLoadPct = gpuMetrics?.second ?: -1
-        val gpuUsedVram = gpuMetrics?.fourth ?: -1L
+        val gpuLoadPct = gpuMetrics?.second ?: base.gpuLoadPercent
+        val gpuUsedVram = gpuMetrics?.fourth ?: base.gpuUsedVramMb
         val dmlReady = preferGpu && OnnxRuntimeLoader.isDirectMlSupported() &&
             effectiveGpuName.isNotBlank() && !effectiveGpuName.contains("Microsoft Basic", ignoreCase = true)
 
@@ -155,6 +180,13 @@ object DesktopHardwareMonitor {
         val openClAvail = isWin && File("C:\\Windows\\System32\\OpenCL.dll").exists()
         val cudaAvail = isWin && (File("C:\\Windows\\System32\\nvcuda.dll").exists() || findNvidiaSmiExecutable() != null)
 
+        refreshLiveGpuCacheAsync()
+        val cachedGpu = cachedLiveGpu.get()?.takeIf { System.currentTimeMillis() - it.first < 15_000L }?.second
+        val effectiveGpuName = cachedGpu?.first?.takeIf { it.isNotBlank() } ?: staticHw.gpuName
+        val effectiveGpuVramMb = cachedGpu?.third?.takeIf { it > 0L } ?: staticHw.gpuVramMb
+        val effectiveGpuLoad = cachedGpu?.second ?: -1
+        val effectiveGpuUsedVram = cachedGpu?.fourth ?: -1L
+
         return DesktopHardwareSnapshot(
             cpuName = staticHw.cpuName,
             cpuCores = cpuCores,
@@ -164,10 +196,10 @@ object DesktopHardwareMonitor {
             usedRamMb = usedRamMb,
             jvmUsedMb = ((rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)) / (1024L * 1024L),
             jvmMaxMb = (rt.maxMemory().takeIf { it > 0L && it != Long.MAX_VALUE } ?: rt.totalMemory()) / (1024L * 1024L),
-            gpuName = staticHw.gpuName,
-            gpuVramMb = staticHw.gpuVramMb,
-            gpuUsedVramMb = -1L,
-            gpuLoadPercent = -1,
+            gpuName = effectiveGpuName,
+            gpuVramMb = effectiveGpuVramMb,
+            gpuUsedVramMb = effectiveGpuUsedVram,
+            gpuLoadPercent = effectiveGpuLoad,
             directMlAvailable = dmlReady,
             osName = System.getProperty("os.name").orEmpty().ifBlank { "Windows" },
             arch = System.getProperty("os.arch").orEmpty().ifBlank { "amd64" },
@@ -343,6 +375,35 @@ object DesktopHardwareMonitor {
             File("C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe")
         )
         return candidates.firstOrNull { it.isFile }?.absolutePath
+    }
+
+    private fun queryWindowsGenericGpuMetrics(): Quadruple<String, Int, Long, Long>? {
+        if (!System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)) return null
+        return runCatching {
+            val proc = ProcessBuilder(
+                "typeperf.exe",
+                "-sc",
+                "1",
+                "\\GPU Engine(*)\\Utilization Percentage"
+            ).redirectErrorStream(true).start()
+            val out = proc.inputStream.bufferedReader().readText()
+            val finished = proc.waitFor(1400, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return null
+            }
+            if (proc.exitValue() != 0 || out.isBlank()) return null
+            val dataLine = out.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.startsWith("\"") && !it.contains("PDH-CSV", ignoreCase = true) && it.contains(",") }
+                ?: return null
+            val vals = dataLine.split(",").drop(1).mapNotNull { token ->
+                token.trim().trim('"').toDoubleOrNull()?.takeIf { !it.isNaN() && it >= 0.0 }
+            }
+            if (vals.isEmpty()) return null
+            val totalLoad = vals.sum().toInt().coerceIn(0, 100)
+            Quadruple("", totalLoad, 0L, -1L)
+        }.getOrNull()
     }
 
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)

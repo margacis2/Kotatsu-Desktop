@@ -264,4 +264,63 @@ object AndroidHardwareDetector {
             EGL14.eglTerminate(dpy)
         }
     }.getOrNull()
+
+    data class MobileLiveUsageSample(
+        val cpuClockPercent: Int = -1,
+        val cpuAvgFreqMhz: Int = -1,
+        val appCpuPercent: Int = -1,
+        val appHeapUsedMb: Long = 0L,
+        val appHeapMaxMb: Long = 0L
+    )
+
+    @Volatile
+    private var prevProcCpuMs: Long = -1L
+    @Volatile
+    private var prevWallMs: Long = -1L
+
+    fun sampleMobileLiveUsage(): MobileLiveUsageSample {
+        var coreCount = 0
+        var ratioSum = 0.0
+        var mhzSum = 0L
+        val cores = Runtime.getRuntime().availableProcessors().coerceIn(1, 32)
+        for (i in 0 until cores) {
+            val curKhz = readLongSysFile("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq") ?: continue
+            val maxKhz = readLongSysFile("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq")?.takeIf { it > 0L }
+                ?: readLongSysFile("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_max_freq")?.takeIf { it > 0L }
+                ?: 2_000_000L
+            coreCount++
+            ratioSum += (curKhz.toDouble() / maxKhz.toDouble()).coerceIn(0.05, 1.0)
+            mhzSum += curKhz / 1000L
+        }
+        val cpuClockPct = if (coreCount > 0) ((ratioSum / coreCount) * 100.0).toInt().coerceIn(1, 100) else -1
+        val avgMhz = if (coreCount > 0) (mhzSum / coreCount).toInt() else -1
+
+        val nowWall = System.currentTimeMillis()
+        val nowCpu = runCatching { android.os.Process.getElapsedCpuTime() }.getOrDefault(-1L)
+        var appCpuPct = -1
+        if (nowCpu >= 0L && prevProcCpuMs >= 0L && prevWallMs > 0L) {
+            val dWall = (nowWall - prevWallMs).coerceAtLeast(100L)
+            val dCpu = (nowCpu - prevProcCpuMs).coerceAtLeast(0L)
+            appCpuPct = ((dCpu.toDouble() / (dWall * cores).toDouble()) * 100.0).toInt().coerceIn(0, 100)
+        }
+        prevProcCpuMs = nowCpu
+        prevWallMs = nowWall
+
+        val rt = Runtime.getRuntime()
+        val usedHeap = ((rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L)) / (1024L * 1024L)
+        val maxHeap = (rt.maxMemory().takeIf { it > 0L && it != Long.MAX_VALUE } ?: rt.totalMemory()) / (1024L * 1024L)
+
+        return MobileLiveUsageSample(
+            cpuClockPercent = cpuClockPct,
+            cpuAvgFreqMhz = avgMhz,
+            appCpuPercent = appCpuPct,
+            appHeapUsedMb = usedHeap,
+            appHeapMaxMb = maxHeap
+        )
+    }
+
+    private fun readLongSysFile(path: String): Long? = runCatching {
+        val f = File(path)
+        if (f.exists() && f.canRead()) f.readText().trim().toLongOrNull() else null
+    }.getOrNull()
 }

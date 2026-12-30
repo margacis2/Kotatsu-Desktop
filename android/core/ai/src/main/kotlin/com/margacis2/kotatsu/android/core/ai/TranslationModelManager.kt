@@ -340,9 +340,11 @@ class TranslationModelManager(
         runCatching {
             val spec = SharedTranslationCatalog.getSpec(modelId) ?: error("Unknown model")
             require(isSpecReadyOnDisk(spec)) { "${spec.name} is not installed." }
+            var totalDisk = 0L
             for (comp in spec.components) {
                 val f = componentFile(spec, comp)
                 require(f.exists() && f.length() > 0L) { "Missing component: ${comp.fileName}" }
+                totalDisk += f.length()
                 if (comp.sha256.isNotBlank()) {
                     val actual = computeSha256(f)
                     require(actual.equals(comp.sha256, ignoreCase = true)) {
@@ -350,7 +352,8 @@ class TranslationModelManager(
                     }
                 }
             }
-            "Verified ${spec.name} (${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}) — SHA-256 OK"
+            val shaBadge = if (spec.components.any { it.sha256.isNotBlank() }) "SHA-256 OK" else "Files Verified (${spec.components.size})"
+            "Verified ${spec.name} (${FormatUtils.formatSizeBytes(totalDisk)}) — $shaBadge"
         }
     }
 

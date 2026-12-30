@@ -54,7 +54,8 @@ compose.desktop {
         jvmArgs("-splash:\$APPDIR/resources/splash.png")
 
         buildTypes.release.proguard {
-            isEnabled.set(true)
+            // ProGuard 7.10.0 cannot parse Kotlin 2.5.0 KmEffectType metadata in kotlin-stdlib
+            isEnabled.set(false)
             version.set("7.10.0")
             configurationFiles.from(project.file("proguard-rules.pro"))
         }
@@ -68,7 +69,7 @@ compose.desktop {
                 TargetFormat.Rpm
             )
             packageName = "KotatsuDesktop"
-            packageVersion = "1.0.1"
+            packageVersion = "1.0.3"
             vendor = "margacis2 (Kotatsu-Redo Fork)"
             description = "Kotatsu-Redo (Fork) - Unofficial Desktop Manga & Manhwa Reader"
 
@@ -109,8 +110,9 @@ compose.desktop {
     }
 }
 
-tasks.matching { it.name == "packageMsi" }.configureEach {
-    val msiDirProvider = project.layout.buildDirectory.dir("compose/releases/main/msi")
+tasks.matching { it.name == "packageMsi" || it.name == "packageReleaseMsi" }.configureEach {
+    val subDirName = if (name == "packageReleaseMsi") "main-release" else "main"
+    val msiDirProvider = project.layout.buildDirectory.dir("compose/releases/$subDirName/msi")
     doLast {
         if (!System.getProperty("os.name").lowercase().contains("win")) return@doLast
         val msiDir = msiDirProvider.get().asFile

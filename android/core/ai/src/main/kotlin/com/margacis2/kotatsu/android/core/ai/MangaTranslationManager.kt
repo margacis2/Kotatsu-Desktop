@@ -474,9 +474,15 @@ class MangaTranslationManager(
         sourceLangHint: String,
         readingDirection: AndroidReadingDirection,
         chapterContext: List<String> = emptyList(),
-        forceReprocess: Boolean = false
+        forceReprocess: Boolean = false,
+        forceOffloadOverride: AndroidPcAiOffloadMode? = null
     ): Result<PageTranslationUiState> = withContext(Dispatchers.IO) {
-        val settings = db.settings.value
+        val rawSettings = db.settings.value
+        val settings = if (forceOffloadOverride != null) {
+            rawSettings.copy(pcAiOffloadModeName = forceOffloadOverride.name)
+        } else {
+            rawSettings
+        }
         val normHint = LanguageScriptDetector.normalizeLang(sourceLangHint)
         val identity = TranslationTaskIdentity.from(mangaId, chapter.chapterId, pageIndex, contentSha256, settings, normHint)
 
@@ -488,7 +494,7 @@ class MangaTranslationManager(
             }
         }
 
-        val inflightKey = "${pageKey}|${identity.finalConfigKey()}"
+        val inflightKey = "${pageKey}|${identity.finalConfigKey()}|${forceOffloadOverride?.name.orEmpty()}"
         inFlightDeduplicator.runOrJoin(inflightKey) {
             executePagePipelineInternal(
                 mangaId = mangaId,
@@ -1528,8 +1534,28 @@ class MangaTranslationManager(
             check(ok && isValidImageFile(tmp)) { "Failed to write complete PNG image." }
             if (dest.exists()) dest.delete()
             check(tmp.renameTo(dest)) { "Failed to commit PNG file ${dest.name}" }
+            enforceTranslationCacheLimitLocked()
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
+        }
+    }
+
+    private fun enforceTranslationCacheLimitLocked() {
+        val maxMb = db.settings.value.aiCacheMaxSizeMb
+        if (maxMb <= 0) return
+        val maxBytes = maxMb.toLong() * 1024L * 1024L
+        val dirs = listOf(
+            File(db.appFilesDir, "translation/cache"),
+            File(db.appFilesDir, "colorization/cache"),
+            File(db.appFilesDir, "panel_cache")
+        )
+        val files = dirs.filter { it.exists() }.flatMap { it.walkTopDown().filter { f -> f.isFile }.toList() }
+        var total = files.sumOf { it.length() }
+        if (total <= maxBytes) return
+        for (f in files.sortedBy { it.lastModified() }) {
+            if (total <= maxBytes) break
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) total -= len
         }
     }
 

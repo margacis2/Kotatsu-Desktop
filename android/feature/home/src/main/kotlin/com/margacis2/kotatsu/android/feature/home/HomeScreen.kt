@@ -21,7 +21,10 @@ import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.design.*
 import com.margacis2.kotatsu.android.core.parser.AndroidMangaRepository
 import com.margacis2.kotatsu.android.core.sync.TransferManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.koitharu.kotatsu.parsers.DirectParsersAccess
 import org.koitharu.kotatsu.parsers.model.Manga
 
@@ -52,16 +55,38 @@ fun HomeScreen(
     val updatesFeed by db.updatesFeed.collectAsState()
     val settings by db.settings.collectAsState()
 
-    var popularPreview by remember { mutableStateOf<List<Manga>>(emptyList()) }
+    var popularMixed by remember { mutableStateOf<List<Manga>>(emptyList()) }
+    var popularRefreshing by remember { mutableStateOf(true) }
     var checkingUpdates by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
-    var pendingClearHistory by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    LaunchedEffect(Unit) {
-        if (popularPreview.isEmpty()) {
-            val src = mangaRepo.getDefaultBrowseSource()
-            popularPreview = mangaRepo.browseManga(src, offset = 0).items.take(10)
+    LaunchedEffect(settings.hideNsfw, settings.disabledSourceNames, settings.selectedBrowseLanguages) {
+        popularRefreshing = true
+        mangaRepo.observeDiscoverFeed(
+            selectedLanguages = settings.selectedBrowseLanguages,
+            hideNsfw = settings.hideNsfw,
+            forceRefresh = false
+        ).collect { feed ->
+            val nonEmptyShelves = feed.sections.filter { it.items.isNotEmpty() }
+            if (nonEmptyShelves.isNotEmpty()) {
+                // Round-robin mix across working sources so users see variety & only healthy sites load
+                val mixed = ArrayList<Manga>(24)
+                val seenIds = HashSet<Long>()
+                val maxDepth = nonEmptyShelves.maxOf { it.items.size }
+                for (depth in 0 until maxDepth) {
+                    for (shelf in nonEmptyShelves) {
+                        val item = shelf.items.getOrNull(depth) ?: continue
+                        if (seenIds.add(item.id)) {
+                            mixed.add(item)
+                            if (mixed.size >= 24) break
+                        }
+                    }
+                    if (mixed.size >= 24) break
+                }
+                popularMixed = mixed
+            }
+            popularRefreshing = feed.isRefreshing
         }
     }
 
@@ -99,10 +124,15 @@ fun HomeScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { innerPad ->
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(innerPad)) {
+        val isLandscapePane = maxWidth >= 680.dp || (maxWidth > maxHeight && maxHeight < 520.dp)
+        val cardW = if (isLandscapePane) 108.dp else 122.dp
+        val cardH = if (isLandscapePane) 144.dp else 172.dp
+
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(innerPad),
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(if (isLandscapePane) 12.dp else 16.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isLandscapePane) 12.dp else 16.dp)
     ) {
         item {
             Row(
@@ -125,9 +155,15 @@ fun HomeScreen(
                         color = if (settings.incognitoMode) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     IconButton(onClick = onOpenSearch) {
                         Icon(AppIcons.Search, contentDescription = "Global Search")
+                    }
+                    IconButton(onClick = onOpenDownloads) {
+                        val qBadge = activeDownloads.size + activeTransfers.size
+                        BadgedBox(badge = { if (qBadge > 0) Badge { Text("$qBadge") } }) {
+                            Icon(AppIcons.Download, contentDescription = "Downloads & Queue")
+                        }
                     }
                     IconButton(onClick = onOpenBookmarks) {
                         Icon(AppIcons.BookmarkOutline, contentDescription = "Bookmarks")
@@ -306,53 +342,6 @@ fun HomeScreen(
             }
         }
 
-        if (updatesFeed.isNotEmpty() || favorites.isNotEmpty()) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        if (updatesFeed.isNotEmpty()) "Latest Updates (${updatesFeed.size})" else "Favorite Updates",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    TextButton(
-                        enabled = !checkingUpdates,
-                        onClick = {
-                            scope.launch {
-                                checkingUpdates = true
-                                val hits = runCatching { mangaRepo.checkFavoritesForUpdates() }.getOrDefault(0)
-                                checkingUpdates = false
-                                statusMessage = if (hits > 0) "Found $hits series with new chapters." else "All favorites up to date."
-                            }
-                        }
-                    ) {
-                        Icon(AppIcons.Sync, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (checkingUpdates) "Checking..." else "Check Now")
-                    }
-                }
-            }
-        }
-
-        if (updatesFeed.isNotEmpty()) {
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(updatesFeed.take(12), key = { it.id }) { item ->
-                        val linkedManga = mangaList.firstOrNull { it.mangaId == item.mangaId }
-                        MangaCarouselCard(
-                            title = item.mangaTitle,
-                            subtitle = "+${item.newChaptersCount} ch • ${item.latestChapterTitle}",
-                            localCover = linkedManga?.coverPath,
-                            remoteCover = item.coverUrl ?: linkedManga?.remoteCoverUrl,
-                            onClick = { linkedManga?.let(onOpenMangaDetails) }
-                        )
-                    }
-                }
-            }
-        }
-
         if (recentlyReadManga.isNotEmpty()) {
             item {
                 Row(
@@ -361,12 +350,7 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("Recently Read", style = MaterialTheme.typography.titleMedium)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { pendingClearHistory = true }) {
-                            Text("Clear", color = MaterialTheme.colorScheme.error)
-                        }
-                        TextButton(onClick = onOpenHistory) { Text("View All") }
-                    }
+                    TextButton(onClick = onOpenHistory) { Text("View All") }
                 }
             }
             item {
@@ -384,9 +368,30 @@ fun HomeScreen(
                                 if (removed.isNotEmpty()) {
                                     scope.launch {
                                         snackbarHostState.currentSnackbarData?.dismiss()
-                                        val res = snackbarHostState.showSnackbar("Removed '${manga.title}' from Recently Read", "Undo")
-                                        if (res == SnackbarResult.ActionPerformed) {
-                                            db.restoreHistoryEntries(removed)
+                                        var undone = false
+                                        val snackJob = launch {
+                                            val res = snackbarHostState.showSnackbar(
+                                                message = "Removed '${manga.title}' from Recently Read",
+                                                actionLabel = "Undo",
+                                                duration = SnackbarDuration.Indefinite
+                                            )
+                                            if (res == SnackbarResult.ActionPerformed) {
+                                                undone = true
+                                                db.restoreHistoryEntries(removed)
+                                            }
+                                        }
+                                        delay(3000L)
+                                        if (snackJob.isActive) {
+                                            snackbarHostState.currentSnackbarData?.dismiss()
+                                        }
+                                        snackJob.join()
+                                        if (!undone && db.historyEntries.value.none { it.mangaId == manga.mangaId }) {
+                                            val pc = db.pairedPcs.value.firstOrNull { it.isActive }
+                                            if (pc != null && db.settings.value.syncTargetMode != AndroidSyncTargetMode.LOCAL_ONLY) {
+                                                withContext(Dispatchers.IO) {
+                                                    runCatching { transferManager.api.syncProgressWithPc(pc) }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -417,33 +422,89 @@ fun HomeScreen(
             }
         }
 
-        if (popularPreview.isNotEmpty()) {
+        if (popularMixed.isEmpty() && popularRefreshing) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Popular Discovery", style = MaterialTheme.typography.titleMedium)
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(6) {
+                            ShimmerBox(modifier = Modifier.size(width = cardW, height = cardH))
+                        }
+                    }
+                }
+            }
+        } else if (popularMixed.isNotEmpty()) {
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Popular Discovery", style = MaterialTheme.typography.titleMedium)
-                    TextButton(onClick = onOpenDiscover) { Text("Explore") }
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Popular Discovery", style = MaterialTheme.typography.titleMedium)
+                        if (popularRefreshing) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                    TextButton(onClick = onOpenDiscover) { Text("Explore All") }
                 }
             }
+            val topShelf = popularMixed.take(12)
+            val secondShelf = popularMixed.drop(12)
             item {
-                val safePopular = remember(popularPreview) { popularPreview.distinctBy { it.id } }
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(safePopular, key = { "${it.source.name}_${it.id}" }) { m ->
+                    items(topShelf, key = { "pop1_${it.source.name}_${it.id}" }) { m ->
                         MangaCarouselCard(
                             title = m.title,
-                            subtitle = m.source.name,
+                            subtitle = (m.source as? org.koitharu.kotatsu.parsers.model.MangaParserSource)?.title ?: m.source.name,
                             localCover = null,
                             remoteCover = m.largeCoverUrl ?: m.coverUrl,
                             refererUrl = m.publicUrl,
+                            cardWidth = cardW,
+                            cardHeight = cardH,
                             onClick = {
                                 val entity = mangaRepo.toAndroidMangaEntity(m, db.mangaList.value.firstOrNull { it.mangaId == m.id })
                                 db.upsertManga(entity)
                                 onOpenMangaDetails(entity)
                             }
                         )
+                    }
+                }
+            }
+            if (secondShelf.isNotEmpty()) {
+                item {
+                    Text(
+                        "Trending Across Sources",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                item {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        items(secondShelf, key = { "pop2_${it.source.name}_${it.id}" }) { m ->
+                            MangaCarouselCard(
+                                title = m.title,
+                                subtitle = (m.source as? org.koitharu.kotatsu.parsers.model.MangaParserSource)?.title ?: m.source.name,
+                                localCover = null,
+                                remoteCover = m.largeCoverUrl ?: m.coverUrl,
+                                refererUrl = m.publicUrl,
+                                cardWidth = cardW,
+                                cardHeight = cardH,
+                                onClick = {
+                                    val entity = mangaRepo.toAndroidMangaEntity(m, db.mangaList.value.firstOrNull { it.mangaId == m.id })
+                                    db.upsertManga(entity)
+                                    onOpenMangaDetails(entity)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -467,29 +528,6 @@ fun HomeScreen(
         }
     }
     }
-
-    if (pendingClearHistory) {
-        AlertDialog(
-            onDismissRequest = { pendingClearHistory = false },
-            title = { Text("Clear Recently Read?") },
-            text = { Text("This clears all reading history (${history.size} entries) while keeping favorites, bookmarks, and downloaded CBZ chapters intact.") },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    onClick = {
-                        pendingClearHistory = false
-                        val removed = db.clearAllHistory()
-                        if (removed.isNotEmpty()) {
-                            scope.launch {
-                                val res = snackbarHostState.showSnackbar("Cleared reading history", "Undo")
-                                if (res == SnackbarResult.ActionPerformed) db.restoreHistoryEntries(removed)
-                            }
-                        }
-                    }
-                ) { Text("Clear") }
-            },
-            dismissButton = { TextButton(onClick = { pendingClearHistory = false }) { Text("Cancel") } }
-        )
     }
 }
 
@@ -501,12 +539,14 @@ private fun MangaCarouselCard(
     localCover: String?,
     remoteCover: String?,
     refererUrl: String = "",
+    cardWidth: androidx.compose.ui.unit.Dp = 122.dp,
+    cardHeight: androidx.compose.ui.unit.Dp = 172.dp,
     onClick: () -> Unit,
     onRemoveRecent: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
-            .width(122.dp)
+            .width(cardWidth)
             .combinedClickable(onClick = onClick, onLongClick = onRemoveRecent),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -516,7 +556,7 @@ private fun MangaCarouselCard(
                 remoteCoverUrl = remoteCover,
                 title = title,
                 refererUrl = refererUrl,
-                modifier = Modifier.fillMaxWidth().height(172.dp)
+                modifier = Modifier.fillMaxWidth().height(cardHeight)
             )
             if (onRemoveRecent != null) {
                 Surface(

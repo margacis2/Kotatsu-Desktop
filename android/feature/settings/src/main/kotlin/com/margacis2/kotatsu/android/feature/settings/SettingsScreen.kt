@@ -44,13 +44,27 @@ import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import com.margacis2.kotatsu.android.core.sync.TransferManager
 import com.kishore.kotatsu.companion.core.CompanionReleaseLinks
 import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
+import com.kishore.kotatsu.companion.core.PcModelEntryDto
 import com.kishore.kotatsu.companion.core.ReleaseDownloadLinks
+import com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog
+import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+private enum class SettingsGroup(val label: String) {
+    ALL("All"),
+    APPEARANCE("Appearance"),
+    READER("Reader"),
+    AI("AI Studio"),
+    LIBRARY_NET("Sources & Net"),
+    SYNC_STORAGE("Sync & Storage"),
+    SYSTEM("System & About")
+}
 
 private enum class ThemeColorSlot(val label: String) {
     PRIMARY("Primary Accent"),
@@ -81,6 +95,8 @@ fun SettingsScreen(
     onOpenCategories: () -> Unit,
     onOpenDevices: () -> Unit,
     onOpenTranslationModels: () -> Unit = {},
+    onCheckAppUpdates: (() -> Unit)? = null,
+    latestUpdateTag: String? = null,
     onOpenAbout: () -> Unit
 ) {
     val context = LocalContext.current
@@ -93,9 +109,12 @@ fun SettingsScreen(
     val history by db.historyEntries.collectAsState()
     val pairedPcs by db.pairedPcs.collectAsState()
 
+    var activeSettingsGroup by remember { mutableStateOf(SettingsGroup.ALL) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var flareTestResult by remember { mutableStateOf<String?>(null) }
     var showAiTutorials by remember { mutableStateOf(false) }
+    var showFaqDialog by remember { mutableStateOf(false) }
+    var storageRefreshTick by remember { mutableIntStateOf(0) }
     val trackerRepo = remember(context, db, networkStack) {
         com.margacis2.kotatsu.android.core.sync.AndroidTrackerRepository(context, db, networkStack)
     }
@@ -165,24 +184,80 @@ fun SettingsScreen(
         }
     }
 
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isLandscapePane = maxWidth >= 680.dp || (maxWidth > maxHeight && maxHeight < 520.dp)
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (isLandscapePane) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.width(196.dp).fillMaxHeight()
+                ) {
+                    LazyColumn(
+                        contentPadding = PaddingValues(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        item {
+                            Text(
+                                "Settings",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                        items(SettingsGroup.entries) { grp ->
+                            val selected = activeSettingsGroup == grp
+                            Surface(
+                                onClick = { activeSettingsGroup = grp },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                            ) {
+                                Text(
+                                    grp.label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        modifier = Modifier.weight(1f).fillMaxHeight(),
+        contentPadding = PaddingValues(if (isLandscapePane) 14.dp else 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            Text("Settings", style = MaterialTheme.typography.headlineMedium)
+        if (!isLandscapePane) {
+            item {
+                Text("Settings", style = MaterialTheme.typography.headlineMedium)
+            }
+            item {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(SettingsGroup.entries) { grp ->
+                        FilterChip(
+                            selected = activeSettingsGroup == grp,
+                            onClick = { activeSettingsGroup = grp },
+                            label = { Text(grp.label, maxLines = 1) }
+                        )
+                    }
+                }
+            }
         }
 
-        item {
-            MobileAndPcLiveTelemetryCard(
-                db = db,
-                settings = settings,
-                colorManager = colorManager,
-                translationManager = resolvedTranslationManager,
-                transferManager = transferManager,
-                pairedPcs = pairedPcs
-            )
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.SYSTEM) {
+            item {
+                MobileAndPcLiveTelemetryCard(
+                    db = db,
+                    settings = settings,
+                    colorManager = colorManager,
+                    translationManager = resolvedTranslationManager,
+                    transferManager = transferManager,
+                    pairedPcs = pairedPcs
+                )
+            }
         }
 
         if (statusBanner != null) {
@@ -196,6 +271,7 @@ fun SettingsScreen(
             }
         }
 
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.APPEARANCE) {
         item {
             fun slotArgb(slot: ThemeColorSlot): Long = when (slot) {
                 ThemeColorSlot.PRIMARY -> settings.customPrimaryColorHex
@@ -434,7 +510,9 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.READER) {
         item {
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -488,7 +566,9 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.LIBRARY_NET) {
         item {
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -597,7 +677,9 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.AI) {
         item {
             val transEpoch by resolvedTranslationManager.completionEpoch.collectAsState()
             val transCacheBytes = remember(transEpoch) { resolvedTranslationManager.totalCacheBytes() }
@@ -826,26 +908,47 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    AiCacheLimitSelector(
+                        maxMb = settings.aiCacheMaxSizeMb,
+                        onSelectMb = { mb ->
+                            db.updateSettings(settings.copy(aiCacheMaxSizeMb = mb))
+                            scope.launch {
+                                val freed = withContext(Dispatchers.IO) { downloadRepo.enforceAiCacheSizeLimit(mb) }
+                                storageRefreshTick++
+                                statusBanner = if (mb == 0) {
+                                    "AI generated cache cap set to Unlimited."
+                                } else if (freed > 0L) {
+                                    "AI cache limit set to $mb MB (trimmed ${FormatUtils.formatSizeBytes(freed)})."
+                                } else {
+                                    "AI generated cache limit set to $mb MB."
+                                }
+                            }
+                        }
+                    )
                     OutlinedButton(onClick = {
                         scope.launch {
+                            val freed = withContext(Dispatchers.IO) { downloadRepo.clearAiCachesOnly() }
                             resolvedTranslationManager.clearAllTranslationCache()
-                            statusBanner = "Cleared translation cache cleanly."
+                            AndroidColorizationManager.getInstance(context).clearColorizedCache()
+                            storageRefreshTick++
+                            statusBanner = "Cleared generated AI caches cleanly (${FormatUtils.formatSizeBytes(freed)} freed)."
                         }
                     }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Clear Translation Cache")
+                        Text("Clear Generated AI Caches")
                     }
                 }
             }
         }
+        }
 
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.SYNC_STORAGE) {
         item {
-            var storageRefreshTick by remember { mutableIntStateOf(0) }
             val stats = remember(mangaList, history, storageRefreshTick) { downloadRepo.computeStorageStats() }
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Storage & Maintenance", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Offline Chapters: ${FormatUtils.formatSizeBytes(stats.downloadedBytes)} • AI Page Cache: ${FormatUtils.formatSizeBytes(stats.colorizationBytes)} • Image Cache: ${FormatUtils.formatSizeBytes(stats.cacheBytes)}",
+                        "Offline Chapters: ${FormatUtils.formatSizeBytes(stats.downloadedBytes)} • AI Generated Cache: ${FormatUtils.formatSizeBytes(stats.colorizationBytes)} • Image Cache: ${FormatUtils.formatSizeBytes(stats.cacheBytes)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -854,9 +957,26 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    AiCacheLimitSelector(
+                        maxMb = settings.aiCacheMaxSizeMb,
+                        onSelectMb = { mb ->
+                            db.updateSettings(settings.copy(aiCacheMaxSizeMb = mb))
+                            scope.launch {
+                                val freed = withContext(Dispatchers.IO) { downloadRepo.enforceAiCacheSizeLimit(mb) }
+                                storageRefreshTick++
+                                statusBanner = if (mb == 0) {
+                                    "AI generated cache cap set to Unlimited."
+                                } else if (freed > 0L) {
+                                    "AI cache limit set to $mb MB (trimmed ${FormatUtils.formatSizeBytes(freed)})."
+                                } else {
+                                    "AI generated cache limit set to $mb MB."
+                                }
+                            }
+                        }
+                    )
                     OutlinedButton(onClick = {
                         scope.launch {
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            withContext(Dispatchers.IO) {
                                 downloadRepo.clearAllAppAndAiCaches()
                             }
                             resolvedTranslationManager.clearAllTranslationCache()
@@ -940,7 +1060,9 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.LIBRARY_NET) {
         item {
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -992,7 +1114,9 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
+        if (activeSettingsGroup == SettingsGroup.ALL || activeSettingsGroup == SettingsGroup.SYSTEM) {
         item {
             var diagRefreshTick by remember { mutableIntStateOf(0) }
             var benchmarkOutput by remember { mutableStateOf<String?>(null) }
@@ -1123,6 +1247,26 @@ fun SettingsScreen(
         }
 
         item {
+            EditorialCard(onClick = { showFaqDialog = true }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("FAQ & Complete Guides", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            "4-Stage AI Translator setup, 429 Download Queue, Cache Limits & PC Sync",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(AppIcons.ArrowForward, "Open FAQ")
+                }
+            }
+        }
+
+        item {
             EditorialCard(onClick = { showAiTutorials = true }) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -1143,6 +1287,63 @@ fun SettingsScreen(
         }
 
         item {
+            EditorialCard {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("App Updates & Feature Tips", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        latestUpdateTag?.takeIf { it.isNotBlank() }?.let { "Latest checked release: $it (Installed: v1.0.3)" }
+                            ?: "Startup release checks run every 12h against GitHub Releases (Installed: v1.0.3).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (onCheckAppUpdates != null) {
+                                    onCheckAppUpdates()
+                                    statusBanner = "Checking GitHub Releases for v1.0.3 updates..."
+                                } else {
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) { CompanionReleaseLinks.fetchLatestGithubReleaseLinksSync() }
+                                        res.onSuccess { rel ->
+                                            val newer = CompanionReleaseLinks.isRemoteReleaseNewer("1.0.3", rel.versionTag)
+                                            db.updateSettings(
+                                                db.settings.value.copy(
+                                                    lastCheckedAppVersionTag = rel.versionTag,
+                                                    lastAppUpdateCheckAtMs = System.currentTimeMillis()
+                                                )
+                                            )
+                                            statusBanner = if (newer) {
+                                                "Update available: ${rel.versionTag}! Open About to download."
+                                            } else {
+                                                "You are on the latest version (v1.0.3 • GitHub: ${rel.versionTag})."
+                                            }
+                                        }.onFailure { err ->
+                                            statusBanner = "Update check failed: ${err.message}"
+                                        }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Check Updates", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = {
+                                db.updateSettings(
+                                    settings.copy(
+                                        onboardingTooltipsSkipped = false,
+                                        seenTooltipFeatureKeys = emptySet()
+                                    )
+                                )
+                                statusBanner = "Feature tooltips reset — highlighted tips will appear cleanly."
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Replay Tips", maxLines = 1) }
+                    }
+                }
+            }
+        }
+
+        item {
             EditorialCard(onClick = onOpenAbout) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -1151,16 +1352,33 @@ fun SettingsScreen(
                 ) {
                     Column {
                         Text("About Kotatsu-Redo (Fork)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text("Version 1.0.2 • Upstream Credits & Open Source Licenses", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Version 1.0.3 • Upstream Credits & Open Source Licenses", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Icon(AppIcons.ArrowForward, "Open About")
                 }
             }
         }
+        }
+    }
+        }
     }
 
     if (showAiTutorials) {
         AiTutorialDialog(onDismiss = { showAiTutorials = false })
+    }
+    if (showFaqDialog) {
+        FaqAndGuidesDialog(
+            onDismiss = { showFaqDialog = false },
+            onReplayTooltips = {
+                db.updateSettings(
+                    settings.copy(
+                        onboardingTooltipsSkipped = false,
+                        seenTooltipFeatureKeys = emptySet()
+                    )
+                )
+                statusBanner = "Feature tooltips reset — highlighted tips will appear cleanly."
+            }
+        )
     }
 
     trackerLoginDialogId?.let { tid ->
@@ -1247,7 +1465,7 @@ fun AboutScreen(
                 EditorialCard {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Kotatsu-Redo (Fork)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        Text("Version 1.0.2 (Android Native Edition) • GNU GPL v3.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("Version 1.0.3 (Android Native Edition) • GNU GPL v3.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Text(
                             "An unofficial community-developed Android and Windows desktop fork of Kotatsu-Redo maintained by margacis2, bringing manga discovery, library management, offline reading, cross-device LAN sync, and on-device ONNX AI colorization.",
                             style = MaterialTheme.typography.bodyMedium
@@ -1326,7 +1544,12 @@ fun AboutScreen(
                                         CompanionReleaseLinks.fetchLatestGithubReleaseLinksSync()
                                             .onSuccess { rel ->
                                                 latestRelease = rel
-                                                releaseLookupStatus = "Latest: ${rel.versionTag}"
+                                                val newer = CompanionReleaseLinks.isRemoteReleaseNewer("1.0.3", rel.versionTag)
+                                                releaseLookupStatus = if (newer) {
+                                                    "Update Available: ${rel.versionTag} (Current: v1.0.3)"
+                                                } else {
+                                                    "Up to date on v1.0.3 (GitHub: ${rel.versionTag})"
+                                                }
                                             }
                                             .onFailure {
                                                 releaseLookupStatus = "Could not reach GitHub; use Releases button"
@@ -1372,6 +1595,52 @@ private fun ToggleRow(label: String, checked: Boolean, onChanged: (Boolean) -> U
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun AiCacheLimitSelector(
+    maxMb: Int,
+    onSelectMb: (Int) -> Unit
+) {
+    val options = remember { listOf(128, 256, 512, 1024, 2048, 0) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            "AI Generated Cache Limit: ${if (maxMb <= 0) "Unlimited" else "$maxMb MB"}",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold
+        )
+        Text(
+            "Automatically trims oldest AI colorized / translated / panel cached pages above this cap.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { mb ->
+                FilterChip(
+                    selected = maxMb == mb,
+                    onClick = { onSelectMb(mb) },
+                    label = {
+                        Text(
+                            if (mb == 0) "Unlimited" else if (mb >= 1024) "${mb / 1024} GB" else "$mb MB",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                )
+            }
+        }
+    }
+}
+
+private data class MobileTelemetryModelChip(
+    val id: String,
+    val name: String,
+    val meta: String,
+    val isActive: Boolean,
+    val onToggle: () -> Unit
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun MobileAndPcLiveTelemetryCard(
     db: KotatsuAndroidDatabase,
     settings: AndroidSettings,
@@ -1380,16 +1649,23 @@ private fun MobileAndPcLiveTelemetryCard(
     transferManager: TransferManager?,
     pairedPcs: List<PairedPcEntity>
 ) {
+    val scope = rememberCoroutineScope()
     var hw by remember { mutableStateOf(colorManager.inspectDeviceHardware()) }
+    var mobileUsage by remember { mutableStateOf(AndroidHardwareDetector.sampleMobileLiveUsage()) }
     LaunchedEffect(Unit) {
         while (isActive) {
-            hw = withContext(Dispatchers.IO) { colorManager.inspectDeviceHardware() }
+            val pair = withContext(Dispatchers.IO) {
+                colorManager.inspectDeviceHardware() to AndroidHardwareDetector.sampleMobileLiveUsage()
+            }
+            hw = pair.first
+            mobileUsage = pair.second
             delay(1800)
         }
     }
 
     val activePc = remember(pairedPcs) { pairedPcs.firstOrNull { it.isActive } }
     var pcCap by remember { mutableStateOf<PcAiCapabilitiesDto?>(null) }
+    var modelToggleFeedback by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(activePc?.pcId, transferManager) {
         if (activePc == null || transferManager == null) {
             pcCap = null
@@ -1408,6 +1684,12 @@ private fun MobileAndPcLiveTelemetryCard(
 
     val usedRamMb = (hw.totalRamMb - hw.availRamMb).coerceAtLeast(0L)
     val ramFrac = if (hw.totalRamMb > 0L) (usedRamMb.toFloat() / hw.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+    val cpuFrac = ((mobileUsage.cpuClockPercent.takeIf { it >= 0 } ?: mobileUsage.appCpuPercent) / 100f).coerceIn(0f, 1f)
+    val animatedMobileCpu by animateFloatAsState(
+        targetValue = cpuFrac,
+        animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+        label = "mobile_cpu"
+    )
     val animatedRam by animateFloatAsState(
         targetValue = ramFrac,
         animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
@@ -1422,24 +1704,102 @@ private fun MobileAndPcLiveTelemetryCard(
     val installedMobileColor = colorManager.availableModels
         .filter { colorStates[it.id] is AndroidModelDownloadState.Installed }
         .map { spec ->
-            Triple(spec.name, "Color • ${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}", spec.id == settings.activeColorModelId)
+            val active = spec.id == settings.activeColorModelId
+            MobileTelemetryModelChip(
+                id = spec.id,
+                name = spec.name,
+                meta = "Color • ${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}",
+                isActive = active,
+                onToggle = {
+                    val nextId = if (active) "" else spec.id
+                    db.updateSettings(settings.copy(activeColorModelId = nextId))
+                    if (active) colorManager.unloadActiveModelSession()
+                    modelToggleFeedback = if (nextId.isBlank()) "Deactivated ${spec.name} on phone." else "Activated ${spec.name} on phone."
+                }
+            )
         }
-    val activeTransIds = setOf(
-        settings.activeTextDetectorModelId,
-        settings.preferredJaOcrModelId,
-        settings.preferredKoOcrModelId,
-        settings.preferredZhOcrModelId,
-        settings.activeInpaintModelId
-    )
+
+    fun isTransActive(spec: SharedTranslationModelSpec): Boolean {
+        if (spec.id in settings.disabledTranslationModelIds) return false
+        return when (spec.purpose) {
+            SharedTranslationPurpose.TEXT_DETECTION -> settings.activeTextDetectorModelId == spec.id
+            SharedTranslationPurpose.OCR -> when (spec.id) {
+                "ppocr_v5_korean_mobile" -> settings.preferredKoOcrModelId == spec.id
+                "ppocr_v5_cjk_server" -> settings.preferredZhOcrModelId == spec.id
+                "ppocr_v5_english_mobile" -> settings.preferredEnOcrModelId == spec.id
+                else -> settings.preferredJaOcrModelId == spec.id
+            }
+            SharedTranslationPurpose.TRANSLATION -> true
+            SharedTranslationPurpose.INPAINTING -> settings.activeInpaintModelId == spec.id
+        }
+    }
+
+    fun toggleTransModel(spec: SharedTranslationModelSpec, currentlyActive: Boolean) {
+        val updated = if (currentlyActive) {
+            val nextDisabled = settings.disabledTranslationModelIds + spec.id
+            when (spec.purpose) {
+                SharedTranslationPurpose.TEXT_DETECTION -> settings.copy(
+                    activeTextDetectorModelId = if (settings.activeTextDetectorModelId == spec.id) "" else settings.activeTextDetectorModelId,
+                    disabledTranslationModelIds = nextDisabled
+                )
+                SharedTranslationPurpose.OCR -> when (spec.id) {
+                    "ppocr_v5_korean_mobile" -> settings.copy(preferredKoOcrModelId = if (settings.preferredKoOcrModelId == spec.id) "" else settings.preferredKoOcrModelId, disabledTranslationModelIds = nextDisabled)
+                    "ppocr_v5_cjk_server" -> settings.copy(preferredZhOcrModelId = if (settings.preferredZhOcrModelId == spec.id) "" else settings.preferredZhOcrModelId, disabledTranslationModelIds = nextDisabled)
+                    "ppocr_v5_english_mobile" -> settings.copy(preferredEnOcrModelId = if (settings.preferredEnOcrModelId == spec.id) "" else settings.preferredEnOcrModelId, disabledTranslationModelIds = nextDisabled)
+                    else -> settings.copy(preferredJaOcrModelId = if (settings.preferredJaOcrModelId == spec.id) "" else settings.preferredJaOcrModelId, disabledTranslationModelIds = nextDisabled)
+                }
+                SharedTranslationPurpose.INPAINTING -> settings.copy(
+                    activeInpaintModelId = if (settings.activeInpaintModelId == spec.id) "" else settings.activeInpaintModelId,
+                    disabledTranslationModelIds = nextDisabled
+                )
+                SharedTranslationPurpose.TRANSLATION -> settings.copy(disabledTranslationModelIds = nextDisabled)
+            }
+        } else {
+            val nextDisabled = settings.disabledTranslationModelIds - spec.id
+            when (spec.purpose) {
+                SharedTranslationPurpose.TEXT_DETECTION -> settings.copy(activeTextDetectorModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+                SharedTranslationPurpose.OCR -> when (spec.id) {
+                    "ppocr_v5_korean_mobile" -> settings.copy(preferredKoOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+                    "ppocr_v5_cjk_server" -> settings.copy(preferredZhOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+                    "ppocr_v5_english_mobile" -> settings.copy(preferredEnOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+                    else -> settings.copy(preferredJaOcrModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+                }
+                SharedTranslationPurpose.INPAINTING -> settings.copy(activeInpaintModelId = spec.id, disabledTranslationModelIds = nextDisabled)
+                SharedTranslationPurpose.TRANSLATION -> settings.copy(disabledTranslationModelIds = nextDisabled)
+            }
+        }
+        db.updateSettings(updated)
+        if (currentlyActive) translationManager.releaseIdleMemory()
+        modelToggleFeedback = if (currentlyActive) "Deactivated ${spec.name} on phone." else "Activated ${spec.name} on phone."
+    }
+
     val installedMobileTrans = translationManager.modelManager.availableModels
         .filter { translationStates[it.id] is AndroidModelDownloadState.Installed }
         .map { spec ->
-            Triple(spec.name, "Translate • ${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}", spec.id in activeTransIds)
+            val active = isTransActive(spec)
+            MobileTelemetryModelChip(
+                id = spec.id,
+                name = spec.name,
+                meta = "${spec.purpose.label} • ${FormatUtils.formatSizeBytes(spec.expectedSizeBytes)}",
+                isActive = active,
+                onToggle = { toggleTransModel(spec, active) }
+            )
         }
     val installedMobilePanels = AndroidPanelModelVariant.entries.mapNotNull { v ->
         val st = panelStatuses[v]
         if (st is AndroidPanelModelStatus.Installed) {
-            Triple(v.displayName, "Panel • ${"%.1f".format(st.sizeMb)} MB", v.id == settings.selectedPanelModelId)
+            val active = v.id == settings.selectedPanelModelId
+            MobileTelemetryModelChip(
+                id = v.id,
+                name = v.displayName,
+                meta = "Panel • ${"%.1f".format(st.sizeMb)} MB",
+                isActive = active,
+                onToggle = {
+                    val nextId = if (active) "" else v.id
+                    db.updateSettings(settings.copy(selectedPanelModelId = nextId))
+                    modelToggleFeedback = if (nextId.isBlank()) "Deactivated ${v.displayName} on phone." else "Activated ${v.displayName} on phone."
+                }
+            )
         } else null
     }
     val allMobileInstalled = installedMobileColor + installedMobileTrans + installedMobilePanels
@@ -1450,7 +1810,7 @@ private fun MobileAndPcLiveTelemetryCard(
                 Column(Modifier.weight(1f)) {
                     Text("Live Hardware & AI Models", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        "${Build.MANUFACTURER} ${Build.MODEL} • ${hw.cpuCores} cores • NNAPI ${if (hw.supportsNnapi) "Supported" else "CPU"} • ${allMobileInstalled.size} model(s)",
+                        "${Build.MANUFACTURER} ${Build.MODEL} • ${hw.cpuCores} cores • NNAPI ${if (hw.supportsNnapi) "Ready" else "CPU"} • ${allMobileInstalled.size} model(s)",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1464,9 +1824,25 @@ private fun MobileAndPcLiveTelemetryCard(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                val freqSuffix = if (mobileUsage.cpuAvgFreqMhz > 0) " • ${mobileUsage.cpuAvgFreqMhz} MHz" else ""
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(
-                        "Phone RAM: ${"%.1f".format(usedRamMb / 1024.0)} / ${"%.1f".format(hw.totalRamMb / 1024.0)} GB",
+                        "Phone CPU Clock/Usage$freqSuffix (App ${mobileUsage.appCpuPercent}%)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text("${(cpuFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+                LinearProgressIndicator(
+                    progress = { animatedMobileCpu },
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        "Phone RAM: ${"%.1f".format(usedRamMb / 1024.0)} / ${"%.1f".format(hw.totalRamMb / 1024.0)} GB (App ${mobileUsage.appHeapUsedMb}/${mobileUsage.appHeapMaxMb} MB)",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1494,7 +1870,7 @@ private fun MobileAndPcLiveTelemetryCard(
             }
 
             Text(
-                "Mobile Downloaded Models (${allMobileInstalled.size})",
+                "Mobile Downloaded Models (${allMobileInstalled.size}) — Tap to Activate / Deactivate",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -1506,22 +1882,25 @@ private fun MobileAndPcLiveTelemetryCard(
                 )
             } else {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    allMobileInstalled.forEach { (name, meta, isActive) ->
+                    allMobileInstalled.forEach { chip ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = if (isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                            color = if (chip.isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { chip.onToggle() }
                         ) {
                             Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
                                 Text(
-                                    if (isActive) "$name • IN USE" else name,
+                                    if (chip.isActive) "${chip.name} • ACTIVE" else "${chip.name} • OFF",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    color = if (isActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                    color = if (chip.isActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    meta,
+                                    "${chip.meta} • Tap",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -1534,6 +1913,7 @@ private fun MobileAndPcLiveTelemetryCard(
             pcCap?.let { cap ->
                 HorizontalDivider()
                 val pcRamFrac = if (cap.totalRamMb > 0L) (cap.usedRamMb.toFloat() / cap.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+                val pcGpuFrac = if (cap.gpuLoadPercent >= 0) (cap.gpuLoadPercent / 100f).coerceIn(0f, 1f) else -1f
                 val pcAnimatedCpu by animateFloatAsState(
                     targetValue = (cap.cpuLoadPercent / 100f).coerceIn(0f, 1f),
                     animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
@@ -1544,10 +1924,17 @@ private fun MobileAndPcLiveTelemetryCard(
                     animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
                     label = "paired_pc_ram"
                 )
-                val pcModelsTotal = cap.installedColorModels.size +
-                    cap.installedTranslationModels.size +
-                    cap.installedPanelModels.size +
-                    cap.installedEnhancementModels.size
+                val pcAnimatedGpu by animateFloatAsState(
+                    targetValue = pcGpuFrac.coerceIn(0f, 1f),
+                    animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                    label = "paired_pc_gpu"
+                )
+                val pcModelsTotal = cap.pcModelDetails.size.takeIf { it > 0 } ?: (
+                    cap.installedColorModels.size +
+                        cap.installedTranslationModels.size +
+                        cap.installedPanelModels.size +
+                        cap.installedEnhancementModels.size
+                    )
 
                 Text(
                     "Paired PC (${cap.pcName}) • Live Hardware",
@@ -1557,7 +1944,7 @@ private fun MobileAndPcLiveTelemetryCard(
                 if (cap.cpuName.isNotBlank()) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(
-                            "CPU: ${cap.cpuName} (${cap.cpuCores}T)",
+                            "PC CPU: ${cap.cpuName} (${cap.cpuCores}T)",
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1573,7 +1960,7 @@ private fun MobileAndPcLiveTelemetryCard(
                 if (cap.totalRamMb > 0L) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(
-                            "RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
+                            "PC RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
                             style = MaterialTheme.typography.labelSmall
                         )
                         Text("${(pcRamFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
@@ -1583,19 +1970,102 @@ private fun MobileAndPcLiveTelemetryCard(
                         modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
                     )
                 }
-                if (cap.gpuName.isNotBlank()) {
-                    val vramText = if (cap.gpuVramMb > 0L) " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)" else ""
-                    val loadText = if (cap.gpuLoadPercent >= 0) " • ${cap.gpuLoadPercent}% load" else if (cap.directMlAvailable) " • DirectML" else ""
-                    Text(
-                        "GPU: ${cap.gpuName}$vramText$loadText",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.tertiary
-                    )
+                if (cap.gpuName.isNotBlank() || cap.gpuLoadPercent >= 0) {
+                    val vramUsedText = if (cap.gpuUsedVramMb >= 0L && cap.gpuVramMb > 0L) {
+                        " • VRAM ${"%.1f".format(cap.gpuUsedVramMb / 1024.0)}/${"%.1f".format(cap.gpuVramMb / 1024.0)} GB"
+                    } else if (cap.gpuVramMb > 0L) {
+                        " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)"
+                    } else ""
+                    val loadLabel = if (cap.gpuLoadPercent >= 0) "${cap.gpuLoadPercent}%" else if (cap.directMlAvailable) "DirectML" else "CPU"
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(
+                            "PC GPU: ${cap.gpuName.ifBlank { "Adapter" }}$vramUsedText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(loadLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                    }
+                    if (pcGpuFrac >= 0f) {
+                        LinearProgressIndicator(
+                            progress = { pcAnimatedGpu },
+                            color = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                    }
                 }
                 Text(
-                    "PC Downloaded Models: $pcModelsTotal • Active Color: ${cap.activeColorModelId.ifBlank { "None" }}",
+                    "PC Downloaded Models ($pcModelsTotal) — Tap to Activate / Deactivate",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                if (cap.pcModelDetails.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        cap.pcModelDetails.forEach { pcModel ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (pcModel.isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        val pc = activePc ?: return@clickable
+                                        scope.launch {
+                                            modelToggleFeedback = "Updating ${pcModel.name} on ${pc.pcName}..."
+                                            val res = withContext(Dispatchers.IO) {
+                                                transferManager?.api?.togglePcModelActive(
+                                                    pc = pc,
+                                                    category = pcModel.category,
+                                                    modelId = pcModel.id,
+                                                    active = !pcModel.isActive
+                                                )
+                                            }
+                                            res?.onSuccess { resp ->
+                                                modelToggleFeedback = resp.message.ifBlank {
+                                                    if (resp.active) "Activated ${pcModel.name} on PC" else "Deactivated ${pcModel.name} on PC"
+                                                }
+                                                withContext(Dispatchers.IO) {
+                                                    transferManager?.api?.fetchPcAiCapabilities(pc)?.onSuccess { pcCap = it }
+                                                }
+                                            }?.onFailure { err ->
+                                                modelToggleFeedback = "PC toggle failed: ${err.message}"
+                                            }
+                                        }
+                                    }
+                            ) {
+                                Column(Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+                                    Text(
+                                        if (pcModel.isActive) "${pcModel.name} • ACTIVE" else "${pcModel.name} • OFF",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = if (pcModel.isActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val sizeLabel = if (pcModel.sizeMb > 0) " • ${pcModel.sizeMb} MB" else ""
+                                    Text(
+                                        "${pcModel.category}$sizeLabel • Tap",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        "PC Models: $pcModelsTotal • Active Color: ${cap.activeColorModelId.ifBlank { "None" }}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            modelToggleFeedback?.let { msg ->
+                Text(
+                    msg,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
         }

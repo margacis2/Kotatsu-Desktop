@@ -284,6 +284,7 @@ fun SettingsScreen(
     }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showAiTutorials by remember { mutableStateOf(false) }
+    var showFaqDialog by remember { mutableStateOf(false) }
 
     val rootScrollState = rememberScrollState()
     val settingsScope = rememberCoroutineScope()
@@ -352,6 +353,44 @@ fun SettingsScreen(
                     Icon(
                         Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                         contentDescription = "Open Tutorials",
+                        tint = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+
+            Card(
+                onClick = { showFaqDialog = true },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.HelpOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("FAQ & Setup Guides", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            "4-Stage AI Translator setup, Downloads 429 retry backoff, AI Cache Limit & Mobile Sync answers",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = "Open FAQ",
                         tint = MaterialTheme.colorScheme.secondary
                     )
                 }
@@ -3687,12 +3726,18 @@ fun SettingsScreen(
 
                     var downloadsSize by remember { mutableStateOf("Calculating...") }
                     var cacheSize by remember { mutableStateOf("Calculating...") }
+                    var aiCacheSize by remember { mutableStateOf("Calculating...") }
                     LaunchedEffect(cacheRefreshTick, downloadsDir.absolutePath) {
-                        val (dl, cache) = withContext(Dispatchers.IO) {
-                            folderSizeMb(downloadsDir) to folderSizeMb(imageCacheDir)
+                        val (dl, cache, aiBytes) = withContext(Dispatchers.IO) {
+                            Triple(
+                                folderSizeMb(downloadsDir),
+                                folderSizeMb(imageCacheDir),
+                                userStore.computeAiCacheSizeBytes()
+                            )
                         }
                         downloadsSize = dl
                         cacheSize = cache
+                        aiCacheSize = String.format("%.1f MB", aiBytes / (1024.0 * 1024.0))
                     }
 
                     Card(modifier = Modifier.fillMaxWidth()) {
@@ -3780,6 +3825,47 @@ fun SettingsScreen(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Clear Image Cache")
                                 }
+                            }
+
+                            HorizontalDivider()
+
+                            Text("AI Generated Output Cache", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = "Generated Colorization, Translation, Panel & Upscale pages ($aiCacheSize). Offline chapters & downloaded models stay safe.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            val capOptions = listOf(256, 512, 1024, 2048, 0)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                capOptions.forEach { mb ->
+                                    val label = if (mb == 0) "Unlimited" else if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
+                                    FilterChip(
+                                        selected = appSettings.aiCacheMaxSizeMb == mb,
+                                        onClick = {
+                                            onSettingsChanged(appSettings.copy(aiCacheMaxSizeMb = mb))
+                                            settingsScope.launch {
+                                                val freed = withContext(Dispatchers.IO) { userStore.enforceAiCacheSizeLimit(mb) }
+                                                cacheRefreshTick++
+                                                statusMessage = if (mb == 0) "AI cache cap set to Unlimited."
+                                                else "AI cache cap set to $label (freed ${"%.1f".format(freed / (1024.0 * 1024.0))} MB)."
+                                            }
+                                        },
+                                        label = { Text(label) }
+                                    )
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    settingsScope.launch {
+                                        val freed = withContext(Dispatchers.IO) { userStore.clearAiCaches() }
+                                        cacheRefreshTick++
+                                        statusMessage = "Cleared AI generated caches (${"%.1f".format(freed / (1024.0 * 1024.0))} MB freed)."
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Rounded.AutoFixOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Clear AI Generated Caches")
                             }
 
                             HorizontalDivider()
@@ -4141,6 +4227,9 @@ fun SettingsScreen(
     if (showAiTutorials) {
         DesktopAiTutorialDialog(onDismiss = { showAiTutorials = false })
     }
+    if (showFaqDialog) {
+        DesktopFaqDialog(onDismiss = { showFaqDialog = false })
+    }
  }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -4193,7 +4282,9 @@ private fun LivePcHardwareAndModelsCard(
         ?.map { spec ->
             val inUse = spec.id == appSettings.colorizationModelId
             val mb = spec.expectedSizeBytes / (1024.0 * 1024.0)
-            Triple(spec.name, "${"%.0f".format(mb)} MB • Color", inUse)
+            Triple(spec.name, "${"%.0f".format(mb)} MB • Color", inUse) to {
+                onSettingsChanged?.invoke(appSettings.copy(colorizationModelId = if (inUse) "" else spec.id))
+            }
         }.orEmpty()
 
     val activeTransIds = remember(
@@ -4222,18 +4313,45 @@ private fun LivePcHardwareAndModelsCard(
         ?.map { spec ->
             val ready = translationStates[spec.id] as? TranslationModelState.Ready
             val mb = (ready?.sizeBytes ?: spec.expectedSizeBytes) / (1024.0 * 1024.0)
-            Triple(spec.name, "${"%.1f".format(mb)} MB • Translate", spec.id in activeTransIds)
+            val inUse = spec.id in activeTransIds
+            Triple(spec.name, "${"%.1f".format(mb)} MB • Translate", inUse) to {
+                onSettingsChanged?.let { cb ->
+                    val next = when (spec.purpose) {
+                        com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.TEXT_DETECTION ->
+                            appSettings.copy(translationDetectorModelId = if (inUse) "" else spec.id)
+                        com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.OCR -> when (spec.id) {
+                            "ppocr_v5_korean_mobile" -> appSettings.copy(translationKoOcrModelId = if (inUse) "" else spec.id)
+                            "ppocr_v5_cjk_server" -> appSettings.copy(translationZhOcrModelId = if (inUse) "" else spec.id)
+                            else -> appSettings.copy(translationJaOcrModelId = if (inUse) "" else spec.id)
+                        }
+                        com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.INPAINTING ->
+                            appSettings.copy(translationInpaintModelId = if (inUse) "" else spec.id)
+                        com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.TRANSLATION -> when {
+                            spec.id.contains("_ko_") -> appSettings.copy(translationKoMtModelId = if (inUse) "" else spec.id)
+                            spec.id.contains("_zh_") -> appSettings.copy(translationZhMtModelId = if (inUse) "" else spec.id)
+                            else -> appSettings.copy(translationJaMtModelId = if (inUse) "" else spec.id)
+                        }
+                    }
+                    cb(next)
+                }
+            }
         }.orEmpty()
 
     val downloadedPanels = buildList {
         PanelModelVariant.entries.forEach { v ->
             val st = panelStatuses[v]
             if (st is ModelDownloadStatus.Installed) {
-                add(Triple(v.displayName, "${"%.1f".format(st.actualSizeMb)} MB • Panel", v.id == appSettings.selectedPanelModel))
+                val inUse = v.id == appSettings.selectedPanelModel
+                add(Triple(v.displayName, "${"%.1f".format(st.actualSizeMb)} MB • Panel", inUse) to {
+                    onSettingsChanged?.invoke(appSettings.copy(selectedPanelModel = if (inUse) "" else v.id))
+                })
             }
         }
         appSettings.customPanelModels.filter { panelModelManager.isInstalled(it.toSpec()) }.forEach { custom ->
-            add(Triple(custom.displayName, "Custom • Panel", custom.id == appSettings.selectedPanelModel))
+            val inUse = custom.id == appSettings.selectedPanelModel
+            add(Triple(custom.displayName, "Custom • Panel", inUse) to {
+                onSettingsChanged?.invoke(appSettings.copy(selectedPanelModel = if (inUse) "" else custom.id))
+            })
         }
     }
 
@@ -4241,11 +4359,19 @@ private fun LivePcHardwareAndModelsCard(
         ?.filter { enhanceStates[it.id] is ModelDownloadState.Ready }
         ?.map { spec ->
             val mb = spec.expectedSizeBytes / (1024.0 * 1024.0)
-            Triple(spec.name, "${"%.1f".format(mb)} MB • Upscale", spec.id == appSettings.enhancementModelId)
+            val inUse = spec.id == appSettings.enhancementModelId && (appSettings.enhancementDescreenEnabled || appSettings.enhancementUpscaleEnabled)
+            Triple(spec.name, "${"%.1f".format(mb)} MB • Upscale", inUse) to {
+                onSettingsChanged?.invoke(
+                    appSettings.copy(
+                        enhancementModelId = if (inUse) "" else spec.id,
+                        enhancementUpscaleEnabled = !inUse
+                    )
+                )
+            }
         }.orEmpty()
 
     val allDownloaded = downloadedColor + downloadedTrans + downloadedPanels + downloadedEnhance
-    val activeModels = allDownloaded.filter { it.third }
+    val activeModels = allDownloaded.filter { it.first.third }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -4385,14 +4511,18 @@ private fun LivePcHardwareAndModelsCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        allDownloaded.forEach { (name, meta, isActiveModel) ->
+                        allDownloaded.forEach { (info, onToggle) ->
+                            val (name, meta, isActiveModel) = info
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = if (isActiveModel) {
                                     MaterialTheme.colorScheme.primaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.surfaceContainerHigh
-                                }
+                                },
+                                modifier = if (onSettingsChanged != null) {
+                                    Modifier.clip(RoundedCornerShape(10.dp)).clickable { onToggle() }
+                                } else Modifier
                             ) {
                                 Column(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -4408,23 +4538,21 @@ private fun LivePcHardwareAndModelsCard(
                                             fontWeight = FontWeight.SemiBold,
                                             color = if (isActiveModel) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                                         )
-                                        if (isActiveModel) {
-                                            Surface(
-                                                shape = RoundedCornerShape(6.dp),
-                                                color = MaterialTheme.colorScheme.primary
-                                            ) {
-                                                Text(
-                                                    "IN USE",
-                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimary,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (isActiveModel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                        ) {
+                                            Text(
+                                                if (isActiveModel) "IN USE" else "OFF",
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isActiveModel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontWeight = FontWeight.Bold
+                                            )
                                         }
                                     }
                                     Text(
-                                        meta,
+                                        if (onSettingsChanged != null) "$meta • Click to toggle" else meta,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (isActiveModel) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
                                         else MaterialTheme.colorScheme.onSurfaceVariant
@@ -4436,7 +4564,7 @@ private fun LivePcHardwareAndModelsCard(
                 }
             } else if (activeModels.isNotEmpty()) {
                 Text(
-                    "Active AI Models: ${activeModels.joinToString(" • ") { it.first }}",
+                    "Active AI Models: ${activeModels.joinToString(" • ") { it.first.first }}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 2,

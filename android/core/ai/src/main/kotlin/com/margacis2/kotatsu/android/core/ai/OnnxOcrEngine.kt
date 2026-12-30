@@ -107,18 +107,22 @@ class OnnxOcrEngine(
 
     fun resolveBestAvailableOcrModel(hint: String, settings: AndroidSettings): String? {
         val norm = LanguageScriptDetector.normalizeLang(hint)
+        val disabled = settings.disabledTranslationModelIds
         val primary = when (norm) {
             "ko" -> settings.preferredKoOcrModelId
             "zh" -> settings.preferredZhOcrModelId
+            "en" -> settings.preferredEnOcrModelId
             else -> settings.preferredJaOcrModelId
         }
         val fallbackOrder = when (norm) {
             "ko" -> listOf(primary, "ppocr_v5_korean_mobile", "ppocr_v5_cjk_server", "manga_ocr_kv_int8", "ppocr_v5_english_mobile")
             "zh" -> listOf(primary, "ppocr_v5_cjk_server", "manga_ocr_kv_int8", "ppocr_v5_korean_mobile", "ppocr_v5_english_mobile")
-            "en" -> listOf("ppocr_v5_english_mobile", "ppocr_v5_cjk_server", "ppocr_v5_korean_mobile", "manga_ocr_kv_int8")
+            "en" -> listOf(primary, "ppocr_v5_english_mobile", "ppocr_v5_cjk_server", "ppocr_v5_korean_mobile", "manga_ocr_kv_int8")
             else -> listOf(primary, "manga_ocr_kv_int8", "ppocr_v5_cjk_server", "ppocr_v5_korean_mobile", "ppocr_v5_english_mobile")
         }
-        return fallbackOrder.firstOrNull { modelManager.isModelReady(it) }
+        return fallbackOrder
+            .filter { it.isNotBlank() && it !in disabled }
+            .firstOrNull { modelManager.isModelReady(it) }
     }
 
     override fun closeSessions() {

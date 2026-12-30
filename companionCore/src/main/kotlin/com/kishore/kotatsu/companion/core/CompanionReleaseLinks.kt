@@ -55,6 +55,29 @@ object CompanionReleaseLinks {
         )
     }
 
+    fun isRemoteReleaseNewer(currentVersion: String, remoteTag: String): Boolean {
+        val remoteParts = remoteTag.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .substringBefore("-")
+            .split(".")
+            .map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        val currentParts = currentVersion.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .substringBefore("-")
+            .split(".")
+            .map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
+        val maxLen = maxOf(remoteParts.size, currentParts.size)
+        for (i in 0 until maxLen) {
+            val r = remoteParts.getOrElse(i) { 0 }
+            val c = currentParts.getOrElse(i) { 0 }
+            if (r > c) return true
+            if (r < c) return false
+        }
+        return false
+    }
+
     fun fetchLatestGithubReleaseLinksSync(timeoutMs: Int = 8000): Result<ReleaseDownloadLinks> = runCatching {
         val url = java.net.URI.create(LATEST_RELEASE_API_URL).toURL()
         val conn = (url.openConnection() as java.net.HttpURLConnection).apply {

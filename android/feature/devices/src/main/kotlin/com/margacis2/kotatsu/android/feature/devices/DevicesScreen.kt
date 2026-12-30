@@ -5,9 +5,12 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -18,7 +21,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -42,15 +47,15 @@ import com.kishore.kotatsu.companion.core.DEFAULT_COMPANION_HTTPS_PORT
 import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
 import com.kishore.kotatsu.companion.core.QrPayloadValidation
 import com.kishore.kotatsu.companion.core.ReleaseDownloadLinks
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DevicesScreen(
     db: KotatsuAndroidDatabase,
@@ -61,6 +66,7 @@ fun DevicesScreen(
     onBack: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val pcs by db.pairedPcs.collectAsState()
     val conflicts by db.conflicts.collectAsState()
@@ -78,6 +84,11 @@ fun DevicesScreen(
     var multipleQrChoices by remember { mutableStateOf<List<String>?>(null) }
     var releaseLinks by remember { mutableStateOf<ReleaseDownloadLinks?>(null) }
     var syncPromptTargetPc by remember { mutableStateOf<PairedPcEntity?>(null) }
+    var confirmUnpairPc by remember { mutableStateOf<PairedPcEntity?>(null) }
+    var showAddPairingSection by remember(pcs.isEmpty()) { mutableStateOf(pcs.isEmpty()) }
+    var showManualCodeFields by remember { mutableStateOf(false) }
+    var showCloudSection by remember { mutableStateOf(false) }
+
     var pcAiStatusText by remember { mutableStateOf<String?>(null) }
     var livePcCap by remember { mutableStateOf<PcAiCapabilitiesDto?>(null) }
     LaunchedEffect(pcs) {
@@ -90,16 +101,17 @@ fun DevicesScreen(
             transferManager.api.fetchPcAiCapabilities(activePc).onSuccess { cap ->
                 livePcCap = cap
             }
-            delay(3000)
+            delay(3500)
         }
     }
+
     val cloudSyncClient = remember(db) { AndroidCloudSyncClient(db) }
     var cloudUrlDraft by remember(settings.cloudSyncServerUrl) { mutableStateOf(settings.cloudSyncServerUrl) }
     var cloudEmailDraft by remember(settings.cloudSyncEmail) { mutableStateOf(settings.cloudSyncEmail) }
     var cloudPasswordDraft by remember { mutableStateOf("") }
     var isCloudSignedIn by remember { mutableStateOf(cloudSyncClient.isSignedIn()) }
     var encryptedSharePassphrase by remember { mutableStateOf("") }
-    var showEncryptedShareDialog by remember { mutableStateOf<String?>(null) } // "EXPORT" or "IMPORT"
+    var showEncryptedShareDialog by remember { mutableStateOf<String?>(null) }
     var pendingEncryptedImportBytes by remember { mutableStateOf<ByteArray?>(null) }
     val syncJson = remember { Json { ignoreUnknownKeys = true; encodeDefaults = true } }
 
@@ -170,12 +182,8 @@ fun DevicesScreen(
 
     fun handleIncomingQrRaw(rawQr: String) {
         when (val validation = CompanionPairingPayload.parseQrWithDiagnostics(rawQr)) {
-            is QrPayloadValidation.Invalid -> {
-                statusText = validation.reason
-            }
-            is QrPayloadValidation.Valid -> {
-                verifyPayloadDialog = validation.payload
-            }
+            is QrPayloadValidation.Invalid -> statusText = validation.reason
+            is QrPayloadValidation.Valid -> verifyPayloadDialog = validation.payload
         }
     }
 
@@ -188,7 +196,7 @@ fun DevicesScreen(
     fun handleQrImageSelection(uri: Uri) {
         scope.launch {
             busy = true
-            statusText = "Decoding QR code from image on device..."
+            statusText = "Decoding QR code from image..."
             when (val outcome = QrCodeDecoder.decodeFromImageUri(context, uri)) {
                 is QrImageScanOutcome.Single -> handleIncomingQrRaw(outcome.rawText)
                 is QrImageScanOutcome.Multiple -> multipleQrChoices = outcome.candidates
@@ -206,316 +214,83 @@ fun DevicesScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri -> if (uri != null) handleQrImageSelection(uri) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Desktop Companion Sync") },
-                navigationIcon = {
-                    if (onBack != null) {
-                        IconButton(onClick = onBack) { Icon(AppIcons.ArrowBack, "Back") }
+    val activePc = pcs.firstOrNull { it.isActive }
+    val unresolvedConflicts = conflicts.filter { !it.resolved }
+
+    // Reusable Connection & Pairing blocks
+    val statusBannerCard: @Composable () -> Unit = {
+        val isErrorState = connState is CompanionConnectionState.AuthFailed ||
+            connState is CompanionConnectionState.PcUnavailable ||
+            connState is CompanionConnectionState.ConnectionLost
+        EditorialCard(modifier = Modifier.animateContentSize()) {
+            Row(
+                Modifier.fillMaxWidth().padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    if (connState !is CompanionConnectionState.Idle) {
+                        Text(
+                            connState.displayLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isErrorState) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (statusText != null) {
+                        Text(statusText.orEmpty(), style = MaterialTheme.typography.bodySmall)
                     }
                 }
-            )
+                if (statusText != null) {
+                    TextButton(onClick = { statusText = null }) { Text("OK") }
+                }
+            }
         }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding).imePadding(),
-            contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (connState !is CompanionConnectionState.Idle || statusText != null) {
-                item {
-                    val isErrorState = connState is CompanionConnectionState.AuthFailed ||
-                        connState is CompanionConnectionState.PcUnavailable ||
-                        connState is CompanionConnectionState.ConnectionLost
-                    EditorialCard {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (connState !is CompanionConnectionState.Idle) {
-                                Text(
-                                    connState.displayLabel,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = if (isErrorState) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                                )
-                            }
-                            if (statusText != null) {
-                                Text(statusText.orEmpty(), style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-            }
+    }
 
-            item {
-                EditorialCard {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("PC Hardware AI Offload (Wi-Fi / Hotspot)", style = MaterialTheme.typography.titleMedium)
+    val pairingCard: @Composable () -> Unit = {
+        EditorialCard(modifier = Modifier.animateContentSize()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            "Run AI Colorization & Manga Translation on your paired Windows PC automatically when connected over Wi-Fi or Hotspot — no manual token or port setup needed.",
+                            if (pcs.isEmpty()) "Connect Your Windows PC" else "Pair Another PC",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Instant encrypted pairing via QR camera, QR screenshot, or pairing code.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(AndroidPcAiOffloadMode.entries) { mode ->
-                                FilterChip(
-                                    selected = settings.pcAiOffloadMode == mode,
-                                    onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = mode.name)) },
-                                    label = { Text(mode.label, maxLines = 1) }
-                                )
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            OutlinedButton(
-                                enabled = !busy && pcs.any { it.isActive },
-                                onClick = {
-                                    val activePc = pcs.firstOrNull { it.isActive } ?: return@OutlinedButton
-                                    scope.launch {
-                                        busy = true
-                                        transferManager.api.fetchPcAiCapabilities(activePc)
-                                            .onSuccess { cap ->
-                                                livePcCap = cap
-                                                pcAiStatusText = "${cap.pcName}: Colorizer=${if (cap.colorizationReady) "Ready (${cap.installedColorModels.size} models)" else "No model"} • Translator=${if (cap.translationReady) "Ready" else "Setup needed"} • ${cap.hardwareSummary}"
-                                            }
-                                            .onFailure { err ->
-                                                pcAiStatusText = "PC AI unreachable: ${err.message}"
-                                            }
-                                        busy = false
-                                    }
-                                }
-                            ) { Text("Test PC AI Hardware") }
-                        }
-                        livePcCap?.let { cap ->
-                            val pcRamFrac = if (cap.totalRamMb > 0L) (cap.usedRamMb.toFloat() / cap.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
-                            val pcCpuAnim by animateFloatAsState(
-                                targetValue = (cap.cpuLoadPercent / 100f).coerceIn(0f, 1f),
-                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
-                                label = "dev_pc_cpu"
-                            )
-                            val pcRamAnim by animateFloatAsState(
-                                targetValue = pcRamFrac,
-                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
-                                label = "dev_pc_ram"
-                            )
-                            HorizontalDivider()
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (cap.cpuName.isNotBlank()) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(
-                                            "PC CPU: ${cap.cpuName} (${cap.cpuCores}T)",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text("${cap.cpuLoadPercent}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                    }
-                                    LinearProgressIndicator(
-                                        progress = { pcCpuAnim },
-                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
-                                    )
-                                }
-                                if (cap.totalRamMb > 0L) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(
-                                            "PC RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                        Text("${(pcRamFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                    }
-                                    LinearProgressIndicator(
-                                        progress = { pcRamAnim },
-                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
-                                    )
-                                }
-                                if (cap.gpuName.isNotBlank()) {
-                                    val vramText = if (cap.gpuVramMb > 0L) " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)" else ""
-                                    val gpuStatus = if (cap.gpuLoadPercent >= 0) " • ${cap.gpuLoadPercent}% load" else if (cap.directMlAvailable) " • DirectML" else ""
-                                    Text(
-                                        "PC GPU: ${cap.gpuName}$vramText$gpuStatus",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.tertiary
-                                    )
-                                }
-                                val totalPcModels = cap.installedColorModels.size +
-                                    cap.installedTranslationModels.size +
-                                    cap.installedPanelModels.size +
-                                    cap.installedEnhancementModels.size
-                                Text(
-                                    "PC Models Installed: $totalPcModels (Color: ${cap.installedColorModels.size}, Translate: ${cap.installedTranslationModels.size}, Panel: ${cap.installedPanelModels.size}, Upscale: ${cap.installedEnhancementModels.size})",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (cap.activeColorModelId.isNotBlank()) {
-                                    Text(
-                                        "Active Colorizer: ${cap.activeColorModelId}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                        pcAiStatusText?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    if (pcs.isNotEmpty()) {
+                        TextButton(onClick = { showAddPairingSection = !showAddPairingSection }) {
+                            Text(if (showAddPairingSection) "Hide" else "Add PC")
                         }
                     }
                 }
-            }
 
-            item {
-                EditorialCard {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Cloud Sync & Encrypted Cross-Device Share", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Sign in to Kotatsu Sync on mobile, choose where changes sync (${pcs.firstOrNull { it.isActive }?.pcName ?: "PC"} vs this phone only), and encrypt synced bundles for seamless pairing handoff.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Auto-Sync Automatically", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = settings.autoSyncEnabled,
-                                onCheckedChange = { db.updateSettings(settings.copy(autoSyncEnabled = it)) }
-                            )
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Encrypt & Share on Pairing / Sync", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = settings.cloudSyncDeviceEncryptedShare,
-                                onCheckedChange = { db.updateSettings(settings.copy(cloudSyncDeviceEncryptedShare = it)) }
-                            )
-                        }
-                        Text("Default Sync Target", style = MaterialTheme.typography.labelLarge)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(AndroidSyncTargetMode.entries) { mode ->
-                                val label = when (mode) {
-                                    AndroidSyncTargetMode.PEER_DEVICE -> "Sync to ${pcs.firstOrNull { it.isActive }?.pcName ?: "Paired PC"}"
-                                    AndroidSyncTargetMode.LOCAL_ONLY -> "This Phone Only"
-                                    AndroidSyncTargetMode.ASK -> "Ask Each Time"
-                                }
-                                FilterChip(
-                                    selected = settings.syncTargetMode == mode,
-                                    onClick = { db.updateSettings(settings.copy(syncTargetModeName = mode.name)) },
-                                    label = { Text(label, maxLines = 1) }
-                                )
-                            }
-                        }
-
-                        HorizontalDivider()
-
-                        if (!isCloudSignedIn) {
-                            OutlinedTextField(
-                                value = cloudUrlDraft,
-                                onValueChange = { cloudUrlDraft = it },
-                                label = { Text("Kotatsu Cloud Sync Server") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = cloudEmailDraft,
-                                onValueChange = { cloudEmailDraft = it },
-                                label = { Text("Email") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = cloudPasswordDraft,
-                                onValueChange = { cloudPasswordDraft = it },
-                                label = { Text("Password") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Button(
-                                enabled = !busy && cloudEmailDraft.isNotBlank() && cloudPasswordDraft.isNotBlank(),
-                                onClick = {
-                                    scope.launch {
-                                        busy = true
-                                        cloudSyncClient.authenticate(cloudUrlDraft, cloudEmailDraft, cloudPasswordDraft)
-                                            .onSuccess {
-                                                isCloudSignedIn = true
-                                                cloudPasswordDraft = ""
-                                                val activePc = pcs.firstOrNull { it.isActive }
-                                                if (activePc != null && settings.cloudSyncDeviceEncryptedShare) {
-                                                    transferManager.api.pushEncryptedBundleToPc(activePc)
-                                                }
-                                                cloudSyncClient.syncAll(transferManager.api).onSuccess { sum ->
-                                                    statusText = "Signed in & synced (${sum.favoritesPulled} favorites, ${sum.historyMerged} history)${if (activePc != null && settings.cloudSyncDeviceEncryptedShare) " + encrypted share sent to ${activePc.pcName}" else ""}."
-                                                }.onFailure { err ->
-                                                    statusText = "Signed in, initial cloud sync failed: ${err.message}"
-                                                }
-                                            }
-                                            .onFailure { err -> statusText = err.message }
-                                        busy = false
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Sign In & Sync Encrypted")
-                            }
-                        } else {
-                            Text(
-                                "Signed in as ${settings.cloudSyncEmail.ifBlank { "Account" }} • ${settings.cloudSyncServerUrl}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    enabled = !busy,
-                                    onClick = {
-                                        scope.launch {
-                                            busy = true
-                                            cloudSyncClient.syncAll(transferManager.api)
-                                                .onSuccess { sum ->
-                                                    statusText = "Cloud synced: ${sum.favoritesPulled} favorites, ${sum.categoriesPulled} categories, ${sum.historyMerged} history."
-                                                }
-                                                .onFailure { err -> statusText = "Cloud sync error: ${err.message}" }
-                                            busy = false
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) { Text("Sync Cloud Now") }
-                                OutlinedButton(
-                                    onClick = {
-                                        cloudSyncClient.signOut()
-                                        isCloudSignedIn = false
-                                        statusText = "Signed out of Kotatsu Cloud Sync."
-                                    }
-                                ) { Text("Sign Out") }
-                            }
+                AnimatedVisibility(visible = pcs.isEmpty() || showAddPairingSection) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        // Primary Scan CTA right at top
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenQrScanner()
+                            },
+                            modifier = Modifier.fillMaxWidth().height(48.dp)
+                        ) {
+                            Icon(AppIcons.QrCodeScanner, null, Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Scan QR Code (Camera)", maxLines = 1, softWrap = false)
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { showEncryptedShareDialog = "EXPORT" },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Export Encrypted (.ktsync)", maxLines = 1) }
-                            OutlinedButton(
-                                onClick = { importEncryptedLauncher.launch(arrayOf("*/*")) },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Import .ktsync", maxLines = 1) }
-                        }
-                    }
-                }
-            }
-
-            item {
-                EditorialCard {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Pair with Kotatsu-Redo Windows", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Scan the camera QR, upload a QR screenshot from this device, or enter the 8-character pairing code over Wi-Fi / hotspot.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        @OptIn(ExperimentalLayoutApi::class)
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(enabled = !busy, onClick = onOpenQrScanner) {
-                                Icon(AppIcons.QrCodeScanner, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Scan QR (Camera)", maxLines = 1, softWrap = false)
-                            }
                             OutlinedButton(
                                 enabled = !busy,
                                 onClick = {
@@ -526,11 +301,12 @@ fun DevicesScreen(
                                     }.onFailure {
                                         imageDocPicker.launch(arrayOf("image/png", "image/jpeg", "image/webp"))
                                     }
-                                }
+                                },
+                                modifier = Modifier.weight(1f)
                             ) {
-                                Icon(AppIcons.Folder, null, Modifier.size(18.dp))
+                                Icon(AppIcons.Folder, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Scan QR from Image", maxLines = 1, softWrap = false)
+                                Text("QR Image", maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 enabled = !busy,
@@ -540,163 +316,379 @@ fun DevicesScreen(
                                         transferManager.api.clearErrorConnectionState()
                                         beacons = transferManager.api.discoverLanPcs()
                                         statusText = if (beacons.isEmpty()) {
-                                            "No UDP beacon found. Enter the PC's LAN IP manually or pick a saved QR screenshot."
+                                            "No UDP beacon found on Wi-Fi. Tap Manual Code to enter IP/Code."
                                         } else {
-                                            "Discovered ${beacons.size} Windows PC(s) on LAN."
+                                            "Found ${beacons.size} Windows PC(s) on local Wi-Fi."
                                         }
+                                        if (beacons.isNotEmpty()) showManualCodeFields = true
                                         busy = false
                                     }
-                                }
+                                },
+                                modifier = Modifier.weight(1f)
                             ) {
-                                Text("Discover LAN", maxLines = 1, softWrap = false)
+                                Text("Find LAN PC", maxLines = 1, softWrap = false)
                             }
                         }
 
                         if (beacons.isNotEmpty()) {
-                            beacons.forEach { b ->
-                                Surface(
-                                    onClick = {
-                                        manualHost = b.host
-                                        manualPort = b.port.toString()
-                                    },
-                                    color = MaterialTheme.colorScheme.secondaryContainer,
-                                    shape = MaterialTheme.shapes.small
-                                ) {
-                                    Text(
-                                        "Tap to fill: ${b.pcName} • ${b.host}:${b.port}",
-                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                beacons.forEach { b ->
+                                    Surface(
+                                        onClick = {
+                                            manualHost = b.host
+                                            manualPort = b.port.toString()
+                                            showManualCodeFields = true
+                                        },
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = MaterialTheme.shapes.small
+                                    ) {
+                                        Text(
+                                            "Tap to fill: ${b.pcName} • ${b.host}:${b.port}",
+                                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                            style = MaterialTheme.typography.labelLarge
+                                        )
+                                    }
                                 }
                             }
                         }
 
-                        OutlinedTextField(
-                            value = manualCode,
-                            onValueChange = { manualCode = it.uppercase().take(12) },
-                            label = { Text("Pairing Code (e.g. ABCD-EFGH)") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = manualHost,
-                                onValueChange = { manualHost = it },
-                                label = { Text("PC IP (optional fallback)") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1.4f)
-                            )
-                            OutlinedTextField(
-                                value = manualPort,
-                                onValueChange = { manualPort = it },
-                                label = { Text("Port") },
-                                singleLine = true,
-                                modifier = Modifier.weight(0.8f)
-                            )
-                        }
-                        Button(
-                            enabled = !busy && manualCode.isNotBlank(),
-                            onClick = {
-                                scope.launch {
-                                    busy = true
-                                    statusText = null
-                                    transferManager.api.pairWithManualCode(
-                                        pairingCode = manualCode,
-                                        hostHint = manualHost,
-                                        portHint = manualPort.toIntOrNull() ?: DEFAULT_COMPANION_HTTPS_PORT
-                                    ).onSuccess { pc ->
-                                        statusText = "Paired securely with ${pc.pcName} (${pc.primaryHost}:${pc.port})!"
-                                        manualCode = ""
-                                    }.onFailure { err ->
-                                        statusText = "Pairing failed: ${err.message}"
-                                    }
-                                    busy = false
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
+                        TextButton(
+                            onClick = { showManualCodeFields = !showManualCodeFields },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
                         ) {
-                            Text(if (busy) "Connecting..." else "Pair with Code")
+                            Text(if (showManualCodeFields) "Hide Manual Pairing Code" else "Enter Pairing Code Manually")
+                        }
+
+                        AnimatedVisibility(visible = showManualCodeFields) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = manualCode,
+                                    onValueChange = { manualCode = it.uppercase().take(12) },
+                                    label = { Text("Pairing Code (e.g. ABCD-EFGH)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = manualHost,
+                                        onValueChange = { manualHost = it },
+                                        label = { Text("PC IP (optional)") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1.4f)
+                                    )
+                                    OutlinedTextField(
+                                        value = manualPort,
+                                        onValueChange = { manualPort = it },
+                                        label = { Text("Port") },
+                                        singleLine = true,
+                                        modifier = Modifier.weight(0.8f)
+                                    )
+                                }
+                                Button(
+                                    enabled = !busy && manualCode.isNotBlank(),
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            statusText = null
+                                            transferManager.api.pairWithManualCode(
+                                                pairingCode = manualCode,
+                                                hostHint = manualHost,
+                                                portHint = manualPort.toIntOrNull() ?: DEFAULT_COMPANION_HTTPS_PORT
+                                            ).onSuccess { pc ->
+                                                statusText = "Paired securely with ${pc.pcName} (${pc.primaryHost}:${pc.port})!"
+                                                manualCode = ""
+                                                showAddPairingSection = false
+                                            }.onFailure { err ->
+                                                statusText = "Pairing failed: ${err.message}"
+                                            }
+                                            busy = false
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (busy) "Connecting..." else "Pair with Code")
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+    }
 
-            if (pcs.isNotEmpty()) {
-                item { Text("Paired & Recent PCs (${pcs.size})", style = MaterialTheme.typography.titleMedium) }
-                items(pcs, key = { it.pcId }) { pc ->
-                    EditorialCard {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(pc.pcName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                                    Text(
-                                        "${pc.primaryHost}:${pc.port} • Last seen ${FormatUtils.formatTimestamp(pc.lastSeenAt)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Text(
-                                        "Cert Pin: ${pc.certFingerprint.take(16)}...",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                TextButton(onClick = { db.removePairedPc(pc.pcId) }) {
-                                    Text("Unpair", color = MaterialTheme.colorScheme.error)
-                                }
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    enabled = !busy,
-                                    onClick = {
-                                        when (settings.syncTargetMode) {
-                                            AndroidSyncTargetMode.LOCAL_ONLY -> {
-                                                statusText = "Saved locally on this device only (Sync Target: Local Only)."
-                                            }
-                                            AndroidSyncTargetMode.PEER_DEVICE -> {
-                                                executeSyncWithPc(pc)
-                                            }
-                                            AndroidSyncTargetMode.ASK -> {
-                                                syncPromptTargetPc = pc
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Icon(AppIcons.Sync, null, Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Sync Now", maxLines = 1, softWrap = false)
-                                }
-                                OutlinedButton(
-                                    enabled = !busy,
-                                    onClick = {
-                                        scope.launch {
-                                            busy = true
-                                            transferManager.api.fetchStatus(pc)
-                                                .onSuccess { st -> statusText = "${st.pcName}: ${st.downloadedMangaCount} offline, ${st.pendingOutgoingCount} outgoing" }
-                                                .onFailure { err -> statusText = "Offline: ${err.message}" }
-                                            busy = false
-                                        }
-                                    }
-                                ) { Text("Reconnect") }
-                            }
+    val pairedPcCard: @Composable (PairedPcEntity) -> Unit = { pc ->
+        val isOnline = pc.isActive
+        EditorialCard(modifier = Modifier.animateContentSize()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                pc.pcName,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            StatusPill(
+                                text = if (isOnline) "Connected" else "Disconnected",
+                                containerColor = if (isOnline) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = if (isOnline) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                dotColor = if (isOnline) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
+                        Text(
+                            "${pc.primaryHost}:${pc.port} • Last seen ${FormatUtils.formatTimestamp(pc.lastSeenAt)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "Cert Pin: ${pc.certFingerprint.take(16)}...",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 
-                item {
-                    EditorialCard {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Windows Theme Synchronization", style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isOnline) {
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                when (settings.syncTargetMode) {
+                                    AndroidSyncTargetMode.LOCAL_ONLY -> {
+                                        statusText = "Saved locally on this device only (Sync Target: Local Only)."
+                                    }
+                                    AndroidSyncTargetMode.PEER_DEVICE -> executeSyncWithPc(pc)
+                                    AndroidSyncTargetMode.ASK -> syncPromptTargetPc = pc
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(AppIcons.Sync, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Sync Now", maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            enabled = !busy,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                db.setPairedPcActive(pc.pcId, active = false)
+                                transferManager.api.resetConnectionState()
+                                livePcCap = null
+                                pcAiStatusText = null
+                                statusText = "Disconnected from ${pc.pcName}. Saved pairing kept — tap Connect anytime."
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f))
+                        ) {
+                            Text("Disconnect", maxLines = 1, softWrap = false)
+                        }
+                    } else {
+                        Button(
+                            enabled = !busy,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                scope.launch {
+                                    busy = true
+                                    db.setPairedPcActive(pc.pcId, active = true)
+                                    transferManager.api.fetchStatus(pc.copy(isActive = true))
+                                        .onSuccess { st ->
+                                            statusText = "Connected to ${st.pcName} (${st.downloadedMangaCount} offline, ${st.pendingOutgoingCount} pending)."
+                                        }
+                                        .onFailure { err ->
+                                            statusText = "${pc.pcName} activated, check Wi-Fi: ${err.message}"
+                                        }
+                                    busy = false
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Connect", maxLines = 1, softWrap = false)
+                        }
+                        OutlinedButton(
+                            onClick = { confirmUnpairPc = pc },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                        ) {
+                            Text("Forget", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+                if (isOnline) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TextButton(
+                            onClick = { confirmUnpairPc = pc },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("Unpair / Remove PC", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val pcAiOffloadCard: @Composable () -> Unit = {
+        EditorialCard(modifier = Modifier.animateContentSize()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader(
+                    title = "PC Hardware AI Offload",
+                    subtitle = "Run Colorization & Translation on your paired PC over Wi-Fi / Hotspot"
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(AndroidPcAiOffloadMode.entries) { mode ->
+                        FilterChip(
+                            selected = settings.pcAiOffloadMode == mode,
+                            onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = mode.name)) },
+                            label = { Text(mode.label, maxLines = 1) }
+                        )
+                    }
+                }
+                OutlinedButton(
+                    enabled = !busy && activePc != null,
+                    onClick = {
+                        val target = activePc ?: return@OutlinedButton
+                        scope.launch {
+                            busy = true
+                            transferManager.api.fetchPcAiCapabilities(target)
+                                .onSuccess { cap ->
+                                    livePcCap = cap
+                                    pcAiStatusText = "${cap.pcName}: Color=${if (cap.colorizationReady) "${cap.installedColorModels.size} models" else "None"} • Translate=${if (cap.translationReady) "Ready" else "Setup"} • ${cap.hardwareSummary}"
+                                }
+                                .onFailure { err ->
+                                    pcAiStatusText = "PC AI unreachable: ${err.message}"
+                                }
+                            busy = false
+                        }
+                    }
+                ) { Text(if (activePc != null) "Refresh PC Hardware" else "Connect PC to Inspect") }
+
+                livePcCap?.let { cap ->
+                    val pcRamFrac = if (cap.totalRamMb > 0L) (cap.usedRamMb.toFloat() / cap.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
+                    val pcCpuAnim by animateFloatAsState(
+                        targetValue = (cap.cpuLoadPercent / 100f).coerceIn(0f, 1f),
+                        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                        label = "dev_pc_cpu"
+                    )
+                    val pcRamAnim by animateFloatAsState(
+                        targetValue = pcRamFrac,
+                        animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                        label = "dev_pc_ram"
+                    )
+                    HorizontalDivider()
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (cap.cpuName.isNotBlank()) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    "CPU: ${cap.cpuName} (${cap.cpuCores}T)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text("${cap.cpuLoadPercent}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
+                            LinearProgressIndicator(
+                                progress = { pcCpuAnim },
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                        if (cap.totalRamMb > 0L) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    "RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text("${(pcRamFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
+                            LinearProgressIndicator(
+                                progress = { pcRamAnim },
+                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                            )
+                        }
+                        if (cap.gpuName.isNotBlank()) {
+                            val vramText = if (cap.gpuVramMb > 0L) " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)" else ""
+                            val gpuStatus = if (cap.gpuLoadPercent >= 0) " • ${cap.gpuLoadPercent}% load" else if (cap.directMlAvailable) " • DirectML" else ""
+                            Text(
+                                "GPU: ${cap.gpuName}$vramText$gpuStatus",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                        val totalPcModels = cap.installedColorModels.size +
+                            cap.installedTranslationModels.size +
+                            cap.installedPanelModels.size +
+                            cap.installedEnhancementModels.size
+                        Text(
+                            "PC Models: $totalPcModels total (Color ${cap.installedColorModels.size}, Translate ${cap.installedTranslationModels.size}, Panel ${cap.installedPanelModels.size}, Upscale ${cap.installedEnhancementModels.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                pcAiStatusText?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+        }
+    }
+
+    val themeAndCloudCard: @Composable () -> Unit = {
+        EditorialCard(modifier = Modifier.animateContentSize()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SectionHeader(
+                    title = "Sync & Encrypted Backup",
+                    subtitle = "Auto-sync target, Windows theme sync, Cloud login & .ktsync export",
+                    actionLabel = if (showCloudSection) "Less" else "Cloud / Theme",
+                    onAction = { showCloudSection = !showCloudSection }
+                )
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Auto-Sync Reading Progress", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = settings.autoSyncEnabled,
+                        onCheckedChange = { db.updateSettings(settings.copy(autoSyncEnabled = it)) }
+                    )
+                }
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(AndroidSyncTargetMode.entries) { mode ->
+                        val label = when (mode) {
+                            AndroidSyncTargetMode.PEER_DEVICE -> "To ${activePc?.pcName ?: "Paired PC"}"
+                            AndroidSyncTargetMode.LOCAL_ONLY -> "Phone Only"
+                            AndroidSyncTargetMode.ASK -> "Ask Each Time"
+                        }
+                        FilterChip(
+                            selected = settings.syncTargetMode == mode,
+                            onClick = { db.updateSettings(settings.copy(syncTargetModeName = mode.name)) },
+                            label = { Text(label, maxLines = 1) }
+                        )
+                    }
+                }
+
+                AnimatedVisibility(visible = showCloudSection || isCloudSignedIn) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        HorizontalDivider()
+                        if (pcs.isNotEmpty()) {
+                            Text("Windows Theme Sync", style = MaterialTheme.typography.labelLarge)
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("Follow Windows Desktop Theme", modifier = Modifier.weight(1f))
+                                Text("Follow Windows Theme", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                                 Switch(
                                     checked = settings.followWindowsTheme,
                                     onCheckedChange = { enabled ->
                                         val nextMode = if (enabled) AndroidThemeMode.WINDOWS_SYNCED.name else AndroidThemeMode.DARK.name
                                         db.updateSettings(settings.copy(followWindowsTheme = enabled, themeModeName = nextMode))
                                         if (enabled) {
-                                            pcs.firstOrNull { it.isActive }?.let { active ->
+                                            activePc?.let { active ->
                                                 scope.launch {
                                                     transferManager.api.fetchWindowsTheme(active)
                                                         .onSuccess { statusText = "Applied Windows theme (${it.themeMode})." }
@@ -708,16 +700,16 @@ fun DevicesScreen(
                                 )
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("Sync Windows Accent Color", modifier = Modifier.weight(1f))
+                                Text("Sync Windows Accent", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                                 Switch(
                                     checked = settings.syncWindowsAccent,
                                     onCheckedChange = { db.updateSettings(settings.copy(syncWindowsAccent = it)) }
                                 )
                             }
                             OutlinedButton(
-                                enabled = !busy && pcs.any { it.isActive },
+                                enabled = !busy && activePc != null,
                                 onClick = {
-                                    val pc = pcs.firstOrNull { it.isActive } ?: return@OutlinedButton
+                                    val pc = activePc ?: return@OutlinedButton
                                     scope.launch {
                                         busy = true
                                         transferManager.api.fetchWindowsTheme(pc)
@@ -727,189 +719,17 @@ fun DevicesScreen(
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Pull Windows Theme Now")
-                            }
-                        }
-                    }
-                }
-            }
-
-            val unresolvedConflicts = conflicts.filter { !it.resolved }
-            if (unresolvedConflicts.isNotEmpty()) {
-                item { Text("Sync Conflicts (${unresolvedConflicts.size})", style = MaterialTheme.typography.titleMedium) }
-                items(unresolvedConflicts, key = { it.conflictId }) { conflict ->
-                    EditorialCard {
-                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(conflict.mangaTitle, style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "Phone: Ch.${conflict.localRecord.chapterNumber} p.${conflict.localRecord.pageIndex + 1} • PC: Ch.${conflict.remoteRecord.chapterNumber} p.${conflict.remoteRecord.pageIndex + 1}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { db.resolveConflict(conflict.conflictId, useRemote = false) }) { Text("Keep Phone") }
-                                Button(onClick = { db.resolveConflict(conflict.conflictId, useRemote = true) }) { Text("Keep PC") }
-                            }
-                        }
-                    }
-                }
-            }
-
-            item {
-                EditorialCard {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("PC Hardware AI Offload (Wi-Fi / Hotspot)", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Run AI Colorization & Manga Translation on your paired Windows PC automatically when connected over Wi-Fi or Hotspot — no manual token or port setup needed.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(AndroidPcAiOffloadMode.entries) { mode ->
-                                FilterChip(
-                                    selected = settings.pcAiOffloadMode == mode,
-                                    onClick = { db.updateSettings(settings.copy(pcAiOffloadModeName = mode.name)) },
-                                    label = { Text(mode.label, maxLines = 1) }
-                                )
-                            }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            OutlinedButton(
-                                enabled = !busy && pcs.any { it.isActive },
-                                onClick = {
-                                    val activePc = pcs.firstOrNull { it.isActive } ?: return@OutlinedButton
-                                    scope.launch {
-                                        busy = true
-                                        transferManager.api.fetchPcAiCapabilities(activePc)
-                                            .onSuccess { cap ->
-                                                livePcCap = cap
-                                                pcAiStatusText = "${cap.pcName}: Colorizer=${if (cap.colorizationReady) "Ready (${cap.installedColorModels.size} models)" else "No model"} • Translator=${if (cap.translationReady) "Ready" else "Setup needed"} • ${cap.hardwareSummary}"
-                                            }
-                                            .onFailure { err ->
-                                                pcAiStatusText = "PC AI unreachable: ${err.message}"
-                                            }
-                                        busy = false
-                                    }
-                                }
-                            ) { Text("Test PC AI Hardware") }
-                        }
-                        livePcCap?.let { cap ->
-                            val pcRamFrac = if (cap.totalRamMb > 0L) (cap.usedRamMb.toFloat() / cap.totalRamMb.toFloat()).coerceIn(0f, 1f) else 0f
-                            val pcCpuAnim by animateFloatAsState(
-                                targetValue = (cap.cpuLoadPercent / 100f).coerceIn(0f, 1f),
-                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
-                                label = "dev_pc_cpu"
-                            )
-                            val pcRamAnim by animateFloatAsState(
-                                targetValue = pcRamFrac,
-                                animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
-                                label = "dev_pc_ram"
-                            )
+                            ) { Text("Pull Windows Theme Now") }
                             HorizontalDivider()
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (cap.cpuName.isNotBlank()) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(
-                                            "PC CPU: ${cap.cpuName} (${cap.cpuCores}T)",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Text("${cap.cpuLoadPercent}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                    }
-                                    LinearProgressIndicator(
-                                        progress = { pcCpuAnim },
-                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
-                                    )
-                                }
-                                if (cap.totalRamMb > 0L) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(
-                                            "PC RAM: ${"%.1f".format(cap.usedRamMb / 1024.0)} / ${"%.1f".format(cap.totalRamMb / 1024.0)} GB",
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                        Text("${(pcRamFrac * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                    }
-                                    LinearProgressIndicator(
-                                        progress = { pcRamAnim },
-                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
-                                    )
-                                }
-                                if (cap.gpuName.isNotBlank()) {
-                                    val vramText = if (cap.gpuVramMb > 0L) " (${"%.1f".format(cap.gpuVramMb / 1024.0)} GB)" else ""
-                                    val gpuStatus = if (cap.gpuLoadPercent >= 0) " • ${cap.gpuLoadPercent}% load" else if (cap.directMlAvailable) " • DirectML" else ""
-                                    Text(
-                                        "PC GPU: ${cap.gpuName}$vramText$gpuStatus",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.tertiary
-                                    )
-                                }
-                                val totalPcModels = cap.installedColorModels.size +
-                                    cap.installedTranslationModels.size +
-                                    cap.installedPanelModels.size +
-                                    cap.installedEnhancementModels.size
-                                Text(
-                                    "PC Models Installed: $totalPcModels (Color: ${cap.installedColorModels.size}, Translate: ${cap.installedTranslationModels.size}, Panel: ${cap.installedPanelModels.size}, Upscale: ${cap.installedEnhancementModels.size})",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (cap.activeColorModelId.isNotBlank()) {
-                                    Text(
-                                        "Active Colorizer: ${cap.activeColorModelId}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
                         }
-                        pcAiStatusText?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                }
-            }
 
-            item {
-                EditorialCard {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("Cloud Sync & Encrypted Cross-Device Share", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Sign in to Kotatsu Sync on mobile, choose where changes sync (${pcs.firstOrNull { it.isActive }?.pcName ?: "PC"} vs this phone only), and encrypt synced bundles for seamless pairing handoff.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Auto-Sync Automatically", modifier = Modifier.weight(1f))
-                            Switch(
-                                checked = settings.autoSyncEnabled,
-                                onCheckedChange = { db.updateSettings(settings.copy(autoSyncEnabled = it)) }
-                            )
-                        }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text("Encrypt & Share on Pairing / Sync", modifier = Modifier.weight(1f))
+                            Text("Encrypt Bundle on Sync", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                             Switch(
                                 checked = settings.cloudSyncDeviceEncryptedShare,
                                 onCheckedChange = { db.updateSettings(settings.copy(cloudSyncDeviceEncryptedShare = it)) }
                             )
                         }
-                        Text("Default Sync Target", style = MaterialTheme.typography.labelLarge)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(AndroidSyncTargetMode.entries) { mode ->
-                                val label = when (mode) {
-                                    AndroidSyncTargetMode.PEER_DEVICE -> "Sync to ${pcs.firstOrNull { it.isActive }?.pcName ?: "Paired PC"}"
-                                    AndroidSyncTargetMode.LOCAL_ONLY -> "This Phone Only"
-                                    AndroidSyncTargetMode.ASK -> "Ask Each Time"
-                                }
-                                FilterChip(
-                                    selected = settings.syncTargetMode == mode,
-                                    onClick = { db.updateSettings(settings.copy(syncTargetModeName = mode.name)) },
-                                    label = { Text(label, maxLines = 1) }
-                                )
-                            }
-                        }
-
-                        HorizontalDivider()
 
                         if (!isCloudSignedIn) {
                             OutlinedTextField(
@@ -943,12 +763,11 @@ fun DevicesScreen(
                                             .onSuccess {
                                                 isCloudSignedIn = true
                                                 cloudPasswordDraft = ""
-                                                val activePc = pcs.firstOrNull { it.isActive }
                                                 if (activePc != null && settings.cloudSyncDeviceEncryptedShare) {
                                                     transferManager.api.pushEncryptedBundleToPc(activePc)
                                                 }
                                                 cloudSyncClient.syncAll(transferManager.api).onSuccess { sum ->
-                                                    statusText = "Signed in & synced (${sum.favoritesPulled} favorites, ${sum.historyMerged} history)${if (activePc != null && settings.cloudSyncDeviceEncryptedShare) " + encrypted share sent to ${activePc.pcName}" else ""}."
+                                                    statusText = "Signed in & synced (${sum.favoritesPulled} favorites, ${sum.historyMerged} history)."
                                                 }.onFailure { err ->
                                                     statusText = "Signed in, initial cloud sync failed: ${err.message}"
                                                 }
@@ -958,12 +777,10 @@ fun DevicesScreen(
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Sign In & Sync Encrypted")
-                            }
+                            ) { Text("Sign In & Sync Encrypted") }
                         } else {
                             Text(
-                                "Signed in as ${settings.cloudSyncEmail.ifBlank { "Account" }} • ${settings.cloudSyncServerUrl}",
+                                "Signed in as ${settings.cloudSyncEmail.ifBlank { "Account" }}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -982,7 +799,7 @@ fun DevicesScreen(
                                         }
                                     },
                                     modifier = Modifier.weight(1f)
-                                ) { Text("Sync Cloud Now") }
+                                ) { Text("Sync Cloud") }
                                 OutlinedButton(
                                     onClick = {
                                         cloudSyncClient.signOut()
@@ -997,7 +814,7 @@ fun DevicesScreen(
                             OutlinedButton(
                                 onClick = { showEncryptedShareDialog = "EXPORT" },
                                 modifier = Modifier.weight(1f)
-                            ) { Text("Export Encrypted (.ktsync)", maxLines = 1) }
+                            ) { Text("Export .ktsync", maxLines = 1) }
                             OutlinedButton(
                                 onClick = { importEncryptedLauncher.launch(arrayOf("*/*")) },
                                 modifier = Modifier.weight(1f)
@@ -1006,53 +823,185 @@ fun DevicesScreen(
                     }
                 }
             }
+        }
+    }
 
-            item {
-                EditorialCard {
-                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Download Windows Desktop App", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Need Kotatsu-Redo (Fork) on your Windows 10/11 PC? Grab the matching desktop installer or portable ZIP:",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = {
-                                    val url = releaseLinks?.msiUrl ?: CompanionReleaseLinks.RELEASES_LATEST_URL
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Windows MSI", maxLines = 1) }
-                            OutlinedButton(
-                                onClick = {
-                                    val url = releaseLinks?.portableZipUrl ?: CompanionReleaseLinks.RELEASES_LATEST_URL
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Portable ZIP", maxLines = 1) }
+    val desktopDownloadCard: @Composable () -> Unit = {
+        EditorialCard {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Get Kotatsu-Redo Windows Desktop", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilledTonalButton(
+                        onClick = {
+                            val url = releaseLinks?.msiUrl ?: CompanionReleaseLinks.RELEASES_LATEST_URL
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    val url = releaseLinks?.apkUrl ?: CompanionReleaseLinks.RELEASES_LATEST_URL
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Android APK", maxLines = 1) }
-                            OutlinedButton(
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(CompanionReleaseLinks.RELEASES_LATEST_URL)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                    }
-                                },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("Releases", maxLines = 1) }
+                    ) { Text("Windows MSI", maxLines = 1) }
+                    OutlinedButton(
+                        onClick = {
+                            val url = releaseLinks?.portableZipUrl ?: CompanionReleaseLinks.RELEASES_LATEST_URL
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                         }
-                    }
+                    ) { Text("Portable ZIP", maxLines = 1) }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(CompanionReleaseLinks.RELEASES_LATEST_URL)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }
+                        }
+                    ) { Text("Releases", maxLines = 1) }
                 }
             }
         }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("Desktop Sync", maxLines = 1)
+                        Text(
+                            activePc?.let { "Connected to ${it.pcName}" }
+                                ?: if (pcs.isNotEmpty()) "${pcs.size} saved PC • Disconnected"
+                                else "Scan QR or enter pairing code",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (activePc != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                navigationIcon = {
+                    if (onBack != null) {
+                        IconButton(onClick = onBack) { Icon(AppIcons.ArrowBack, "Back") }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenQrScanner) {
+                        Icon(AppIcons.QrCodeScanner, contentDescription = "Quick Scan QR")
+                    }
+                }
+            )
+        }
+    ) { padding ->
+        BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(padding)) {
+            val isLandscapePane = maxWidth >= 680.dp || (maxWidth > maxHeight && maxHeight < 520.dp)
+
+            if (isLandscapePane) {
+                Row(
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxHeight().imePadding(),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (connState !is CompanionConnectionState.Idle || statusText != null) {
+                            item { statusBannerCard() }
+                        }
+                        if (pcs.isEmpty()) {
+                            item { pairingCard() }
+                        } else {
+                            items(pcs, key = { it.pcId }) { pc -> pairedPcCard(pc) }
+                            item { pairingCard() }
+                        }
+                        if (unresolvedConflicts.isNotEmpty()) {
+                            item { Text("Sync Conflicts (${unresolvedConflicts.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold) }
+                            items(unresolvedConflicts, key = { it.conflictId }) { conflict ->
+                                EditorialCard {
+                                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(conflict.mangaTitle, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            "Phone: Ch.${conflict.localRecord.chapterNumber} p.${conflict.localRecord.pageIndex + 1} • PC: Ch.${conflict.remoteRecord.chapterNumber} p.${conflict.remoteRecord.pageIndex + 1}",
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedButton(onClick = { db.resolveConflict(conflict.conflictId, useRemote = false) }) { Text("Keep Phone") }
+                                            Button(onClick = { db.resolveConflict(conflict.conflictId, useRemote = true) }) { Text("Keep PC") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxHeight().imePadding(),
+                        contentPadding = PaddingValues(bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        item { pcAiOffloadCard() }
+                        item { themeAndCloudCard() }
+                        item { desktopDownloadCard() }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().imePadding(),
+                    contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 36.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (connState !is CompanionConnectionState.Idle || statusText != null) {
+                        item { statusBannerCard() }
+                    }
+
+                    // Primary hero: Scan/Pair first if no PCs; otherwise Connected PC card first with Disconnect/Sync!
+                    if (pcs.isEmpty()) {
+                        item { pairingCard() }
+                    } else {
+                        items(pcs, key = { it.pcId }) { pc -> pairedPcCard(pc) }
+                        item { pairingCard() }
+                    }
+
+                    if (unresolvedConflicts.isNotEmpty()) {
+                        item { Text("Sync Conflicts (${unresolvedConflicts.size})", style = MaterialTheme.typography.titleMedium) }
+                        items(unresolvedConflicts, key = { it.conflictId }) { conflict ->
+                            EditorialCard {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(conflict.mangaTitle, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        "Phone: Ch.${conflict.localRecord.chapterNumber} p.${conflict.localRecord.pageIndex + 1} • PC: Ch.${conflict.remoteRecord.chapterNumber} p.${conflict.remoteRecord.pageIndex + 1}",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(onClick = { db.resolveConflict(conflict.conflictId, useRemote = false) }) { Text("Keep Phone") }
+                                        Button(onClick = { db.resolveConflict(conflict.conflictId, useRemote = true) }) { Text("Keep PC") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item { pcAiOffloadCard() }
+                    item { themeAndCloudCard() }
+                    item { desktopDownloadCard() }
+                }
+            }
+        }
+    }
+
+    confirmUnpairPc?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmUnpairPc = null },
+            title = { Text("Remove ${target.pcName}?") },
+            text = {
+                Text("This permanently removes saved pairing keys and certificate pin for ${target.pcName}. If you only want to pause syncing, use Disconnect instead.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        db.removePairedPc(target.pcId)
+                        transferManager.api.resetConnectionState()
+                        confirmUnpairPc = null
+                        statusText = "Unpaired ${target.pcName}."
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Unpair") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmUnpairPc = null }) { Text("Cancel") }
+            }
+        )
     }
 
     if (multipleQrChoices != null) {
@@ -1108,6 +1057,7 @@ fun DevicesScreen(
                         busy = true
                         transferManager.api.pairWithPayload(payloadToPair)
                             .onSuccess { pc ->
+                                showAddPairingSection = false
                                 statusText = "Paired securely with ${pc.pcName} (${pc.primaryHost}:${pc.port})!"
                             }
                             .onFailure { err ->
@@ -1115,9 +1065,7 @@ fun DevicesScreen(
                             }
                         busy = false
                     }
-                }) {
-                    Text("Connect & Pair")
-                }
+                }) { Text("Connect & Pair") }
             },
             dismissButton = {
                 TextButton(onClick = { verifyPayloadDialog = null }) { Text("Cancel") }
@@ -1132,9 +1080,7 @@ fun DevicesScreen(
             title = { Text("Choose Sync Target") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Sync your reading history, bookmarks, and encrypted sync bundle with \"${targetPc.pcName}\", or keep changes only on \"${settings.deviceName.ifBlank { "this phone" }}\"?"
-                    )
+                    Text("Sync reading history, bookmarks, and encrypted bundle with \"${targetPc.pcName}\", or keep changes only on \"${settings.deviceName.ifBlank { "this phone" }}\"?")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = rememberChoice, onCheckedChange = { rememberChoice = it })
                         Text("Remember this choice in Settings", style = MaterialTheme.typography.bodySmall)
@@ -1148,9 +1094,7 @@ fun DevicesScreen(
                     }
                     syncPromptTargetPc = null
                     executeSyncWithPc(targetPc)
-                }) {
-                    Text("Sync to ${targetPc.pcName}")
-                }
+                }) { Text("Sync to ${targetPc.pcName}") }
             },
             dismissButton = {
                 TextButton(onClick = {
@@ -1159,9 +1103,7 @@ fun DevicesScreen(
                     }
                     syncPromptTargetPc = null
                     statusText = "Saved locally on ${settings.deviceName.ifBlank { "this phone" }} only."
-                }) {
-                    Text("Save on Phone Only")
-                }
+                }) { Text("Save on Phone Only") }
             }
         )
     }
@@ -1176,7 +1118,7 @@ fun DevicesScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        if (mode == "EXPORT") "Enter a passphrase to AES-256 encrypt your library, progress & cloud session file (.ktsync) for sharing with another device."
+                        if (mode == "EXPORT") "Enter a passphrase to AES-256 encrypt your library, progress & cloud session file (.ktsync)."
                         else "Enter the passphrase used to encrypt this .ktsync file."
                     )
                     OutlinedTextField(

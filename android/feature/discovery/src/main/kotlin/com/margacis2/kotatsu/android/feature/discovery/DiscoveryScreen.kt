@@ -64,8 +64,11 @@ private enum class SourceQuickCategory(val label: String) {
 fun DiscoveryScreen(
     db: KotatsuAndroidDatabase,
     mangaRepo: AndroidMangaRepository,
+    initialTab: Int = 0,
+    tabSelectionNonce: Int = 0,
     onOpenMangaDetails: (AndroidMangaEntity) -> Unit,
-    onOpenGlobalSearch: () -> Unit
+    onOpenGlobalSearch: () -> Unit,
+    onOpenDownloads: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val settings by db.settings.collectAsState()
@@ -89,7 +92,10 @@ fun DiscoveryScreen(
         allCatalogSources.filter { it.name !in settings.disabledSourceNames }
     }
 
-    var browseTab by remember { mutableIntStateOf(0) } // 0 = Catalog, 1 = Sources Directory
+    var browseTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 2)) } // 0 = Catalog, 1 = Sources Directory, 2 = Discover
+    LaunchedEffect(initialTab, tabSelectionNonce) {
+        browseTab = initialTab.coerceIn(0, 2)
+    }
     var selectedSource by remember {
         mutableStateOf(
             runCatching {
@@ -247,7 +253,11 @@ fun DiscoveryScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                if (browseTab == 0) selectedSource.title else "Source Directory (${allCatalogSources.size})",
+                                when (browseTab) {
+                                    0 -> selectedSource.title
+                                    2 -> "Discover"
+                                    else -> "Source Directory (${allCatalogSources.size})"
+                                },
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -255,7 +265,11 @@ fun DiscoveryScreen(
                             )
                             val langBadge = if (selectedLangs.isEmpty()) "All" else selectedLangs.joinToString(",") { it.uppercase() }
                             Text(
-                                "${selectedSource.locale.uppercase().ifBlank { "MULTI" }} • $langBadge",
+                                when (browseTab) {
+                                    0 -> "${selectedSource.locale.uppercase().ifBlank { "MULTI" }} • $langBadge"
+                                    2 -> "Top ranked sources • $langBadge"
+                                    else -> "${enabledCatalogSources.size}/${allCatalogSources.size} active • $langBadge"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1
@@ -281,6 +295,11 @@ fun DiscoveryScreen(
                         IconButton(onClick = onOpenGlobalSearch, modifier = Modifier.size(36.dp)) {
                             Icon(AppIcons.Search, contentDescription = "Global Search")
                         }
+                        if (onOpenDownloads != null) {
+                            IconButton(onClick = onOpenDownloads, modifier = Modifier.size(36.dp)) {
+                                Icon(AppIcons.Download, contentDescription = "Downloads & Queue")
+                            }
+                        }
                     }
                 }
             } else {
@@ -288,7 +307,11 @@ fun DiscoveryScreen(
                     title = {
                         Column {
                             Text(
-                                if (browseTab == 0) selectedSource.title else "Source Directory (${allCatalogSources.size})",
+                                when (browseTab) {
+                                    0 -> selectedSource.title
+                                    2 -> "Discover"
+                                    else -> "Source Directory (${allCatalogSources.size})"
+                                },
                                 style = MaterialTheme.typography.titleLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -296,10 +319,10 @@ fun DiscoveryScreen(
                             val langBadge = if (selectedLangs.isEmpty()) "All Languages"
                             else selectedLangs.joinToString(", ") { it.uppercase() }
                             Text(
-                                if (browseTab == 0) {
-                                    "${selectedSource.locale.uppercase().ifBlank { "MULTI" }} • ${selectedSort.name.lowercase().replace('_', ' ')} • $langBadge"
-                                } else {
-                                    "${enabledCatalogSources.size} active of ${allCatalogSources.size} sources • $langBadge"
+                                when (browseTab) {
+                                    0 -> "${selectedSource.locale.uppercase().ifBlank { "MULTI" }} • ${selectedSort.name.lowercase().replace('_', ' ')} • $langBadge"
+                                    2 -> "Fast multi-source feed • $langBadge"
+                                    else -> "${enabledCatalogSources.size} active of ${allCatalogSources.size} sources • $langBadge"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -333,6 +356,11 @@ fun DiscoveryScreen(
                         IconButton(onClick = onOpenGlobalSearch) {
                             Icon(AppIcons.Search, contentDescription = "Global Search")
                         }
+                        if (onOpenDownloads != null) {
+                            IconButton(onClick = onOpenDownloads) {
+                                Icon(AppIcons.Download, contentDescription = "Downloads & Queue")
+                            }
+                        }
                     }
                 )
             }
@@ -348,6 +376,13 @@ fun DiscoveryScreen(
                         selected = browseTab == 0,
                         onClick = { browseTab = 0 },
                         label = { Text("Catalog", maxLines = 1) }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = browseTab == 2,
+                        onClick = { browseTab = 2 },
+                        label = { Text("Discover", maxLines = 1) }
                     )
                 }
                 item {
@@ -453,11 +488,10 @@ fun DiscoveryScreen(
                                     modifier = Modifier.fillMaxSize()
                                 ) {
                                     items(12) {
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+                                        ShimmerBox(
                                             shape = RoundedCornerShape(12.dp),
                                             modifier = Modifier.fillMaxWidth().height(if (isLandscape) 144.dp else 172.dp)
-                                        ) {}
+                                        )
                                     }
                                 }
                             }
@@ -572,6 +606,174 @@ fun DiscoveryScreen(
                         }
                     }
                 }
+            } else if (browseTab == 2) {
+                var discoverForceTick by remember { mutableStateOf(0) }
+                var discoverState by remember {
+                    mutableStateOf(com.margacis2.kotatsu.android.core.parser.DiscoverFeedState())
+                }
+                LaunchedEffect(selectedLangs, settings.hideNsfw, settings.disabledSourceNames, discoverForceTick) {
+                    mangaRepo.observeDiscoverFeed(
+                        selectedLanguages = selectedLangs,
+                        hideNsfw = settings.hideNsfw,
+                        forceRefresh = discoverForceTick > 0
+                    ).collect { state ->
+                        discoverState = state
+                    }
+                }
+
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = if (isLandscape) 12.dp else 16.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "${discoverState.sections.count { it.items.isNotEmpty() }} sites",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (discoverState.isRefreshing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else if (discoverState.cachedCount > 0) {
+                                Text(
+                                    "• Cached",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = { discoverForceTick++ },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 28.dp)
+                        ) {
+                            Text(
+                                if (discoverState.isRefreshing) "Syncing" else "Refresh",
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+
+                    val activeShelves = remember(discoverState.sections) {
+                        discoverState.sections.filter { it.items.isNotEmpty() }
+                    }
+
+                    if (activeShelves.isEmpty() && !discoverState.isRefreshing) {
+                        Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+                            StatePlaceholderCard(
+                                title = "No Discover Shelves Yet",
+                                subtitle = "Enable one or more sources or adjust language filters to load popular shelves.",
+                                actionLabel = "Refresh Discover",
+                                onAction = { discoverForceTick++ }
+                            )
+                        }
+                    } else {
+                        androidx.compose.foundation.lazy.LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            items(activeShelves, key = { it.source.name }) { shelf ->
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = if (isLandscape) 12.dp else 16.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                shelf.source.title,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Badge(
+                                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                            ) {
+                                                Text(
+                                                    if (shelf.isFromCache) "Cached"
+                                                    else if (shelf.latencyMs > 0L) "${shelf.latencyMs}ms"
+                                                    else "Live"
+                                                )
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                selectedSource = shelf.source
+                                                mangaRepo.recordSourceUsed(shelf.source.name)
+                                                browseTab = 0
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("View All")
+                                        }
+                                    }
+
+                                    LazyRow(
+                                        contentPadding = PaddingValues(horizontal = if (isLandscape) 12.dp else 16.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        items(shelf.items, key = { "${shelf.source.name}_${it.id}" }) { m ->
+                                            Column(
+                                                modifier = Modifier.width(if (isTablet) 132.dp else if (isLandscape) 104.dp else 112.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                EditorialCard(
+                                                    onClick = {
+                                                        runCatching {
+                                                            val existing = db.mangaList.value.firstOrNull { it.mangaId == m.id }
+                                                            val entity = mangaRepo.toAndroidMangaEntity(m, existing)
+                                                            db.upsertManga(entity)
+                                                            onOpenMangaDetails(entity)
+                                                        }.onFailure { err ->
+                                                            errorMsg = "Unable to open manga: ${err.message ?: err.javaClass.simpleName}"
+                                                        }
+                                                    },
+                                                    cornerRadius = 12.dp
+                                                ) {
+                                                    MangaCoverArtwork(
+                                                        localCoverPath = null,
+                                                        remoteCoverUrl = m.largeCoverUrl ?: m.coverUrl,
+                                                        title = m.title,
+                                                        refererUrl = m.publicUrl,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(if (isTablet) 186.dp else if (isLandscape) 142.dp else 156.dp)
+                                                    )
+                                                }
+                                                Text(
+                                                    m.title,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 // Full Multi-Language Source Directory
                 val displayedSources = remember(
@@ -603,7 +805,7 @@ fun DiscoveryScreen(
                         catOk && queryOk
                     }
                     when (sourceSort) {
-                        SourceSortMode.RECOMMENDED -> filtered
+                        SourceSortMode.RECOMMENDED -> mangaRepo.rankSources(filtered)
                         SourceSortMode.NAME_ASC -> filtered.sortedBy { it.title.lowercase() }
                         SourceSortMode.LANGUAGE -> filtered.sortedWith(compareBy<MangaParserSource> { it.locale.lowercase().ifBlank { "zz" } }.thenBy { it.title.lowercase() })
                         SourceSortMode.FAVORITES -> filtered.sortedWith(

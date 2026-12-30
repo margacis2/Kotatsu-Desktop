@@ -291,6 +291,79 @@ fun KotatsuApp(
                 }
                 val caps = DesktopHardwareMonitor.toUniversalCapabilities(s.colorizationPreferGpu, hw)
                 val plan = DesktopHardwareMonitor.buildExecutionPlan(s.capabilityProfileOverride, s.colorizationPreferGpu, s.colorizationLongSide)
+                val pcModels = buildList {
+                    colorizationService.modelManager.availableModels
+                        .filter { colorizationService.modelManager.isModelReady(it.id) }
+                        .forEach { spec ->
+                            add(
+                                com.kishore.kotatsu.companion.core.PcModelEntryDto(
+                                    id = spec.id,
+                                    name = spec.name,
+                                    category = "COLOR",
+                                    stage = "Colorization",
+                                    sizeMb = (spec.expectedSizeBytes / (1024L * 1024L)).toInt().coerceAtLeast(1),
+                                    isActive = spec.id == s.colorizationModelId
+                                )
+                            )
+                        }
+                    PanelModelVariant.entries
+                        .filter { panelModelManager.isInstalled(it) }
+                        .forEach { v ->
+                            add(
+                                com.kishore.kotatsu.companion.core.PcModelEntryDto(
+                                    id = v.id,
+                                    name = v.displayName,
+                                    category = "PANEL",
+                                    stage = "Panel Detection",
+                                    sizeMb = v.sizeLabel.filter { it.isDigit() || it == '.' }.toFloatOrNull()?.toInt()?.coerceAtLeast(1) ?: 10,
+                                    isActive = v.id == s.selectedPanelModel
+                                )
+                            )
+                        }
+                    s.customPanelModels
+                        .filter { panelModelManager.isInstalled(it.toSpec()) }
+                        .forEach { custom ->
+                            val fileBytes = panelModelManager.modelFileIfInstalled(custom.toSpec())?.length() ?: 0L
+                            add(
+                                com.kishore.kotatsu.companion.core.PcModelEntryDto(
+                                    id = custom.id,
+                                    name = custom.displayName,
+                                    category = "PANEL",
+                                    stage = "Panel Detection",
+                                    sizeMb = (fileBytes / (1024L * 1024L)).toInt().coerceAtLeast(1),
+                                    isActive = custom.id == s.selectedPanelModel
+                                )
+                            )
+                        }
+                    translationService.modelManager.catalog
+                        .filter { translationService.modelManager.isModelReady(it.id) }
+                        .forEach { spec ->
+                            add(
+                                com.kishore.kotatsu.companion.core.PcModelEntryDto(
+                                    id = spec.id,
+                                    name = spec.name,
+                                    category = "TRANSLATE",
+                                    stage = spec.purpose.label,
+                                    sizeMb = (spec.expectedSizeBytes / (1024L * 1024L)).toInt().coerceAtLeast(1),
+                                    isActive = spec.id in activeTranslation
+                                )
+                            )
+                        }
+                    enhancementService.modelManager.availableModels
+                        .filter { enhancementService.modelManager.isModelReady(it.id) }
+                        .forEach { spec ->
+                            add(
+                                com.kishore.kotatsu.companion.core.PcModelEntryDto(
+                                    id = spec.id,
+                                    name = spec.name,
+                                    category = "ENHANCE",
+                                    stage = "Enhancement",
+                                    sizeMb = (spec.expectedSizeBytes / (1024L * 1024L)).toInt().coerceAtLeast(1),
+                                    isActive = spec.id == s.enhancementModelId && (s.enhancementDescreenEnabled || s.enhancementUpscaleEnabled)
+                                )
+                            )
+                        }
+                }
                 return PcAiCapabilitiesDto(
                     pcName = userStore.ensureCompanionDeviceIdentity().second,
                     colorizationReady = installedColor.isNotEmpty(),
@@ -308,6 +381,7 @@ fun KotatsuApp(
                     jvmMaxMb = hw.jvmMaxMb,
                     gpuName = hw.gpuName,
                     gpuVramMb = hw.gpuVramMb,
+                    gpuUsedVramMb = hw.gpuUsedVramMb,
                     gpuLoadPercent = hw.gpuLoadPercent,
                     directMlAvailable = hw.directMlAvailable,
                     installedTranslationModels = installedTranslation,
@@ -316,6 +390,7 @@ fun KotatsuApp(
                     activePanelModelId = s.selectedPanelModel,
                     installedEnhancementModels = installedEnhance,
                     activeEnhancementModelId = s.enhancementModelId,
+                    pcModelDetails = pcModels,
                     capabilityProfile = plan.effectiveProfile.name,
                     availableRamMb = caps.availableRamMb,
                     availableStorageMb = hw.availableStorageMb,
@@ -360,7 +435,7 @@ fun KotatsuApp(
                     pageKey = key,
                     imageBytes = imgBytes,
                     settings = colorCfg,
-                    forceReprocess = false,
+                    forceReprocess = req.jobId.startsWith("bench_"),
                     chapterId = req.chapterId,
                     pageIndex = req.pageIndex,
                     sourceVariant = req.sourceVariant.ifBlank { ColorizationService.SOURCE_ORIGINAL }
@@ -500,6 +575,7 @@ fun KotatsuApp(
                     sourceDeviceId = userStore.ensureCompanionDeviceIdentity().first
                 )
                 artifactFilesById[id] = desc to file
+                userStore.enforceAiCacheSizeLimit(userStore.getSettings().aiCacheMaxSizeMb)
             }
 
             override fun listProcessedArtifacts(chapterIdFilter: Long?): List<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto> =
@@ -542,6 +618,52 @@ fun KotatsuApp(
 
             override suspend fun translateText(sourceLang: String, targetLang: String, items: List<Pair<Int, String>>): Map<Int, String>? {
                 return null // Fallback to PcTranslationServer backend when configured
+            }
+
+            override fun toggleModelActive(req: com.kishore.kotatsu.companion.core.PcModelToggleRequest): com.kishore.kotatsu.companion.core.PcModelToggleResponse {
+                val cur = userStore.getSettings()
+                val next = when (req.category.uppercase()) {
+                    "COLOR" -> cur.copy(colorizationModelId = if (req.active) req.modelId else "")
+                    "PANEL" -> cur.copy(selectedPanelModel = if (req.active) req.modelId else "")
+                    "ENHANCE" -> if (req.active) {
+                        cur.copy(enhancementModelId = req.modelId, enhancementUpscaleEnabled = true)
+                    } else {
+                        cur.copy(enhancementUpscaleEnabled = false, enhancementDescreenEnabled = false)
+                    }
+                    "TRANSLATE" -> {
+                        val spec = translationService.modelManager.catalog.firstOrNull { it.id == req.modelId }
+                        when (spec?.purpose) {
+                            com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.TEXT_DETECTION ->
+                                cur.copy(translationDetectorModelId = if (req.active) req.modelId else "")
+                            com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.OCR -> when (req.modelId) {
+                                "ppocr_v5_korean_mobile" -> cur.copy(translationKoOcrModelId = if (req.active) req.modelId else "")
+                                "ppocr_v5_cjk_server" -> cur.copy(translationZhOcrModelId = if (req.active) req.modelId else "")
+                                else -> cur.copy(translationJaOcrModelId = if (req.active) req.modelId else "")
+                            }
+                            com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.INPAINTING ->
+                                cur.copy(translationInpaintModelId = if (req.active) req.modelId else "")
+                            com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose.TRANSLATION -> when {
+                                req.modelId.contains("ko", true) -> cur.copy(translationKoMtModelId = if (req.active) req.modelId else "")
+                                req.modelId.contains("zh", true) -> cur.copy(translationZhMtModelId = if (req.active) req.modelId else "")
+                                else -> cur.copy(translationJaMtModelId = if (req.active) req.modelId else "")
+                            }
+                            null -> cur
+                        }
+                    }
+                    else -> return com.kishore.kotatsu.companion.core.PcModelToggleResponse(false, req.category, req.modelId, false, "Unknown model category")
+                }
+                userStore.updateSettings(next)
+                onSettingsChanged(next)
+                if (!req.active) {
+                    trimIdleAiMemoryIfTight(keepColorizer = req.category != "COLOR", keepTranslator = req.category != "TRANSLATE")
+                }
+                return com.kishore.kotatsu.companion.core.PcModelToggleResponse(
+                    success = true,
+                    category = req.category,
+                    modelId = req.modelId,
+                    active = req.active,
+                    message = if (req.active) "Activated ${req.modelId} on PC" else "Deactivated ${req.modelId} on PC"
+                )
             }
         }
     }

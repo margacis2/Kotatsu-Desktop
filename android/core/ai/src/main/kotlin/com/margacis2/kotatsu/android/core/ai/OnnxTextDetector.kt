@@ -57,6 +57,9 @@ class OnnxTextDetector(
         threads: Int
     ): Result<List<DetectedTextRegion>> = withContext(Dispatchers.IO) {
         runCatching {
+            if (modelId.isBlank()) {
+                error("Text detector model is deactivated. Tap Activate in AI Studio -> Translator.")
+            }
             val spec = modelManager.validateInstalledModelFiles(modelId).getOrThrow()
             val file = modelManager.componentFile(spec, "detector")
                 ?: error("Detector ONNX missing for ${spec.name}")
