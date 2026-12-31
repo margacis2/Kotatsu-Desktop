@@ -679,7 +679,7 @@ class TransferManager(
                 instance ?: run {
                     val db = KotatsuAndroidDatabase.getInstance(appCtx)
                     val net = AndroidNetworkStack.getInstance(appCtx, db)
-                    val api = CompanionApiClient(appCtx, db, net)
+                    val api = CompanionApiClient.getInstance(appCtx, db, net)
                     TransferManager(appCtx, db, net, api).also { instance = it }
                 }
             }

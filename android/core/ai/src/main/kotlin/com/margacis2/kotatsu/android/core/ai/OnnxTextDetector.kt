@@ -131,7 +131,13 @@ class OnnxTextDetector(
         if (cur != null && activeKey == key) return cur
         closeSessionsLocked()
         val env = OrtEnvironment.getEnvironment()
-        val sess = OrtTranslationSupport.createSessionWithFallback(env, modelFile.absolutePath, spec.id, effThreads)
+        val sess = OrtTranslationSupport.createSessionWithFallback(
+            env = env,
+            modelPath = modelFile.absolutePath,
+            modelId = spec.id,
+            threads = effThreads,
+            allowXnnpack = OrtTranslationSupport.shouldAllowXnnpack(spec.id)
+        )
         activeSession = sess
         activeKey = key
         return sess

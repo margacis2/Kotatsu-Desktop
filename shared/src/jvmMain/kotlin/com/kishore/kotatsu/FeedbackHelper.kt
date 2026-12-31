@@ -21,7 +21,7 @@ enum class FeedbackCategory(
 
 object FeedbackHelper {
     private const val REPO_ISSUES_URL = "https://github.com/margacis2/Kotatsu-Desktop/issues/new"
-    const val APP_VERSION = "1.0.3"
+    const val APP_VERSION = "1.0.4"
 
     private val recentLogs = ArrayDeque<String>(25)
 

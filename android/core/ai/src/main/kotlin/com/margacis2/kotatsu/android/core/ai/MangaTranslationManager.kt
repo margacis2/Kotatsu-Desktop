@@ -72,7 +72,11 @@ class MangaTranslationManager(
     val onlineTranslator = OnlineApiTranslator(db)
     val pcClient = PcServerTranslationClient(db)
     private val companionApi by lazy {
-        CompanionApiClient(context.applicationContext, db, AndroidNetworkStack(context.applicationContext, db))
+        CompanionApiClient.getInstance(
+            context.applicationContext,
+            db,
+            AndroidNetworkStack.getInstance(context.applicationContext, db)
+        )
     }
     val translatorRouter: TranslatorEngine = HybridTranslatorRouter(opusTranslator, onlineTranslator, pcClient)
     val inpainter: InpainterEngine = MangaInpainter(modelManager)

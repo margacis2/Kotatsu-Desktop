@@ -17,7 +17,7 @@ class ColorizationModelManager(
     private val modelsDir = File(appRootDir, "colorization_models").apply { mkdirs() }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val client = OkHttpClient.Builder()
+    private val client = com.kishore.kotatsu.NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()

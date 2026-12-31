@@ -199,16 +199,22 @@ internal fun formatHistoryDateHeader(timestampMillis: Long): String {
 
 internal fun openUrlCrossPlatform(url: String) {
     runCatching {
+        val uri = java.net.URI(url.trim())
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+            return
+        }
         if (java.awt.Desktop.isDesktopSupported() &&
             java.awt.Desktop.getDesktop().isSupported(java.awt.Desktop.Action.BROWSE)
         ) {
-            java.awt.Desktop.getDesktop().browse(java.net.URI(url))
+            java.awt.Desktop.getDesktop().browse(uri)
         } else {
+            val safeUrl = uri.toASCIIString()
             val os = System.getProperty("os.name").lowercase()
             val cmd = when {
-                os.contains("mac") -> listOf("open", url)
-                os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", url)
-                else -> listOf("xdg-open", url)
+                os.contains("mac") -> listOf("open", safeUrl)
+                os.contains("win") -> listOf("rundll32", "url.dll,FileProtocolHandler", safeUrl)
+                else -> listOf("xdg-open", safeUrl)
             }
             ProcessBuilder(cmd).start()
         }

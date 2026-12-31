@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,6 +46,39 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+
+@Serializable
+private data class BenchmarkHistoryRecord(
+    val id: String,
+    val timestampMs: Long,
+    val mangaTitle: String,
+    val pageLabel: String,
+    val usageCategory: String,
+    val modelLabel: String,
+    val targetDevice: String,
+    val executionProvider: String,
+    val inferenceMs: Long,
+    val totalWallMs: Long
+)
+
+private val benchmarkJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+private fun loadBenchmarkHistory(filesDir: File): List<BenchmarkHistoryRecord> = runCatching {
+    val f = File(filesDir, "ai_benchmark_history.json")
+    if (!f.exists()) return emptyList()
+    benchmarkJson.decodeFromString<List<BenchmarkHistoryRecord>>(f.readText(Charsets.UTF_8))
+}.getOrDefault(emptyList())
+
+private fun saveBenchmarkHistory(filesDir: File, list: List<BenchmarkHistoryRecord>) {
+    runCatching {
+        val f = File(filesDir, "ai_benchmark_history.json")
+        f.writeText(benchmarkJson.encodeToString(list.take(100)), Charsets.UTF_8)
+    }
+}
 
 private enum class BenchmarkScope(val label: String) {
     ALL("All"),
@@ -88,6 +122,7 @@ internal fun AiBenchmarkTab(
         }
     }
 
+    val context = LocalContext.current
     var benchScope by remember { mutableStateOf(BenchmarkScope.ALL) }
     var includePc by remember(activePc?.pcId) { mutableStateOf(activePc != null) }
     var matchSameModelOnly by remember { mutableStateOf(true) }
@@ -99,6 +134,11 @@ internal fun AiBenchmarkTab(
     var skippedNotes by remember { mutableStateOf<List<String>>(emptyList()) }
     var selectedSampleKey by remember { mutableStateOf<String?>(null) }
     var chartMetricUseTotalWall by remember { mutableStateOf(true) }
+    var historyRecords by remember { mutableStateOf<List<BenchmarkHistoryRecord>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        historyRecords = withContext(Dispatchers.IO) { loadBenchmarkHistory(context.filesDir) }
+    }
 
     LaunchedEffect(activePageSource, pageIndex) {
         val src = activePageSource
@@ -408,6 +448,24 @@ internal fun AiBenchmarkTab(
                 }
                 if (collected.isNotEmpty()) {
                     selectedSampleKey = "${collected.first().usageCategory}|${collected.first().modelId}|${collected.first().targetDevice}"
+                    val nowTs = System.currentTimeMillis()
+                    val newEntries = collected.mapIndexed { idx, s ->
+                        BenchmarkHistoryRecord(
+                            id = "${nowTs}_${idx}_${s.modelId}",
+                            timestampMs = nowTs,
+                            mangaTitle = pair.first.title,
+                            pageLabel = "Page ${pageIndex + 1}",
+                            usageCategory = s.usageCategory,
+                            modelLabel = s.modelLabel,
+                            targetDevice = s.targetDevice,
+                            executionProvider = s.executionProvider,
+                            inferenceMs = s.inferenceMs,
+                            totalWallMs = s.totalWallMs
+                        )
+                    }
+                    val merged = (newEntries + historyRecords).take(100)
+                    historyRecords = merged
+                    withContext(Dispatchers.IO) { saveBenchmarkHistory(context.filesDir, merged) }
                 }
             } catch (t: Throwable) {
                 if (t !is CancellationException) {
@@ -477,6 +535,45 @@ internal fun AiBenchmarkTab(
                                     onClick = { if (!isRunning) onSelectChapter(ch.chapterId) },
                                     label = { Text(label, maxLines = 1) }
                                 )
+                            }
+                        }
+                    }
+
+                    if (selectedPair != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                enabled = !isRunning,
+                                onClick = {
+                                    val chId = selectedPair.second.chapterId
+                                    val cur = db.settings.value
+                                    db.updateSettings(cur.copy(hiddenStudioChapterIds = cur.hiddenStudioChapterIds + chId))
+                                    results = emptyList()
+                                    selectedSampleKey = null
+                                    statusText = "Removed '${selectedPair.second.title}' from benchmark list."
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(AppIcons.Delete, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Remove Page/Chapter", style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (results.isNotEmpty()) {
+                                OutlinedButton(
+                                    enabled = !isRunning,
+                                    onClick = {
+                                        results = emptyList()
+                                        skippedNotes = emptyList()
+                                        selectedSampleKey = null
+                                        statusText = "Cleared current benchmark results."
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Clear Results", style = MaterialTheme.typography.labelSmall)
+                                }
                             }
                         }
                     }
@@ -784,6 +881,72 @@ internal fun AiBenchmarkTab(
                             Text("Benchmark Notes", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                             skippedNotes.forEach { n ->
                                 Text("• $n", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+
+                if (historyRecords.isNotEmpty()) {
+                    EditorialCard {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Benchmark History (${historyRecords.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                TextButton(
+                                    onClick = {
+                                        historyRecords = emptyList()
+                                        scope.launch(Dispatchers.IO) {
+                                            saveBenchmarkHistory(context.filesDir, emptyList())
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Clear All", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                            historyRecords.take(30).forEach { rec ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                        Text(
+                                            "${rec.modelLabel} (${rec.targetDevice})",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${rec.mangaTitle} • ${rec.pageLabel} • ${rec.usageCategory} • Total ${FormatUtils.formatDurationShortMs(rec.totalWallMs)} (Compute ${FormatUtils.formatDurationShortMs(rec.inferenceMs)})",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            val next = historyRecords.filterNot { it.id == rec.id }
+                                            historyRecords = next
+                                            scope.launch(Dispatchers.IO) {
+                                                saveBenchmarkHistory(context.filesDir, next)
+                                            }
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(AppIcons.Delete, "Delete History Item", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                HorizontalDivider()
                             }
                         }
                     }

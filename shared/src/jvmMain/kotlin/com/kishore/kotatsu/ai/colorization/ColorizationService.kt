@@ -179,6 +179,7 @@ class ColorizationService(
             if (!forceReprocess && cached.exists() && cached.length() > 0L) {
                 val cachedImg = ImageIO.read(cached)
                 if (cachedImg != null) {
+                    runCatching { cached.setLastModified(System.currentTimeMillis()) }
                     val diag = ColorizationImageProcessor.computeDiagnostics(
                         original = sourceImg,
                         generated = cachedImg,
@@ -220,7 +221,13 @@ class ColorizationService(
                 val tmp = File(cached.parentFile, "${cached.name}.tmp")
                 ImageIO.write(sourceImg, "png", tmp)
                 if (cached.exists()) cached.delete()
-                tmp.renameTo(cached)
+                if (!tmp.renameTo(cached)) {
+                    tmp.copyTo(cached, overwrite = true)
+                    tmp.delete()
+                }
+                if (chapterId != 0L && pageIndex >= 0) {
+                    recordChapterPageMapping(cacheRoot, chapterId, pageIndex, cached, spec.name, settings.resolvedPreset().label, settings.style.label)
+                }
                 return@runCatching ColorizationResult(cached, diag)
             }
 
@@ -361,7 +368,10 @@ class ColorizationService(
                 val tmp = File(cached.parentFile, "${cached.name}.tmp")
                 ImageIO.write(outputImg, "png", tmp)
                 if (cached.exists()) cached.delete()
-                tmp.renameTo(cached)
+                if (!tmp.renameTo(cached)) {
+                    tmp.copyTo(cached, overwrite = true)
+                    tmp.delete()
+                }
                 if (chapterId != 0L && pageIndex >= 0) {
                     recordChapterPageMapping(cacheRoot, chapterId, pageIndex, cached, spec.name, resolvedPreset.label, settings.style.label)
                 }

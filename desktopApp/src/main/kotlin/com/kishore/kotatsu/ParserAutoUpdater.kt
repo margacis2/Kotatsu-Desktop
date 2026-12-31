@@ -23,7 +23,7 @@ object ParserAutoUpdater {
     private const val UPSTREAM_MANIFEST_URL =
         "https://github.com/Kotatsu-Redo/kotatsu-parsers-redo/releases/download/parsers-bundle/parsers-v2.json"
 
-    private val client = OkHttpClient.Builder()
+    private val client = NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)

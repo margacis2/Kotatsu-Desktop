@@ -7,9 +7,11 @@ import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
+import com.margacis2.kotatsu.android.core.network.NetworkSecurityValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -114,10 +116,20 @@ class AndroidMangaContext(
                         if (cont.isActive) cont.resume(result)
                     }
                     try {
+                        if (baseUrl.isNotBlank()) {
+                            NetworkSecurityValidator.validateRemoteUrlString(baseUrl, allowPrivateLan = false)
+                        }
                         val wv = WebView(context.applicationContext)
                         webView = wv
                         wv.settings.javaScriptEnabled = true
                         wv.settings.domStorageEnabled = true
+                        wv.settings.allowFileAccess = false
+                        wv.settings.allowContentAccess = false
+                        @Suppress("DEPRECATION")
+                        wv.settings.allowFileAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        wv.settings.allowUniversalAccessFromFileURLs = false
+                        wv.settings.setGeolocationEnabled(false)
                         wv.settings.userAgentString = customUserAgent
                         cont.invokeOnCancellation {
                             Handler(Looper.getMainLooper()).post {
@@ -132,6 +144,13 @@ class AndroidMangaContext(
                         } else {
                             wv.webViewClient = object : WebViewClient() {
                                 private var evaluated = false
+                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                    val target = request?.url?.toString().orEmpty()
+                                    val allowed = runCatching {
+                                        NetworkSecurityValidator.validateRemoteUrlString(target, allowPrivateLan = false)
+                                    }.isSuccess
+                                    return !allowed
+                                }
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     if (evaluated) return
                                     evaluated = true

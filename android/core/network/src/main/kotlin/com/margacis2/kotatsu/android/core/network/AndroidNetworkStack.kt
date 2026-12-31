@@ -10,6 +10,7 @@ import com.margacis2.kotatsu.android.core.common.AndroidSettings
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.database.StoredCookieRecord
 import com.kishore.kotatsu.companion.core.CompanionCrypto
+import com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -38,6 +39,8 @@ class AndroidNetworkStack(
     private val solvedAtByHost = ConcurrentHashMap<String, Long>()
     private val hostLocks = ConcurrentHashMap<String, Any>()
     private val pinnedClients = ConcurrentHashMap<String, OkHttpClient>()
+    private val hostDnsOverride = ConcurrentHashMap<String, String>()
+    private val dnsRotationOrder = listOf("CLOUDFLARE", "GOOGLE", "ADGUARD", "SYSTEM")
 
     /**
      * Optional hook wired by AndroidMangaRepository so image requests (Coil covers, reader pages,
@@ -47,49 +50,102 @@ class AndroidNetworkStack(
     @Volatile
     var imageRequestHook: ((Interceptor.Chain) -> Response)? = null
 
-    private val bootstrapClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .build()
+    private val bootstrapClient by lazy {
+        sharedPoolClient.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
 
-    private val cloudflareDoh: Dns = DnsOverHttps.Builder()
-        .client(bootstrapClient)
-        .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
-        .bootstrapDnsHosts(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("1.0.0.1"))
-        .includeIPv6(false)
-        .build()
+    private val cloudflareDoh: Dns by lazy {
+        DnsOverHttps.Builder()
+            .client(bootstrapClient)
+            .url("https://cloudflare-dns.com/dns-query".toHttpUrl())
+            .bootstrapDnsHosts(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("1.0.0.1"))
+            .includeIPv6(false)
+            .build()
+    }
 
-    private val googleDoh: Dns = DnsOverHttps.Builder()
-        .client(bootstrapClient)
-        .url("https://dns.google/dns-query".toHttpUrl())
-        .bootstrapDnsHosts(InetAddress.getByName("8.8.8.8"), InetAddress.getByName("8.8.4.4"))
-        .includeIPv6(false)
-        .build()
+    private val googleDoh: Dns by lazy {
+        DnsOverHttps.Builder()
+            .client(bootstrapClient)
+            .url("https://dns.google/dns-query".toHttpUrl())
+            .bootstrapDnsHosts(InetAddress.getByName("8.8.8.8"), InetAddress.getByName("8.8.4.4"))
+            .includeIPv6(false)
+            .build()
+    }
 
-    private val adguardDoh: Dns = DnsOverHttps.Builder()
-        .client(bootstrapClient)
-        .url("https://dns.adguard-dns.com/dns-query".toHttpUrl())
-        .bootstrapDnsHosts(InetAddress.getByName("94.140.14.14"), InetAddress.getByName("94.140.15.15"))
-        .includeIPv6(false)
-        .build()
+    private val adguardDoh: Dns by lazy {
+        DnsOverHttps.Builder()
+            .client(bootstrapClient)
+            .url("https://dns.adguard-dns.com/dns-query".toHttpUrl())
+            .bootstrapDnsHosts(InetAddress.getByName("94.140.14.14"), InetAddress.getByName("94.140.15.15"))
+            .includeIPv6(false)
+            .build()
+    }
+
+    fun getHostDnsProvider(hostname: String): String? =
+        hostDnsOverride[hostname.trim().lowercase()]
+
+    fun clearHostDnsCache() {
+        hostDnsOverride.clear()
+    }
+
+    private fun orderedDnsCandidates(host: String): List<String> {
+        val preferred = hostDnsOverride[host]
+            ?: db.settings.value.dohProvider.trim().uppercase().ifBlank { "SYSTEM" }
+        return buildList {
+            add(preferred)
+            dnsRotationOrder.forEach { if (it != preferred) add(it) }
+        }
+    }
+
+    private fun rotateHostDns(hostname: String): String? {
+        val host = hostname.trim().lowercase()
+        if (host.isBlank() || host == "127.0.0.1" || host == "localhost" || host.all { it.isDigit() || it == '.' }) {
+            return null
+        }
+        val current = hostDnsOverride[host]
+            ?: db.settings.value.dohProvider.trim().uppercase().ifBlank { "SYSTEM" }
+        val idx = dnsRotationOrder.indexOf(current)
+        val next = dnsRotationOrder[(idx + 1).mod(dnsRotationOrder.size)]
+        hostDnsOverride[host] = next
+        return next
+    }
+
+    private fun lookupWithProvider(provider: String, hostname: String): List<InetAddress> {
+        return when (provider) {
+            "CLOUDFLARE" -> cloudflareDoh.lookup(hostname)
+            "GOOGLE" -> googleDoh.lookup(hostname)
+            "ADGUARD" -> adguardDoh.lookup(hostname)
+            else -> Dns.SYSTEM.lookup(hostname)
+        }
+    }
 
     val smartDns: Dns = Dns { hostname ->
-        if (hostname == "127.0.0.1" || hostname == "localhost" || hostname.all { it.isDigit() || it == '.' }) {
+        val host = hostname.trim().lowercase()
+        if (host == "127.0.0.1" || host == "localhost" || host.all { it.isDigit() || it == '.' }) {
             return@Dns Dns.SYSTEM.lookup(hostname)
         }
-        val provider = db.settings.value.dohProvider
-        val doh = when (provider) {
-            "CLOUDFLARE" -> cloudflareDoh
-            "GOOGLE" -> googleDoh
-            "ADGUARD" -> adguardDoh
-            else -> null
+        val candidates = orderedDnsCandidates(host)
+        var lastError: UnknownHostException? = null
+        for (provider in candidates) {
+            try {
+                val addrs = lookupWithProvider(provider, hostname)
+                if (addrs.isNotEmpty()) {
+                    // Pin the winning DNS provider per host so subsequent loads are faster
+                    hostDnsOverride[host] = provider
+                    return@Dns addrs
+                }
+            } catch (e: UnknownHostException) {
+                lastError = e
+            } catch (e: IOException) {
+                lastError = UnknownHostException("DNS lookup failed via $provider for $hostname: ${e.message}").apply { initCause(e) }
+            } catch (e: Exception) {
+                lastError = UnknownHostException("DNS lookup error via $provider for $hostname").apply { initCause(e) }
+            }
         }
-        if (doh != null) {
-            runCatching { doh.lookup(hostname) }.getOrNull()?.takeIf { it.isNotEmpty() }
-                ?: Dns.SYSTEM.lookup(hostname)
-        } else {
-            Dns.SYSTEM.lookup(hostname)
-        }
+        throw lastError ?: UnknownHostException("Unable to resolve host $hostname via any DNS provider")
     }
 
     val dynamicProxySelector: ProxySelector = object : ProxySelector() {
@@ -149,16 +205,18 @@ class AndroidNetworkStack(
         }
     }
 
-    val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .dns(smartDns)
         .proxySelector(dynamicProxySelector)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
         .addInterceptor { chain ->
             val original = chain.request()
-            NetworkSecurityValidator.validateRemoteHttpUrl(original.url, allowPrivateLan = false)
+            NetworkSecurityValidator.validateRemoteHttpUrlOrThrowIo(original.url, allowPrivateLan = false)
             fun decorate(req: Request): Request {
                 val s = db.settings.value
                 val host = req.url.host.lowercase()
@@ -182,19 +240,62 @@ class AndroidNetworkStack(
                 return b.build()
             }
 
-            var response = chain.proceed(decorate(original))
-            if (response.isRedirect) {
-                val loc = response.header("Location")
-                if (!loc.isNullOrBlank()) {
-                    val resolved = original.url.resolve(loc)
-                        ?: throw SecurityException("Blocked malformed redirect target.")
-                    NetworkSecurityValidator.validateRemoteHttpUrl(resolved, allowPrivateLan = false)
+            fun followValidatedRedirects(initialReq: Request, initialResp: Response): Response {
+                var resp = initialResp
+                var hops = 0
+                while (resp.isRedirect && hops < 8) {
+                    val loc = resp.header("Location")?.trim()
+                    if (loc.isNullOrBlank()) break
+                    val prevReq = resp.request
+                    val resolved = prevReq.url.resolve(loc) ?: run {
+                        resp.close()
+                        throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked malformed redirect target.")
+                    }
+                    NetworkSecurityValidator.validateRemoteHttpUrlOrThrowIo(resolved, allowPrivateLan = false)
+                    val code = resp.code
+                    resp.close()
+                    val nb = prevReq.newBuilder().url(resolved)
+                    if (!resolved.host.equals(prevReq.url.host, ignoreCase = true)) {
+                        nb.removeHeader("Authorization")
+                        nb.removeHeader("Cookie")
+                        nb.removeHeader("Referer")
+                    }
+                    if (code != 307 && code != 308 && prevReq.method != "GET" && prevReq.method != "HEAD") {
+                        nb.method("GET", null)
+                        nb.removeHeader("Transfer-Encoding")
+                        nb.removeHeader("Content-Length")
+                        nb.removeHeader("Content-Type")
+                    }
+                    resp = chain.proceed(decorate(nb.build()))
+                    hops++
+                }
+                if (resp.isRedirect) {
+                    resp.close()
+                    throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked excessive HTTP redirects.")
+                }
+                return resp
+            }
+
+            var response = try {
+                followValidatedRedirects(original, chain.proceed(decorate(original)))
+            } catch (io: IOException) {
+                val isDnsOrConn = io is UnknownHostException || io is ConnectException || io is SocketTimeoutException
+                val isIdempotent = original.method.equals("GET", ignoreCase = true) || original.method.equals("HEAD", ignoreCase = true)
+                if (isDnsOrConn && isIdempotent && io !is RemoteUrlSecurityValidator.NetworkSecurityBlockedException) {
+                    val rotated = rotateHostDns(original.url.host)
+                    if (rotated != null) {
+                        followValidatedRedirects(original, chain.proceed(decorate(original)))
+                    } else {
+                        throw io
+                    }
+                } else {
+                    throw io
                 }
             }
             val contentLen = response.header("Content-Length")?.trim()?.toLongOrNull()
             if (contentLen != null && contentLen > NetworkSecurityValidator.MAX_REMOTE_RESPONSE_BYTES) {
                 response.close()
-                throw SecurityException("Blocked oversized remote response ($contentLen bytes).")
+                throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked oversized remote response ($contentLen bytes).")
             }
             val s = db.settings.value
             if (isCloudflareChallenge(response)) {
@@ -205,7 +306,7 @@ class AndroidNetworkStack(
                 }
                 if (solved) {
                     response.close()
-                    response = chain.proceed(decorate(original))
+                    response = followValidatedRedirects(original, chain.proceed(decorate(original)))
                 }
             }
             response
@@ -214,7 +315,7 @@ class AndroidNetworkStack(
             val conn = chain.connection()
             val remoteAddr = conn?.socket()?.inetAddress
             if (remoteAddr != null && !db.settings.value.proxyEnabled && NetworkSecurityValidator.isPrivateOrLocalAddress(remoteAddr)) {
-                throw SecurityException("Blocked untrusted connection to local/private network IP.")
+                throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked untrusted connection to local/private network IP.")
             }
             chain.proceed(chain.request())
         }
@@ -226,35 +327,73 @@ class AndroidNetworkStack(
         .cookieJar(cookieJar)
         .dns(smartDns)
         .proxySelector(dynamicProxySelector)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
         .addInterceptor { chain ->
-            NetworkSecurityValidator.validateRemoteHttpUrl(chain.request().url, allowPrivateLan = false)
+            NetworkSecurityValidator.validateRemoteHttpUrlOrThrowIo(chain.request().url, allowPrivateLan = false)
+            val validatingChain = object : Interceptor.Chain by chain {
+                override fun proceed(request: Request): Response {
+                    NetworkSecurityValidator.validateRemoteHttpUrlOrThrowIo(request.url, allowPrivateLan = false)
+                    return chain.proceed(request)
+                }
+            }
             val hook = imageRequestHook
-            var response = if (hook != null) {
-                hook(chain)
+            fun executeOne(targetChain: Interceptor.Chain): Response = if (hook != null) {
+                hook(targetChain)
             } else {
-                val original = chain.request()
+                val original = targetChain.request()
                 val s = db.settings.value
                 val host = original.url.host.lowercase()
                 val b = original.newBuilder()
                 if (original.header("User-Agent") == null) b.header("User-Agent", clearedUaByHost[host] ?: s.customUserAgent)
                 if (original.header("Referer") == null) b.header("Referer", "${original.url.scheme}://$host/")
-                chain.proceed(b.build())
+                targetChain.proceed(b.build())
             }
-            if (response.isRedirect) {
-                val loc = response.header("Location")
-                if (!loc.isNullOrBlank()) {
-                    val resolved = chain.request().url.resolve(loc)
-                        ?: throw SecurityException("Blocked malformed image redirect target.")
-                    NetworkSecurityValidator.validateRemoteHttpUrl(resolved, allowPrivateLan = false)
+            fun followImageRedirects(initialResp: Response): Response {
+                var resp = initialResp
+                var hops = 0
+                while (resp.isRedirect && hops < 8) {
+                    val loc = resp.header("Location")?.trim()
+                    if (loc.isNullOrBlank()) break
+                    val prevReq = resp.request
+                    val resolved = prevReq.url.resolve(loc) ?: run {
+                        resp.close()
+                        throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked malformed image redirect target.")
+                    }
+                    NetworkSecurityValidator.validateRemoteHttpUrlOrThrowIo(resolved, allowPrivateLan = false)
+                    val code = resp.code
+                    resp.close()
+                    val nb = prevReq.newBuilder().url(resolved)
+                    if (!resolved.host.equals(prevReq.url.host, ignoreCase = true)) {
+                        nb.removeHeader("Authorization")
+                        nb.removeHeader("Cookie")
+                        nb.removeHeader("Referer")
+                    }
+                    if (code != 307 && code != 308 && prevReq.method != "GET" && prevReq.method != "HEAD") {
+                        nb.method("GET", null)
+                    }
+                    val nextReq = nb.build()
+                    val hopChain = object : Interceptor.Chain by validatingChain {
+                        override fun request(): Request = nextReq
+                    }
+                    resp = executeOne(hopChain)
+                    hops++
                 }
+                if (resp.isRedirect) {
+                    resp.close()
+                    throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked excessive image HTTP redirects.")
+                }
+                return resp
             }
+
+            var response = followImageRedirects(executeOne(validatingChain))
             val imgLen = response.header("Content-Length")?.trim()?.toLongOrNull()
             if (imgLen != null && imgLen > NetworkSecurityValidator.MAX_REMOTE_RESPONSE_BYTES) {
                 response.close()
-                throw SecurityException("Blocked oversized remote image response ($imgLen bytes).")
+                throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked oversized remote image response ($imgLen bytes).")
             }
             val s = db.settings.value
             if (isCloudflareChallenge(response)) {
@@ -266,7 +405,7 @@ class AndroidNetworkStack(
                 }
                 if (solved) {
                     response.close()
-                    response = if (hook != null) hook(chain) else chain.proceed(chain.request())
+                    response = followImageRedirects(executeOne(validatingChain))
                 }
             }
             response
@@ -275,7 +414,7 @@ class AndroidNetworkStack(
             val conn = chain.connection()
             val remoteAddr = conn?.socket()?.inetAddress
             if (remoteAddr != null && !db.settings.value.proxyEnabled && NetworkSecurityValidator.isPrivateOrLocalAddress(remoteAddr)) {
-                throw SecurityException("Blocked untrusted image request to local/private network IP.")
+                throw RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked untrusted image request to local/private network IP.")
             }
             chain.proceed(chain.request())
         }
@@ -318,7 +457,7 @@ class AndroidNetworkStack(
         return pinnedClients.getOrPut(norm) {
             val sslCtx = CompanionCrypto.buildPinnedSslContext(norm)
             val tm = CompanionCrypto.buildPinnedTrustManager(norm)
-            OkHttpClient.Builder()
+            sharedPoolClient.newBuilder()
                 .sslSocketFactory(sslCtx.socketFactory, tm)
                 .hostnameVerifier { _, session ->
                     val peerCert = runCatching { session.peerCertificates.firstOrNull() as? X509Certificate }.getOrNull()
@@ -367,7 +506,7 @@ class AndroidNetworkStack(
         val clean = endpointUrl.trim().ifBlank { "http://localhost:8191/v1" }
         val base = clean.substringBeforeLast("/v1").ifBlank { clean }
         val req = Request.Builder().url(base).get().build()
-        OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
+        bootstrapClient.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
             .newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 "FlareSolverr reachable (HTTP ${resp.code})"
@@ -449,7 +588,7 @@ class AndroidNetworkStack(
                 .post(bodyJson.toRequestBody(jsonMedia))
                 .build()
             return runCatching {
-                OkHttpClient.Builder()
+                bootstrapClient.newBuilder()
                     .connectTimeout(10, TimeUnit.SECONDS)
                     .readTimeout(55, TimeUnit.SECONDS)
                     .build()
@@ -480,6 +619,16 @@ class AndroidNetworkStack(
     }
 
     companion object {
+        /**
+         * Shared base OkHttpClient providing one unified Dispatcher thread pool and
+         * ConnectionPool across Android networking, AI downloads, translators, and Cloud Sync.
+         */
+        val sharedPoolClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
+                .build()
+        }
+
         @Volatile
         private var instance: AndroidNetworkStack? = null
 

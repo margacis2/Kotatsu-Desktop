@@ -8,12 +8,14 @@ import android.opengl.EGLConfig
 import android.opengl.GLES20
 import android.os.BatteryManager
 import android.os.Build
+import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.kishore.kotatsu.companion.core.*
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -29,60 +31,61 @@ object AndroidHardwareDetector {
         val glVersion: String
     )
 
+    private data class StaticCapabilitiesCache(
+        val primaryAbi: String,
+        val cpuModel: String,
+        val cpuCores: Int,
+        val cpuFeatures: List<String>,
+        val hasOpenGl3: String,
+        val vulkanFeature: Boolean,
+        val vulkanVer: String,
+        val openClSupported: Boolean,
+        val isLowRam: Boolean,
+        val bgRestricted: Boolean,
+        val formats: List<String>,
+        val screenWidthPx: Int,
+        val screenHeightPx: Int,
+        val densityDpi: Int,
+        val refreshRateHz: Float
+    )
+
+    private data class CachedSnapshotSample(
+        val capturedAtMs: Long,
+        val providerKey: String,
+        val caps: UniversalHardwareCapabilities
+    )
+
     private val cachedGlProbe = AtomicReference<GlProbeResult?>(null)
-    private val cachedCpuFeatures = AtomicReference<List<String>?>(null)
+    private val glWarmupStarted = AtomicBoolean(false)
+    private val cachedStatic = AtomicReference<StaticCapabilitiesCache?>(null)
+    private val cachedInspect = AtomicReference<CachedSnapshotSample?>(null)
     private val trimMemoryCount = AtomicInteger(0)
+    @Volatile
+    private var lastTrimGeneration: Int = 0
     @Volatile
     private var appInBackground: Boolean = false
 
     fun recordTrimMemory(level: Int) {
-        if (level >= 10) trimMemoryCount.incrementAndGet()
+        if (level >= 10) {
+            trimMemoryCount.incrementAndGet()
+            lastTrimGeneration++
+            cachedInspect.set(null)
+        }
     }
 
     fun setAppInBackground(inBg: Boolean) {
         appInBackground = inBg
     }
 
-    fun inspect(
-        context: Context,
-        onnxProviders: List<String> = emptyList()
-    ): UniversalHardwareCapabilities {
-        val appCtx = context.applicationContext ?: context
+    fun isAppInBackground(): Boolean = appInBackground
+
+    private fun readOrBuildStaticCapabilities(appCtx: Context): StaticCapabilitiesCache {
+        cachedStatic.get()?.let { return it }
         val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val mi = ActivityManager.MemoryInfo()
-        runCatching { am?.getMemoryInfo(mi) }
-        val totalRamMb = (mi.totalMem / (1024L * 1024L)).coerceAtLeast(512L)
-        val availRamMb = (mi.availMem / (1024L * 1024L)).coerceAtLeast(64L)
         val isLowRam = runCatching { am?.isLowRamDevice == true }.getOrDefault(false)
         val bgRestricted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             runCatching { am?.isBackgroundRestricted == true }.getOrDefault(false)
         } else false
-
-        val statFs = runCatching { StatFs(appCtx.filesDir.absolutePath) }.getOrNull()
-        val totalStorageMb = statFs?.let { (it.totalBytes / (1024L * 1024L)).coerceAtLeast(1L) } ?: 8192L
-        val availStorageMb = statFs?.let { (it.availableBytes / (1024L * 1024L)).coerceAtLeast(0L) } ?: 1024L
-
-        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val powerSave = runCatching { pm?.isPowerSaveMode == true }.getOrDefault(false)
-        val thermalState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            when (runCatching { pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE }.getOrDefault(0)) {
-                PowerManager.THERMAL_STATUS_NONE -> ThermalState.NOMINAL
-                PowerManager.THERMAL_STATUS_LIGHT -> ThermalState.LIGHT
-                PowerManager.THERMAL_STATUS_MODERATE -> ThermalState.MODERATE
-                PowerManager.THERMAL_STATUS_SEVERE -> ThermalState.SEVERE
-                PowerManager.THERMAL_STATUS_CRITICAL,
-                PowerManager.THERMAL_STATUS_EMERGENCY -> ThermalState.CRITICAL
-                else -> ThermalState.UNKNOWN
-            }
-        } else {
-            ThermalState.UNKNOWN
-        }
-
-        val bm = appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-        val batteryPct = runCatching {
-            bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
-        }.getOrNull() ?: 100
-        val isCharging = runCatching { bm?.isCharging == true }.getOrDefault(false)
 
         val dm: DisplayMetrics = appCtx.resources.displayMetrics
         val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
@@ -120,12 +123,6 @@ object AndroidHardwareDetector {
             }.getOrDefault("1.0+")
         } else ""
 
-        val glProbe = cachedGlProbe.get() ?: probeOpenGlSafe().also { cachedGlProbe.compareAndSet(null, it) }
-        val gpuRenderer = glProbe?.renderer?.takeIf { it.isNotBlank() }
-            ?: glProbe?.vendor?.takeIf { it.isNotBlank() }
-            ?: "Android GPU"
-        val gpuVendor = CapabilityProfileClassifier.inferGpuVendor("${glProbe?.vendor.orEmpty()} $gpuRenderer")
-
         val formats = buildList {
             add("PNG")
             add("JPEG")
@@ -134,48 +131,141 @@ object AndroidHardwareDetector {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add("AVIF")
         }
 
-        val cpuFeatures = cachedCpuFeatures.get() ?: probeCpuFeaturesSafe(primaryAbi).also {
-            cachedCpuFeatures.compareAndSet(null, it)
+        val built = StaticCapabilitiesCache(
+            primaryAbi = primaryAbi,
+            cpuModel = cpuModel,
+            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+            cpuFeatures = probeCpuFeaturesSafe(primaryAbi),
+            hasOpenGl3 = hasOpenGl3,
+            vulkanFeature = vulkanFeature,
+            vulkanVer = vulkanVer,
+            openClSupported = File("/system/vendor/lib64/libOpenCL.so").exists() ||
+                File("/system/vendor/lib/libOpenCL.so").exists(),
+            isLowRam = isLowRam,
+            bgRestricted = bgRestricted,
+            formats = formats,
+            screenWidthPx = dm.widthPixels.coerceAtLeast(320),
+            screenHeightPx = dm.heightPixels.coerceAtLeast(480),
+            densityDpi = dm.densityDpi.coerceAtLeast(120),
+            refreshRateHz = refreshRateHz
+        )
+        cachedStatic.compareAndSet(null, built)
+        return cachedStatic.get() ?: built
+    }
+
+    private fun resolveGlProbeNonBlocking(): GlProbeResult? {
+        cachedGlProbe.get()?.let { return it }
+        val isMain = runCatching { Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)
+        if (isMain) {
+            if (glWarmupStarted.compareAndSet(false, true)) {
+                val t = Thread({
+                    probeOpenGlSafe()?.let { result ->
+                        cachedGlProbe.compareAndSet(null, result)
+                        cachedInspect.set(null)
+                    }
+                }, "kotatsu-gl-probe")
+                t.isDaemon = true
+                t.start()
+            }
+            return null
+        }
+        return probeOpenGlSafe()?.also { cachedGlProbe.compareAndSet(null, it) }
+    }
+
+    fun inspect(
+        context: Context,
+        onnxProviders: List<String> = emptyList(),
+        forceRefresh: Boolean = false
+    ): UniversalHardwareCapabilities {
+        val providerKey = onnxProviders.joinToString(",")
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            cachedInspect.get()?.let { cached ->
+                if (now - cached.capturedAtMs < 1500L && cached.providerKey == providerKey) {
+                    return cached.caps
+                }
+            }
         }
 
-        return UniversalHardwareCapabilities(
+        val appCtx = context.applicationContext ?: context
+        val staticCaps = readOrBuildStaticCapabilities(appCtx)
+        val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        runCatching { am?.getMemoryInfo(mi) }
+        val totalRamMb = (mi.totalMem / (1024L * 1024L)).coerceAtLeast(512L)
+        val availRamMb = (mi.availMem / (1024L * 1024L)).coerceAtLeast(64L)
+
+        val statFs = runCatching { StatFs(appCtx.filesDir.absolutePath) }.getOrNull()
+        val totalStorageMb = statFs?.let { (it.totalBytes / (1024L * 1024L)).coerceAtLeast(1L) } ?: 8192L
+        val availStorageMb = statFs?.let { (it.availableBytes / (1024L * 1024L)).coerceAtLeast(0L) } ?: 1024L
+
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val powerSave = runCatching { pm?.isPowerSaveMode == true }.getOrDefault(false)
+        val thermalState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            when (runCatching { pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE }.getOrDefault(0)) {
+                PowerManager.THERMAL_STATUS_NONE -> ThermalState.NOMINAL
+                PowerManager.THERMAL_STATUS_LIGHT -> ThermalState.LIGHT
+                PowerManager.THERMAL_STATUS_MODERATE -> ThermalState.MODERATE
+                PowerManager.THERMAL_STATUS_SEVERE -> ThermalState.SEVERE
+                PowerManager.THERMAL_STATUS_CRITICAL,
+                PowerManager.THERMAL_STATUS_EMERGENCY -> ThermalState.CRITICAL
+                else -> ThermalState.UNKNOWN
+            }
+        } else {
+            ThermalState.UNKNOWN
+        }
+
+        val bm = appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryPct = runCatching {
+            bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
+        }.getOrNull() ?: 100
+        val isCharging = runCatching { bm?.isCharging == true }.getOrDefault(false)
+
+        val glProbe = resolveGlProbeNonBlocking()
+        val gpuRenderer = glProbe?.renderer?.takeIf { it.isNotBlank() }
+            ?: glProbe?.vendor?.takeIf { it.isNotBlank() }
+            ?: "Android GPU"
+        val gpuVendor = CapabilityProfileClassifier.inferGpuVendor("${glProbe?.vendor.orEmpty()} $gpuRenderer")
+
+        val caps = UniversalHardwareCapabilities(
             platform = DevicePlatform.ANDROID,
-            cpuModel = cpuModel,
-            cpuArchitecture = primaryAbi,
-            cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
-            cpuThreads = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
-            cpuFeatures = cpuFeatures,
+            cpuModel = staticCaps.cpuModel,
+            cpuArchitecture = staticCaps.primaryAbi,
+            cpuCores = staticCaps.cpuCores,
+            cpuThreads = staticCaps.cpuCores,
+            cpuFeatures = staticCaps.cpuFeatures,
             totalRamMb = totalRamMb,
             availableRamMb = availRamMb,
             totalStorageMb = totalStorageMb,
             availableStorageMb = availStorageMb,
             osVersionName = "Android ${Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT}",
             apiLevel = Build.VERSION.SDK_INT,
-            screenWidthPx = dm.widthPixels.coerceAtLeast(320),
-            screenHeightPx = dm.heightPixels.coerceAtLeast(480),
-            densityDpi = dm.densityDpi.coerceAtLeast(120),
-            refreshRateHz = refreshRateHz,
+            screenWidthPx = staticCaps.screenWidthPx,
+            screenHeightPx = staticCaps.screenHeightPx,
+            densityDpi = staticCaps.densityDpi,
+            refreshRateHz = staticCaps.refreshRateHz,
             gpuVendor = gpuVendor,
             gpuName = gpuRenderer,
             gpuVramMb = 0L,
-            openGlEsVersion = glProbe?.glVersion?.takeIf { it.isNotBlank() } ?: hasOpenGl3,
-            vulkanSupported = vulkanFeature,
-            vulkanVersion = vulkanVer,
-            nnapiSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && !isLowRam,
+            openGlEsVersion = glProbe?.glVersion?.takeIf { it.isNotBlank() } ?: staticCaps.hasOpenGl3,
+            vulkanSupported = staticCaps.vulkanFeature,
+            vulkanVersion = staticCaps.vulkanVer,
+            nnapiSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && !staticCaps.isLowRam,
             directMlSupported = false,
             cudaSupported = false,
-            openClSupported = File("/system/vendor/lib64/libOpenCL.so").exists() ||
-                File("/system/vendor/lib/libOpenCL.so").exists(),
+            openClSupported = staticCaps.openClSupported,
             hardwareAccelerationAvailable = gpuVendor != GpuVendor.SOFTWARE_CPU,
             onnxProviders = onnxProviders,
             thermalState = thermalState,
             batteryPercent = batteryPct,
             isCharging = isCharging,
             isPowerSaveMode = powerSave,
-            isBackgroundRestricted = bgRestricted,
-            isLowRamDevice = isLowRam,
-            supportedImageFormats = formats
+            isBackgroundRestricted = staticCaps.bgRestricted,
+            isLowRamDevice = staticCaps.isLowRam,
+            supportedImageFormats = staticCaps.formats
         )
+        cachedInspect.set(CachedSnapshotSample(now, providerKey, caps))
+        return caps
     }
 
     fun buildExecutionPlan(

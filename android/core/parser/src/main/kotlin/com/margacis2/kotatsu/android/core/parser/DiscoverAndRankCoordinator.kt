@@ -78,18 +78,38 @@ internal class DiscoverAndRankCoordinator(
         skipOpenCircuits = skipOpenCircuits
     )
 
+    private data class SnapshotEntry(val key: String, val state: DiscoverFeedState, val createdAtMs: Long)
+    private val inMemorySnapshots = java.util.concurrent.ConcurrentHashMap<String, SnapshotEntry>()
+
+    fun clearInMemorySnapshots() {
+        inMemorySnapshots.clear()
+    }
+
     fun streamMultiSourceDiscover(
         repo: AndroidMangaRepository,
         sources: List<MangaParserSource>,
         hideNsfw: Boolean,
+        preferredSort: SortOrder = SortOrder.NEWEST,
+        feedKey: String = "",
         forceRefresh: Boolean = false,
-        ttlMs: Long = 15L * 60L * 1000L,
-        maxSources: Int = 24,
-        maxConcurrent: Int = 6
+        ttlMs: Long = 20L * 60L * 1000L,
+        maxSources: Int = 48,
+        maxConcurrent: Int = 8
     ): Flow<DiscoverFeedState> = channelFlow {
+        val snapshotKey = "$feedKey|$hideNsfw|${preferredSort.name}|${sources.size}"
+        val nowCheck = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val snap = inMemorySnapshots[snapshotKey]
+            if (snap != null && snap.state.sections.isNotEmpty() && (nowCheck - snap.createdAtMs) < ttlMs) {
+                // Emit exact stable cached snapshot so switching tabs or returning to Home/Search never flickers or re-shuffles
+                send(snap.state.copy(isRefreshing = false))
+                return@channelFlow
+            }
+        }
+
         val ordered = orderSources(sources, skipOpenCircuits = true)
             .ifEmpty { orderSources(sources, skipOpenCircuits = false) }
-            .take(maxSources.coerceIn(1, 32))
+            .take(maxSources.coerceIn(1, 64))
 
         if (ordered.isEmpty()) {
             send(DiscoverFeedState(sections = emptyList(), isRefreshing = false, totalSources = 0))
@@ -102,7 +122,8 @@ internal class DiscoverAndRankCoordinator(
         val now = System.currentTimeMillis()
 
         for (src in ordered) {
-            val cacheKey = discoverCacheKey(src, hideNsfw)
+            if (hideNsfw && repo.isNsfwSource(src)) continue
+            val cacheKey = "${discoverCacheKey(src, hideNsfw)}|${preferredSort.name}"
             val cached = discoverCache.read(cacheKey, ttlMs = ttlMs, nowMs = now)
             val hydrated = cached?.entry?.items?.mapNotNull { dto ->
                 dtoToManga(dto, src)
@@ -126,15 +147,17 @@ internal class DiscoverAndRankCoordinator(
         }
 
         // Emit cached content immediately (stale-while-revalidate)
-        send(
-            DiscoverFeedState(
-                sections = ordered.mapNotNull { currentSections[it.name] },
-                isRefreshing = sourcesToFetch.isNotEmpty(),
-                cachedCount = cachedCount,
-                liveUpdatedCount = 0,
-                totalSources = ordered.size
-            )
+        val initialState = DiscoverFeedState(
+            sections = ordered.mapNotNull { currentSections[it.name] },
+            isRefreshing = sourcesToFetch.isNotEmpty(),
+            cachedCount = cachedCount,
+            liveUpdatedCount = 0,
+            totalSources = ordered.size
         )
+        if (initialState.sections.isNotEmpty() && sourcesToFetch.isEmpty()) {
+            inMemorySnapshots[snapshotKey] = SnapshotEntry(snapshotKey, initialState, now)
+        }
+        send(initialState)
 
         if (sourcesToFetch.isEmpty()) return@channelFlow
 
@@ -167,10 +190,17 @@ internal class DiscoverAndRankCoordinator(
                     semaphore.withPermit {
                         currentCoroutineContext().ensureActive()
                         val res = withTimeoutOrNull(10_000L) {
+                            val srcSorts = runCatching { repo.getAvailableSortOrdersSafe(src) }.getOrDefault(emptyList())
+                            val resolvedSort = if (preferredSort in srcSorts) preferredSort
+                            else when (preferredSort) {
+                                SortOrder.NEWEST -> srcSorts.firstOrNull { it == SortOrder.UPDATED } ?: srcSorts.firstOrNull() ?: SortOrder.NEWEST
+                                SortOrder.UPDATED -> srcSorts.firstOrNull { it == SortOrder.NEWEST } ?: srcSorts.firstOrNull() ?: SortOrder.UPDATED
+                                else -> srcSorts.firstOrNull() ?: preferredSort
+                            }
                             repo.browseManga(
                                 source = src,
                                 offset = 0,
-                                sortOrder = SortOrder.POPULARITY,
+                                sortOrder = resolvedSort,
                                 filter = MangaListFilter.EMPTY,
                                 hideNsfw = hideNsfw
                             )
@@ -180,7 +210,7 @@ internal class DiscoverAndRankCoordinator(
                             val fetchedAt = System.currentTimeMillis()
                             discoverCache.write(
                                 CachedDiscoverEntry(
-                                    key = discoverCacheKey(src, hideNsfw),
+                                    key = "${discoverCacheKey(src, hideNsfw)}|${preferredSort.name}",
                                     sourceName = src.name,
                                     fetchedAtMs = fetchedAt,
                                     items = topItems.map { mangaToDto(it) }
@@ -228,6 +258,9 @@ internal class DiscoverAndRankCoordinator(
                 liveUpdatedCount = liveUpdated,
                 totalSources = ordered.size
             )
+        }
+        if (finalState.sections.isNotEmpty()) {
+            inMemorySnapshots[snapshotKey] = SnapshotEntry(snapshotKey, finalState, System.currentTimeMillis())
         }
         send(finalState)
     }

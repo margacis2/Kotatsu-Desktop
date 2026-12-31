@@ -598,4 +598,59 @@ class CompanionCoreTest {
         assertTrue(bars.any { it.isPeak && it.durationMs == 900_000L })
         assertEquals("1.5K", ReadingStatsBentoHelper.formatCompactNumber(1500))
     }
+
+    @Test
+    fun syncUrlSanitizer_blocksFileUncAndJavascriptSchemes() {
+        assertEquals(null, RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl("file:///C:/Users/victim/.kotatsu-desktop.fork/kotatsu.db"))
+        assertEquals(null, RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl("\\\\192.168.1.99\\share\\cover.jpg"))
+        assertEquals(null, RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl("https://user:pass@example.com/c.jpg"))
+        assertEquals("https://cdn.example.org/cover.jpg", RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl("https://cdn.example.org/cover.jpg"))
+
+        assertEquals("", RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl("file:///etc/passwd"))
+        assertEquals("", RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl("javascript:alert(1)"))
+        assertEquals("/manga/one-piece", RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl("/manga/one-piece"))
+        assertEquals("local://cbz/123", RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl("local://cbz/123"))
+    }
+
+    @Test
+    fun channelBoundPairingCrypto_bindsToServerCertFingerprintAndUnwrapsToken() {
+        val srvKp = CompanionCrypto.generateEcdhP256KeyPair()
+        val cliKp = CompanionCrypto.generateEcdhP256KeyPair()
+        val srvPub = java.util.Base64.getEncoder().encodeToString(srvKp.public.encoded)
+        val cliPub = java.util.Base64.getEncoder().encodeToString(cliKp.public.encoded)
+        val nonce = "nonce123456"
+        val certFp = "ab".repeat(32)
+        val attackerFp = "cd".repeat(32)
+        val code = CompanionCrypto.normalizePairingCode("ABCD-EFGH")
+
+        val cliKey = CompanionCrypto.deriveChannelBoundPairingKey(cliKp.private, srvPub, code, certFp, nonce)
+        val srvKey = CompanionCrypto.deriveChannelBoundPairingKey(srvKp.private, cliPub, code, certFp, nonce)
+        val attackerKey = CompanionCrypto.deriveChannelBoundPairingKey(srvKp.private, cliPub, code, attackerFp, nonce)
+
+        val proof = CompanionCrypto.computePairingProofHmac(cliKey, "ch1", "dev1", cliPub, srvPub, certFp, nonce)
+        val expectedSrv = CompanionCrypto.computePairingProofHmac(srvKey, "ch1", "dev1", cliPub, srvPub, certFp, nonce)
+        val mitmMismatch = CompanionCrypto.computePairingProofHmac(attackerKey, "ch1", "dev1", cliPub, srvPub, attackerFp, nonce)
+
+        assertTrue(CompanionCrypto.constantTimeEquals(proof, expectedSrv))
+        assertFalse(CompanionCrypto.constantTimeEquals(proof, mitmMismatch))
+
+        val wrapped = CompanionCrypto.wrapSecretWithKey(srvKey, "secret-device-bearer-token")
+        assertEquals("secret-device-bearer-token", CompanionCrypto.unwrapSecretWithKey(cliKey, wrapped))
+    }
+
+    @Test
+    fun copyBounded_blocksArchiveDecompressionBeyondLimit() {
+        val zeros = ByteArray(1024 * 1024)
+        val input = java.io.ByteArrayInputStream(zeros)
+        val out = java.io.ByteArrayOutputStream()
+        kotlin.test.assertFailsWith<SecurityException> {
+            CompanionCbzArchive.copyBounded(
+                input = input,
+                output = out,
+                entryLimitBytes = 64L * 1024L,
+                cumulativeExtractedBytes = java.util.concurrent.atomic.AtomicLong(0L),
+                totalLimitBytes = 128L * 1024L
+            )
+        }
+    }
 }

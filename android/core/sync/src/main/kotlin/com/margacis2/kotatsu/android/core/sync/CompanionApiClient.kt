@@ -23,6 +23,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -31,6 +33,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.io.IOException
+import java.net.ConnectException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -39,6 +43,7 @@ import java.net.NetworkInterface
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
@@ -77,11 +82,62 @@ class CompanionApiClient(
     private val db: KotatsuAndroidDatabase,
     private val networkStack: AndroidNetworkStack
 ) {
+    private data class CachedResolvedEndpoint(
+        val baseUrl: String,
+        val fingerprint: String,
+        val verifiedAtMs: Long
+    )
+
+    private data class BackoffState(
+        val consecutiveFailures: Int,
+        val retryAfterMs: Long,
+        val reason: String
+    )
+
     val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+    private val verifiedEndpoints = ConcurrentHashMap<String, CachedResolvedEndpoint>()
+    private val failureBackoff = ConcurrentHashMap<String, BackoffState>()
+    private val resolveMutexes = ConcurrentHashMap<String, Mutex>()
+    private val aiClients = ConcurrentHashMap<String, OkHttpClient>()
 
     private val _connectionState = MutableStateFlow<CompanionConnectionState>(CompanionConnectionState.Idle)
     val connectionState: StateFlow<CompanionConnectionState> = _connectionState.asStateFlow()
+
+    fun invalidateResolvedHost(pcId: String) {
+        verifiedEndpoints.remove(pcId)
+    }
+
+    private fun aiClientFor(fingerprint: String, baseClient: OkHttpClient): OkHttpClient {
+        val norm = fingerprint.trim().lowercase().replace(":", "")
+        return aiClients.getOrPut(norm) {
+            baseClient.newBuilder()
+                .writeTimeout(60, TimeUnit.SECONDS)
+                .readTimeout(150, TimeUnit.SECONDS)
+                .callTimeout(180, TimeUnit.SECONDS)
+                .build()
+        }
+    }
+
+    companion object {
+        private const val VERIFIED_HOST_TTL_MS = 20_000L
+        private const val MAX_BACKOFF_MS = 30_000L
+        private const val BASE_BACKOFF_MS = 4_000L
+
+        @Volatile
+        private var instance: CompanionApiClient? = null
+
+        fun getInstance(
+            context: Context,
+            db: KotatsuAndroidDatabase = KotatsuAndroidDatabase.getInstance(context),
+            networkStack: AndroidNetworkStack = AndroidNetworkStack.getInstance(context, db)
+        ): CompanionApiClient {
+            val appCtx = context.applicationContext
+            return instance ?: synchronized(this) {
+                instance ?: CompanionApiClient(appCtx, db, networkStack).also { instance = it }
+            }
+        }
+    }
 
     fun resetConnectionState() {
         _connectionState.value = CompanionConnectionState.Idle
@@ -196,13 +252,15 @@ class CompanionApiClient(
                 port = payload.port,
                 fingerprint = payload.fingerprint,
                 code = payload.code,
-                allHosts = payload.hosts
+                allHosts = payload.hosts,
+                requireChannelBoundProof = false
             ).getOrElse { err ->
                 _connectionState.value = CompanionConnectionState.AuthFailed(err.message ?: "Pairing rejected")
                 throw err
             }
 
             db.upsertPairedPc(paired)
+            cacheVerifiedEndpoint(paired)
             _connectionState.value = CompanionConnectionState.Connected(paired.pcName, paired.primaryHost, paired.port)
             syncThemeOnConnectIfEnabled(paired)
             if (db.settings.value.cloudSyncDeviceEncryptedShare && db.settings.value.autoSyncEnabled) {
@@ -225,7 +283,7 @@ class CompanionApiClient(
                 error(msg)
             }
 
-            val resolvedPort = portHint.takeIf { it in 1024..65535 } ?: DEFAULT_COMPANION_HTTPS_PORT
+            var resolvedPort = portHint.takeIf { it in 1024..65535 } ?: DEFAULT_COMPANION_HTTPS_PORT
             var resolvedHost = hostHint.trim()
             var resolvedFp = ""
             var discoveredName = "Windows PC"
@@ -241,8 +299,9 @@ class CompanionApiClient(
                     resolvedHost = match.host
                     resolvedFp = match.fingerprint
                     discoveredName = match.pcName
+                    if (match.port in 1024..65535) resolvedPort = match.port
                     candidateHosts.add(match.host)
-                    _connectionState.value = CompanionConnectionState.PcFound(match.pcName, match.host, match.port)
+                    _connectionState.value = CompanionConnectionState.PcFound(match.pcName, match.host, resolvedPort)
                 } else {
                     // Fallback when UDP multicast is dropped on hotspot/enterprise Wi-Fi:
                     // probe previously paired PC hosts + active network default gateway + Windows Hotspot IP
@@ -262,20 +321,29 @@ class CompanionApiClient(
                 error(msg)
             }
 
-            val finalPort = if (hostHint.isBlank() && resolvedFp.isNotBlank()) resolvedPort else resolvedPort
+            val finalPort = resolvedPort
             var probeError: Throwable? = null
             var pickedHost: String? = null
             var pickedFp: String? = null
 
-            _connectionState.value = CompanionConnectionState.Connecting(candidateHosts.first(), finalPort)
-            for (h in candidateHosts.filter { it.isNotBlank() }) {
-                val probed = probeHostFingerprint(h, finalPort)
+            val cleanCandidates = candidateHosts.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            _connectionState.value = CompanionConnectionState.Connecting(cleanCandidates.first(), finalPort)
+            if (cleanCandidates.size == 1) {
+                val probed = probeHostFingerprint(cleanCandidates.first(), finalPort)
                 if (probed.isSuccess) {
-                    pickedHost = h
+                    pickedHost = cleanCandidates.first()
                     pickedFp = probed.getOrThrow()
-                    break
                 } else {
                     probeError = probed.exceptionOrNull()
+                }
+            } else {
+                val raced = probeFirstReachableHostFingerprint(cleanCandidates, finalPort)
+                if (raced.isSuccess) {
+                    val (h, fp) = raced.getOrThrow()
+                    pickedHost = h
+                    pickedFp = fp
+                } else {
+                    probeError = raced.exceptionOrNull()
                 }
             }
 
@@ -303,19 +371,64 @@ class CompanionApiClient(
                 port = finalPort,
                 fingerprint = pickedFp,
                 code = cleanCode,
-                allHosts = allKnownHosts
+                allHosts = allKnownHosts,
+                requireChannelBoundProof = true
             ).getOrElse { err ->
                 _connectionState.value = CompanionConnectionState.AuthFailed(err.message ?: "Pairing rejected")
                 throw err
             }
 
             db.upsertPairedPc(paired)
+            cacheVerifiedEndpoint(paired)
             _connectionState.value = CompanionConnectionState.Connected(paired.pcName, paired.primaryHost, paired.port)
             syncThemeOnConnectIfEnabled(paired)
             if (db.settings.value.cloudSyncDeviceEncryptedShare && db.settings.value.autoSyncEnabled) {
                 runCatching { exchangeEncryptedBundleOnConnect(paired) }
             }
             paired
+        }
+    }
+
+    private fun cacheVerifiedEndpoint(pc: PairedPcEntity) {
+        val normFp = pc.certFingerprint.trim().lowercase().replace(":", "")
+        verifiedEndpoints[pc.pcId] = CachedResolvedEndpoint(
+            baseUrl = "https://${pc.primaryHost}:${pc.port}",
+            fingerprint = normFp,
+            verifiedAtMs = System.currentTimeMillis()
+        )
+        failureBackoff.remove(pc.pcId)
+    }
+
+    private suspend fun probeFirstReachableHostFingerprint(
+        hosts: List<String>,
+        port: Int
+    ): Result<Pair<String, String>> = coroutineScope {
+        val winner = CompletableDeferred<Pair<String, String>?>()
+        val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
+        val activeCalls = java.util.Collections.synchronizedList(mutableListOf<okhttp3.Call>())
+        val jobs = hosts.map { host ->
+            launch(Dispatchers.IO) {
+                val res = probeHostFingerprint(host, port) { call -> activeCalls.add(call) }
+                val fp = res.getOrNull()
+                if (!fp.isNullOrBlank()) {
+                    winner.complete(host to fp)
+                } else {
+                    res.exceptionOrNull()?.let { errors.add(it) }
+                }
+            }
+        }
+        val watcher = launch {
+            jobs.forEach { it.join() }
+            if (!winner.isCompleted) winner.complete(null)
+        }
+        val hit = winner.await()
+        watcher.cancel()
+        if (hit != null) {
+            synchronized(activeCalls) { activeCalls.forEach { runCatching { it.cancel() } } }
+            jobs.forEach { it.cancel() }
+            Result.success(hit)
+        } else {
+            Result.failure(errors.firstOrNull() ?: IllegalStateException("No Windows companion server reachable on $hosts:$port"))
         }
     }
 
@@ -395,7 +508,9 @@ class CompanionApiClient(
         val ssl = SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(tm), SecureRandom())
         }
-        val probeClient = OkHttpClient.Builder()
+        // IMPORTANT: Derive from sharedPoolClient (Dispatcher + ConnectionPool only), NOT okHttpClient,
+        // so manga-source SSRF interceptors never block local LAN / hotspot Windows Companion IPs.
+        val probeClient = AndroidNetworkStack.sharedPoolClient.newBuilder()
             .sslSocketFactory(ssl.socketFactory, tm)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(4000, TimeUnit.MILLISECONDS)
@@ -421,42 +536,113 @@ class CompanionApiClient(
         port: Int,
         fingerprint: String,
         code: String,
-        allHosts: List<String>
+        allHosts: List<String>,
+        requireChannelBoundProof: Boolean = false
     ): Result<PairedPcEntity> = runCatching {
         val s = db.settings.value
-        val reqBody = json.encodeToString(
+        val deviceId = s.deviceId
+        val deviceName = s.deviceName.ifBlank { "Android Device" }
+        val normCode = CompanionCrypto.normalizePairingCode(code)
+
+        // Channel-bound ECDH+PBKDF2 pairing challenge ensures manual pairing never transmits
+        // the plaintext pairing code or bearer token over an unverified TLS certificate.
+        val challengeReq = Request.Builder()
+            .url("https://$host:$port/api/v1/pair/challenge")
+            .get()
+            .build()
+        val challenge = runCatching {
+            client.newCall(challengeReq).execute().use { chResp ->
+                if (!chResp.isSuccessful) error("Challenge HTTP ${chResp.code}")
+                json.decodeFromString<PairChallengeResponse>(chResp.body.string())
+            }
+        }.getOrElse { chErr ->
+            if (requireChannelBoundProof) {
+                throw IllegalStateException(
+                    "PC does not support channel-bound manual pairing yet; scan the QR code or update Desktop (${chErr.message})."
+                )
+            }
+            null
+        }
+
+        var pairingKey: ByteArray? = null
+        val reqDto = if (challenge != null) {
+            if (!CompanionCrypto.constantTimeEquals(challenge.certSha256.lowercase(), fingerprint.lowercase())) {
+                error("PC certificate fingerprint mismatch during pairing challenge.")
+            }
+            val kp = CompanionCrypto.generateEcdhP256KeyPair()
+            val clientPubB64 = java.util.Base64.getEncoder().encodeToString(kp.public.encoded)
+            val key = CompanionCrypto.deriveChannelBoundPairingKey(
+                privateKey = kp.private,
+                peerPublicKeyDerBase64 = challenge.serverEphemeralPubKey,
+                normalizedCode = normCode,
+                serverCertSha256 = fingerprint,
+                challengeNonce = challenge.nonce
+            )
+            pairingKey = key
+            val proofHmac = CompanionCrypto.computePairingProofHmac(
+                pairingKey = key,
+                challengeId = challenge.challengeId,
+                deviceId = deviceId,
+                clientPublicKeyBase64 = clientPubB64,
+                serverPublicKeyBase64 = challenge.serverEphemeralPubKey,
+                serverCertSha256 = fingerprint,
+                challengeNonce = challenge.nonce
+            )
+            PairExchangeRequest(
+                code = "",
+                deviceId = deviceId,
+                deviceName = deviceName,
+                platform = "ANDROID",
+                appVersion = "1.0.3",
+                challengeId = challenge.challengeId,
+                clientEphemeralPubKey = clientPubB64,
+                pairingProofHmac = proofHmac
+            )
+        } else {
             PairExchangeRequest(
                 code = code,
-                deviceId = s.deviceId,
-                deviceName = s.deviceName.ifBlank { "Android Device" },
+                deviceId = deviceId,
+                deviceName = deviceName,
                 platform = "ANDROID",
                 appVersion = "1.0.3"
             )
-        )
-        val req = Request.Builder()
-            .url("https://$host:$port/api/v1/pair")
-            .post(reqBody.toRequestBody(jsonMedia))
-            .build()
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body.string()
-            val parsed = runCatching { json.decodeFromString<PairExchangeResponse>(raw) }.getOrNull()
-            if (!resp.isSuccessful || parsed == null || !parsed.accepted) {
-                error(parsed?.errorMessage ?: "Pairing rejected by PC (HTTP ${resp.code})")
+        }
+
+        try {
+            val req = Request.Builder()
+                .url("https://$host:$port/api/v1/pair")
+                .post(json.encodeToString(reqDto).toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body.string()
+                val parsed = runCatching { json.decodeFromString<PairExchangeResponse>(raw) }.getOrNull()
+                if (!resp.isSuccessful || parsed == null || !parsed.accepted) {
+                    error(parsed?.errorMessage ?: "Pairing rejected by PC (HTTP ${resp.code})")
+                }
+                val resolvedToken = when {
+                    parsed.encryptedDeviceToken.isNotBlank() && pairingKey != null ->
+                        CompanionCrypto.unwrapSecretWithKey(pairingKey, parsed.encryptedDeviceToken)
+                    parsed.deviceToken.isNotBlank() && !requireChannelBoundProof ->
+                        parsed.deviceToken
+                    else -> error("Pairing server returned invalid or unwrapped device token.")
+                }
+                val now = System.currentTimeMillis()
+                PairedPcEntity(
+                    pcId = parsed.serverCertSha256.ifBlank { fingerprint },
+                    pcName = parsed.pcName.ifBlank { "Windows PC" },
+                    primaryHost = host,
+                    hosts = (listOf(host) + allHosts).distinct().filter { it.isNotBlank() },
+                    port = port,
+                    certFingerprint = parsed.serverCertSha256.ifBlank { fingerprint },
+                    clientDeviceId = parsed.deviceId.ifBlank { s.deviceId },
+                    bearerToken = resolvedToken,
+                    pairedAt = now,
+                    lastSeenAt = now,
+                    isActive = true
+                )
             }
-            val now = System.currentTimeMillis()
-            PairedPcEntity(
-                pcId = parsed.serverCertSha256.ifBlank { fingerprint },
-                pcName = parsed.pcName.ifBlank { "Windows PC" },
-                primaryHost = host,
-                hosts = (listOf(host) + allHosts).distinct().filter { it.isNotBlank() },
-                port = port,
-                certFingerprint = parsed.serverCertSha256.ifBlank { fingerprint },
-                clientDeviceId = parsed.deviceId.ifBlank { s.deviceId },
-                bearerToken = parsed.deviceToken,
-                pairedAt = now,
-                lastSeenAt = now,
-                isActive = true
-            )
+        } finally {
+            pairingKey?.fill(0)
         }
     }
 
@@ -469,67 +655,139 @@ class CompanionApiClient(
         }.getOrNull()
     }
 
-    fun resolveBaseUrl(pc: PairedPcEntity): Pair<String, OkHttpClient> {
+    suspend fun resolveBaseUrl(
+        pc: PairedPcEntity,
+        forceProbe: Boolean = false,
+        bypassBackoff: Boolean = true
+    ): Pair<String, OkHttpClient> {
         val client = clientForFingerprint(pc.certFingerprint)
-        val probeClient = client.newBuilder()
-            .connectTimeout(1800, TimeUnit.MILLISECONDS)
-            .readTimeout(2500, TimeUnit.MILLISECONDS)
-            .build()
-        val candidates = linkedSetOf<String>()
-        candidates.add(pc.primaryHost)
-        candidates.addAll(pc.hosts)
-        detectDefaultGatewayHost()?.let { candidates.add(it) }
-        candidates.add("192.168.137.1") // Windows Mobile Hotspot gateway
-        candidates.add("192.168.43.1")  // Android Hotspot gateway
-
-        fun tryHosts(hostList: Collection<String>, portToTry: Int = pc.port): String? {
-            for (h in hostList.map { it.trim() }.filter { it.isNotBlank() }.distinct()) {
-                val base = "https://$h:$portToTry"
-                val req = Request.Builder()
-                    .url("$base/api/v1/status")
-                    .header("Authorization", "Bearer ${pc.bearerToken}")
-                    .get()
-                    .build()
-                val reachable = runCatching {
-                    probeClient.newCall(req).execute().use { resp -> resp.isSuccessful || resp.code == 401 }
-                }.getOrDefault(false)
-                if (reachable) {
-                    val updatedHosts = (listOf(h) + pc.hosts).distinct().take(8)
-                    if (h != pc.primaryHost || portToTry != pc.port || updatedHosts != pc.hosts) {
-                        db.upsertPairedPc(
-                            pc.copy(
-                                primaryHost = h,
-                                port = portToTry,
-                                hosts = updatedHosts,
-                                lastSeenAt = System.currentTimeMillis()
-                            )
-                        )
-                    }
-                    return base
+        val normFp = pc.certFingerprint.trim().lowercase().replace(":", "")
+        val now = System.currentTimeMillis()
+        if (!forceProbe) {
+            verifiedEndpoints[pc.pcId]?.let { cached ->
+                if (cached.fingerprint == normFp && now - cached.verifiedAtMs < VERIFIED_HOST_TTL_MS) {
+                    return cached.baseUrl to client
                 }
             }
-            return null
         }
 
-        tryHosts(candidates, pc.port)?.let { return it to client }
+        val mutex = resolveMutexes.getOrPut(pc.pcId) { Mutex() }
+        return mutex.withLock {
+            val nowLocked = System.currentTimeMillis()
+            if (!forceProbe) {
+                verifiedEndpoints[pc.pcId]?.let { cached ->
+                    if (cached.fingerprint == normFp && nowLocked - cached.verifiedAtMs < VERIFIED_HOST_TTL_MS) {
+                        return@withLock cached.baseUrl to client
+                    }
+                }
+            }
 
-        if (pc.port != DEFAULT_COMPANION_HTTPS_PORT) {
-            tryHosts(candidates, DEFAULT_COMPANION_HTTPS_PORT)?.let { return it to client }
-        }
+            if (!forceProbe && !bypassBackoff) {
+                failureBackoff[pc.pcId]?.let { backoff ->
+                    if (nowLocked < backoff.retryAfterMs) {
+                        throw ConnectException("${pc.pcName} unreachable (${backoff.reason})")
+                    }
+                }
+            }
 
-        // Last resort when switching Wi-Fi <-> Hotspot or PC restarted on another port:
-        // quick UDP broadcast matched by pinned certFingerprint
-        val discoveredBeacon = runCatching {
-            kotlinx.coroutines.runBlocking {
+            val probeClient = client.newBuilder()
+                .connectTimeout(950, TimeUnit.MILLISECONDS)
+                .readTimeout(1800, TimeUnit.MILLISECONDS)
+                .build()
+            val candidates = linkedSetOf<String>()
+            candidates.add(pc.primaryHost)
+            candidates.addAll(pc.hosts)
+            detectDefaultGatewayHost()?.let { candidates.add(it) }
+            candidates.add("192.168.137.1") // Windows Mobile Hotspot gateway
+            candidates.add("192.168.43.1")  // Android Hotspot gateway
+
+            suspend fun tryHostsParallel(hostList: Collection<String>, portToTry: Int): Pair<String, String>? = coroutineScope {
+                val cleanHosts = hostList.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+                if (cleanHosts.isEmpty()) return@coroutineScope null
+                val winner = CompletableDeferred<Pair<String, String>?>()
+                val activeCalls = java.util.Collections.synchronizedList(mutableListOf<okhttp3.Call>())
+                val jobs = cleanHosts.map { h ->
+                    launch(Dispatchers.IO) {
+                        val base = "https://$h:$portToTry"
+                        val req = Request.Builder()
+                            .url("$base/api/v1/status")
+                            .header("Authorization", "Bearer ${pc.bearerToken}")
+                            .get()
+                            .build()
+                        val call = probeClient.newCall(req)
+                        activeCalls.add(call)
+                        val reachable = runCatching {
+                            call.execute().use { resp -> resp.isSuccessful || resp.code == 401 }
+                        }.getOrDefault(false)
+                        if (reachable) {
+                            winner.complete(h to base)
+                        }
+                    }
+                }
+                val watcher = launch {
+                    jobs.forEach { it.join() }
+                    if (!winner.isCompleted) winner.complete(null)
+                }
+                val hit = winner.await()
+                watcher.cancel()
+                if (hit != null) {
+                    synchronized(activeCalls) { activeCalls.forEach { runCatching { it.cancel() } } }
+                    jobs.forEach { it.cancel() }
+                }
+                hit
+            }
+
+            fun onHostResolved(matchedHost: String, base: String, resolvedPort: Int): Pair<String, OkHttpClient> {
+                verifiedEndpoints[pc.pcId] = CachedResolvedEndpoint(base, normFp, System.currentTimeMillis())
+                failureBackoff.remove(pc.pcId)
+                val updatedHosts = (listOf(matchedHost) + pc.hosts).distinct().take(8)
+                if (matchedHost != pc.primaryHost || resolvedPort != pc.port || updatedHosts != pc.hosts) {
+                    db.upsertPairedPc(
+                        pc.copy(
+                            primaryHost = matchedHost,
+                            port = resolvedPort,
+                            hosts = updatedHosts,
+                            lastSeenAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+                return base to client
+            }
+
+            tryHostsParallel(candidates, pc.port)?.let { (h, base) ->
+                return@withLock onHostResolved(h, base, pc.port)
+            }
+
+            if (pc.port != DEFAULT_COMPANION_HTTPS_PORT) {
+                tryHostsParallel(candidates, DEFAULT_COMPANION_HTTPS_PORT)?.let { (h, base) ->
+                    return@withLock onHostResolved(h, base, DEFAULT_COMPANION_HTTPS_PORT)
+                }
+            }
+
+            // Last resort when switching Wi-Fi <-> Hotspot or PC restarted on another port:
+            // async UDP broadcast matched by pinned certFingerprint
+            val discoveredBeacon = runCatching {
                 discoverLanPcs(timeoutMs = 700)
                     .firstOrNull { it.fingerprint.equals(pc.certFingerprint, ignoreCase = true) }
+            }.getOrNull()
+            if (discoveredBeacon != null) {
+                val beaconHosts = (listOf(discoveredBeacon.host) + candidates).distinct()
+                tryHostsParallel(beaconHosts, discoveredBeacon.port)?.let { (h, base) ->
+                    return@withLock onHostResolved(h, base, discoveredBeacon.port)
+                }
             }
-        }.getOrNull()
-        if (discoveredBeacon != null) {
-            val beaconHosts = listOf(discoveredBeacon.host) + candidates
-            tryHosts(beaconHosts, discoveredBeacon.port)?.let { return it to client }
+
+            val prevFails = failureBackoff[pc.pcId]?.consecutiveFailures ?: 0
+            val nextFails = prevFails + 1
+            val waitMs = (BASE_BACKOFF_MS shl minOf(nextFails - 1, 3)).coerceAtMost(MAX_BACKOFF_MS)
+            failureBackoff[pc.pcId] = BackoffState(
+                consecutiveFailures = nextFails,
+                retryAfterMs = System.currentTimeMillis() + waitMs,
+                reason = "no companion response on ${pc.primaryHost}:${pc.port}"
+            )
+            verifiedEndpoints.remove(pc.pcId)
+            throw ConnectException("Windows PC (${pc.pcName}) unreachable on LAN/Hotspot")
         }
-        return "https://${pc.primaryHost}:${pc.port}" to client
     }
 
     suspend fun fetchStatus(pc: PairedPcEntity): Result<CompanionServerStatusDto> = withContext(Dispatchers.IO) {
@@ -580,7 +838,7 @@ class CompanionApiClient(
         }
     }
 
-    private fun syncThemeOnConnectIfEnabled(pc: PairedPcEntity) {
+    private suspend fun syncThemeOnConnectIfEnabled(pc: PairedPcEntity) {
         if (db.settings.value.followWindowsTheme || db.settings.value.syncWindowsThemeOnConnect) {
             runCatching {
                 val (base, client) = resolveBaseUrl(pc)
@@ -691,9 +949,16 @@ class CompanionApiClient(
         }
     }
 
-    suspend fun fetchPcAiCapabilities(pc: PairedPcEntity): Result<PcAiCapabilitiesDto> = withContext(Dispatchers.IO) {
+    suspend fun fetchPcAiCapabilities(
+        pc: PairedPcEntity,
+        forceRefresh: Boolean = false
+    ): Result<PcAiCapabilitiesDto> = withContext(Dispatchers.IO) {
         runCatching {
-            val (base, client) = resolveBaseUrl(pc)
+            val (base, client) = resolveBaseUrl(
+                pc = pc,
+                forceProbe = forceRefresh,
+                bypassBackoff = forceRefresh
+            )
             val req = Request.Builder()
                 .url("$base/api/v1/ai/capabilities")
                 .header("Authorization", "Bearer ${pc.bearerToken}")
@@ -706,6 +971,8 @@ class CompanionApiClient(
                 db.upsertPairedPc(pc.copy(pcName = dto.pcName.ifBlank { pc.pcName }, lastSeenAt = System.currentTimeMillis()))
                 dto
             }
+        }.onFailure { err ->
+            if (err is IOException) invalidateResolvedHost(pc.pcId)
         }
     }
 
@@ -772,11 +1039,7 @@ class CompanionApiClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val (base, baseClient) = resolveBaseUrl(pc)
-                val aiClient = baseClient.newBuilder()
-                    .writeTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(150, TimeUnit.SECONDS)
-                    .callTimeout(180, TimeUnit.SECONDS)
-                    .build()
+                val aiClient = aiClientFor(pc.certFingerprint, baseClient)
                 val req = Request.Builder()
                     .url("$base/api/v1/ai/colorize/page")
                     .header("Authorization", "Bearer ${pc.bearerToken}")
@@ -790,6 +1053,8 @@ class CompanionApiClient(
                     }
                     parsed ?: error("Invalid PC colorization response")
                 }
+            }.onFailure { err ->
+                if (err is IOException) invalidateResolvedHost(pc.pcId)
             }
         }
 
@@ -797,11 +1062,7 @@ class CompanionApiClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val (base, baseClient) = resolveBaseUrl(pc)
-                val aiClient = baseClient.newBuilder()
-                    .writeTimeout(60, TimeUnit.SECONDS)
-                    .readTimeout(150, TimeUnit.SECONDS)
-                    .callTimeout(180, TimeUnit.SECONDS)
-                    .build()
+                val aiClient = aiClientFor(pc.certFingerprint, baseClient)
                 val req = Request.Builder()
                     .url("$base/api/v1/translate/page")
                     .header("Authorization", "Bearer ${pc.bearerToken}")
@@ -815,6 +1076,8 @@ class CompanionApiClient(
                     }
                     parsed ?: error("Invalid PC translation response")
                 }
+            }.onFailure { err ->
+                if (err is IOException) invalidateResolvedHost(pc.pcId)
             }
         }
 

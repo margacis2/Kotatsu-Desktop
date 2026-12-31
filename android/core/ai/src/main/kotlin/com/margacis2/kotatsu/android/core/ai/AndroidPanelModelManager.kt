@@ -1,13 +1,17 @@
 package com.margacis2.kotatsu.android.core.ai
 
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
+import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -71,7 +75,8 @@ class AndroidPanelModelManager(
     private val mutex = Mutex()
     private val downloading = mutableSetOf<AndroidPanelModelVariant>()
     private val cancelFlags = java.util.concurrent.ConcurrentHashMap.newKeySet<AndroidPanelModelVariant>()
-    private val httpClient = OkHttpClient.Builder()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val httpClient = AndroidNetworkStack.sharedPoolClient.newBuilder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -79,16 +84,21 @@ class AndroidPanelModelManager(
         .retryOnConnectionFailure(true)
         .build()
 
-    init {
-        modelsDir.listFiles { f -> f.name.endsWith(".tmp") }?.forEach {
-            if (it.length() == 0L) it.delete()
-        }
-    }
-
     private fun fileFor(variant: AndroidPanelModelVariant): File = File(modelsDir, variant.fileName)
 
-    private val _statuses = MutableStateFlow(scanDiskStatuses())
+    private val _statuses = MutableStateFlow<Map<AndroidPanelModelVariant, AndroidPanelModelStatus>>(
+        AndroidPanelModelVariant.entries.associateWith { AndroidPanelModelStatus.NotInstalled }
+    )
     val statuses: StateFlow<Map<AndroidPanelModelVariant, AndroidPanelModelStatus>> = _statuses.asStateFlow()
+
+    init {
+        ioScope.launch {
+            modelsDir.listFiles { f -> f.name.endsWith(".tmp") }?.forEach {
+                if (it.length() == 0L) it.delete()
+            }
+            _statuses.value = scanDiskStatuses()
+        }
+    }
 
     private fun scanDiskStatuses(): Map<AndroidPanelModelVariant, AndroidPanelModelStatus> =
         AndroidPanelModelVariant.entries.associateWith { variant ->

@@ -161,7 +161,7 @@ class DesktopTranslationModelManager(
             instanceFollowRedirects = true
             connectTimeout = 20_000
             readTimeout = 60_000
-            setRequestProperty("User-Agent", "Kotatsu-Redo-Desktop/1.0.3")
+            setRequestProperty("User-Agent", "Kotatsu-Redo-Desktop/1.0.4")
         }
         try {
             val code = conn.responseCode

@@ -978,6 +978,7 @@ fun MangaReaderScreen(
     LaunchedEffect(
         pages,
         currentChapter.id,
+        currentPageIndex,
         appSettings.preloadPagesCount,
         appSettings.dataSaverEnabled,
         appSettings.reduceOffscreenQuality,
@@ -989,7 +990,7 @@ fun MangaReaderScreen(
         }
         if (pages.isEmpty() || preloadCount == 0) return@LaunchedEffect
 
-        delay((if (appSettings.dataSaverEnabled) 2500L else 1200L).milliseconds)
+        delay((if (appSettings.dataSaverEnabled) 1200L else 400L).milliseconds)
 
         val startIndex = (currentPageIndex + 1).coerceIn(0, pages.lastIndex)
         val endIndex = if (preloadCount < 0) {

@@ -250,15 +250,21 @@ class ChapterDownloadManager(
             val filesToUse = if (existing.isNotEmpty()) {
                 existing
             } else {
+                val totalBytes = java.util.concurrent.atomic.AtomicLong(0L)
                 java.util.zip.ZipFile(cbzFile).use { zip ->
                     zip.entries().asSequence()
                         .filter { !it.isDirectory && CompanionCbzArchive.isImageEntryName(it.name) }
                         .sortedBy { it.name }
+                        .take(5000)
                         .forEachIndexed { idx, entry ->
                             val ext = entry.name.substringAfterLast('.', "jpg").lowercase(java.util.Locale.US)
                                 .takeIf { it.all(Char::isLetterOrDigit) } ?: "jpg"
                             val out = CompanionCbzArchive.resolveSafeDestFile(extractDir, String.format("%04d.%s", idx, ext))
-                            zip.getInputStream(entry).use { input -> out.writeBytes(input.readBytes()) }
+                            zip.getInputStream(entry).use { input ->
+                                java.io.BufferedOutputStream(out.outputStream(), 64 * 1024).use { output ->
+                                    CompanionCbzArchive.copyBounded(input, output, cumulativeExtractedBytes = totalBytes)
+                                }
+                            }
                         }
                 }
                 extractDir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
@@ -897,16 +903,31 @@ class ChapterDownloadManager(
         }?.sortedBy { it.title }.orEmpty()
     }
 
+    private val allowedCoverExtensions = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "jxl")
+
     fun resolveLocalCoverFile(mangaId: Long, saved: SavedManga? = null): File? {
         val mangaDir = File(defaultDownloadsDir, mangaId.toString())
         val explicitCover = listOf(File(mangaDir, ".cover.jpg"), File(mangaDir, ".cover.png"))
             .firstOrNull { it.exists() && it.length() > 0L }
         if (explicitCover != null) return explicitCover
-        val uriCover = listOfNotNull(saved?.largeCoverUrl, saved?.coverUrl)
-            .firstOrNull { it.startsWith("file:", ignoreCase = true) }
-            ?.let { runCatching { File(java.net.URI(it)) }.getOrNull() }
-            ?.takeIf { it.exists() && it.length() > 0L }
-        if (uriCover != null) return uriCover
+        val basePath = runCatching { defaultDownloadsDir.canonicalFile.toPath().normalize() }.getOrNull()
+        if (basePath != null) {
+            val uriCover = listOfNotNull(saved?.largeCoverUrl, saved?.coverUrl)
+                .mapNotNull { raw ->
+                    if (!raw.startsWith("file:", ignoreCase = true)) return@mapNotNull null
+                    val uri = runCatching { java.net.URI(raw.trim()) }.getOrNull() ?: return@mapNotNull null
+                    if (!uri.host.isNullOrBlank() || !uri.rawAuthority.isNullOrBlank()) return@mapNotNull null
+                    val candidate = runCatching { File(uri).canonicalFile }.getOrNull() ?: return@mapNotNull null
+                    val candPath = candidate.toPath().normalize()
+                    if (!candPath.startsWith(basePath) || candPath == basePath) return@mapNotNull null
+                    if (java.nio.file.Files.isSymbolicLink(candPath)) return@mapNotNull null
+                    val ext = candidate.extension.lowercase(java.util.Locale.US)
+                    if (ext !in allowedCoverExtensions) return@mapNotNull null
+                    candidate.takeIf { it.isFile && it.length() > 0L }
+                }
+                .firstOrNull()
+            if (uriCover != null) return uriCover
+        }
         return mangaDir.listFiles()
             ?.firstOrNull { it.isDirectory && File(it, ".complete").exists() }
             ?.listFiles()

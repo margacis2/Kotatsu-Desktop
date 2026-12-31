@@ -50,4 +50,22 @@ class NetworkSecurityValidatorTest {
             }
         }
     }
+
+    @Test
+    fun sharedPoolClient_hasNoSsrfInterceptorsSoCompanionLanProbesWork() {
+        // Untrusted manga traffic goes through AndroidNetworkStack.okHttpClient (SSRF-enforced),
+        // whereas LAN Companion clients derive from sharedPoolClient (0 interceptors).
+        kotlin.test.assertTrue(AndroidNetworkStack.sharedPoolClient.interceptors.isEmpty())
+        kotlin.test.assertTrue(AndroidNetworkStack.sharedPoolClient.networkInterceptors.isEmpty())
+    }
+
+    @Test
+    fun blockedException_extendsIoExceptionForOkHttpDispatcherSafety() {
+        val ex = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException(
+            "Blocked excessive HTTP redirects.",
+            SecurityException("inner")
+        )
+        kotlin.test.assertTrue(ex is java.io.IOException)
+        assertEquals("Blocked excessive HTTP redirects.", ex.message)
+    }
 }

@@ -114,6 +114,24 @@ enum class AndroidFreeOnlineTranslator(val label: String) {
     MYMEMORY("MyMemory Public API (Free)")
 }
 
+enum class AndroidTranslationTargetLanguage(val code: String, val label: String) {
+    ENGLISH("en", "English"),
+    INDONESIAN("id", "Indonesian"),
+    SPANISH("es", "Spanish"),
+    PORTUGUESE("pt", "Portuguese"),
+    FRENCH("fr", "French"),
+    VIETNAMESE("vi", "Vietnamese"),
+    ARABIC("ar", "Arabic"),
+    TURKISH("tr", "Turkish"),
+    RUSSIAN("ru", "Russian"),
+    THAI("th", "Thai");
+
+    companion object {
+        fun fromCode(code: String): AndroidTranslationTargetLanguage =
+            entries.firstOrNull { it.code.equals(code.trim(), ignoreCase = true) } ?: ENGLISH
+    }
+}
+
 @Serializable
 data class AndroidSettings(
     // Preserved v1 Companion fields (do not rename for clean JSON migration)
@@ -146,7 +164,7 @@ data class AndroidSettings(
     // v2 Native Android Reader, Discovery, Network, Appearance & AI settings
     val visualStyleName: String = AndroidVisualStyle.MATERIAL.name,
     val useDynamicColor: Boolean = false,
-    val accentColorHex: Long = 0xFFFF6B4AL,
+    val accentColorHex: Long = 0xFF0060F0L,
     val readerBackgroundName: String = AndroidReaderBackground.BLACK.name,
     val pageScaleModeName: String = AndroidPageScaleMode.FIT_SCREEN.name,
     val doubleSwipeNextChapter: Boolean = true,
@@ -278,7 +296,22 @@ data class AndroidSettings(
     // Universal Hardware Profile Override & Artifact Sync
     val capabilityProfileOverride: String = "AUTO",
     val preferQuantizedAiModels: Boolean = true,
-    val syncProcessedArtifacts: Boolean = true
+    val syncProcessedArtifacts: Boolean = true,
+    // First-time 18+ verification & NSFW session lock
+    val age18Verified: Boolean = false,
+    val appLockConfigured: Boolean = false,
+    val appLockType: String = "PIN4", // PIN4, PIN6, ALPHANUMERIC
+    val appLockHashEncrypted: String = "",
+    val appLockFingerprintEnabled: Boolean = false,
+    val recoveryQ1: String = "",
+    val recoveryQ2: String = "",
+    val recoveryQ3: String = "",
+    val recoveryA1HashEncrypted: String = "",
+    val recoveryA2HashEncrypted: String = "",
+    val recoveryA3HashEncrypted: String = "",
+    // NSFW thumbnail blur & default catalog sort preference
+    val blurNsfwThumbnails: Boolean = true,
+    val defaultCatalogSortName: String = "NEWEST"
 ) {
     val pcAiOffloadMode: AndroidPcAiOffloadMode
         get() = runCatching { AndroidPcAiOffloadMode.valueOf(pcAiOffloadModeName) }

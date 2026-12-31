@@ -96,6 +96,7 @@ fun ColorizationStudioScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 title = { Text("AI Models & Benchmark") },
                 navigationIcon = {
                     if (onBack != null) IconButton(onClick = onBack) { Icon(AppIcons.ArrowBack, "Back") }

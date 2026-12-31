@@ -50,7 +50,7 @@ private enum class ChapterFilterMode(val label: String) {
     OFFLINE("Offline")
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class, org.koitharu.kotatsu.parsers.DirectParsersAccess::class)
 @Composable
 fun MangaDetailsScreen(
     mangaId: Long,
@@ -63,6 +63,10 @@ fun MangaDetailsScreen(
     onOpenReader: (AndroidMangaEntity, AndroidChapterEntity, Int) -> Unit,
     onOpenRelatedManga: (AndroidMangaEntity) -> Unit,
     onOpenSourceMigrationSearch: (String) -> Unit,
+    onOpenSourceCatalog: (String) -> Unit = {},
+    onOpenAuthorSearch: (String) -> Unit = onOpenSourceMigrationSearch,
+    onOpenTagCatalog: (String, String) -> Unit = { _, tag -> onOpenSourceMigrationSearch(tag) },
+    onOpenTagGlobalSearch: (String) -> Unit = onOpenSourceMigrationSearch,
     onOpenDownloads: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
@@ -82,7 +86,7 @@ fun MangaDetailsScreen(
         com.margacis2.kotatsu.android.core.sync.AndroidTrackerRepository(
             context,
             db,
-            com.margacis2.kotatsu.android.core.network.AndroidNetworkStack(context, db)
+            com.margacis2.kotatsu.android.core.network.AndroidNetworkStack.getInstance(context, db)
         )
     }
 
@@ -99,9 +103,14 @@ fun MangaDetailsScreen(
     var refreshError by remember { mutableStateOf<String?>(null) }
     var relatedManga by remember { mutableStateOf<List<Manga>>(emptyList()) }
     var descriptionExpanded by remember { mutableStateOf(false) }
+    var tagsExpanded by remember { mutableStateOf(false) }
     var showCoverPreview by remember { mutableStateOf(false) }
     var showCategorySheet by remember { mutableStateOf(false) }
     var showTrackerSheet by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showEditDialog by remember { mutableStateOf(false) }
+    var showStatsDialog by remember { mutableStateOf(false) }
+    var selectedTagForAction by remember { mutableStateOf<String?>(null) }
 
     var chapterQuery by remember { mutableStateOf("") }
     var chapterFilter by remember { mutableStateOf(ChapterFilterMode.ALL) }
@@ -248,6 +257,107 @@ fun MangaDetailsScreen(
                                 Icon(AppIcons.Download, contentDescription = "Downloads & Queue")
                             }
                         }
+                        Box {
+                            IconButton(onClick = { showOverflowMenu = true }) {
+                                Icon(AppIcons.MoreVert, contentDescription = "More options")
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Edit") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showEditDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Statistics") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showStatsDialog = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Find similar") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        val simQuery = manga.tags.firstOrNull { !it.contains(':') }
+                                            ?: manga.authors.firstOrNull()
+                                            ?: manga.title
+                                        onOpenTagGlobalSearch(simQuery)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Alternatives") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenSourceMigrationSearch(manga.title)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Open in web browser") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        val rawUrl = manga.publicUrl.ifBlank { manga.url }
+                                        val ok = com.margacis2.kotatsu.android.core.network.InAppBrowserCoordinator
+                                            .open(rawUrl, manga.title)
+                                            .onFailure { err ->
+                                                feedbackBanner = err.message ?: "No valid web URL available for this manga."
+                                            }
+                                            .isSuccess
+                                        if (ok) feedbackBanner = null
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Create shortcut") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        val pinned = runCatching {
+                                            val sm = context.getSystemService(android.content.pm.ShortcutManager::class.java)
+                                            if (sm == null || !sm.isRequestPinShortcutSupported) {
+                                                error("Pinned shortcuts are not supported by your launcher.")
+                                            }
+                                            val launchIntent = context.packageManager
+                                                .getLaunchIntentForPackage(context.packageName)
+                                                ?.apply {
+                                                    action = android.content.Intent.ACTION_VIEW
+                                                    putExtra("shortcut_manga_id", manga.mangaId)
+                                                    addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                                                } ?: error("Unable to create launch intent.")
+                                            val shortcut = android.content.pm.ShortcutInfo.Builder(
+                                                context,
+                                                "manga_${manga.mangaId}"
+                                            )
+                                                .setShortLabel(manga.title.take(25))
+                                                .setLongLabel(manga.title.take(60))
+                                                .setIcon(
+                                                    android.graphics.drawable.Icon.createWithResource(
+                                                        context,
+                                                        context.applicationInfo.icon
+                                                    )
+                                                )
+                                                .setIntent(launchIntent)
+                                                .build()
+                                            sm.requestPinShortcut(shortcut, null)
+                                        }
+                                        pinned.onSuccess { ok ->
+                                            feedbackBanner = if (ok) "Shortcut request sent to launcher." else "Launcher did not accept shortcut."
+                                        }.onFailure { err ->
+                                            feedbackBanner = err.message ?: "Could not create shortcut."
+                                        }
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Replace source") },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        onOpenSourceMigrationSearch(manga.title)
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             )
@@ -374,16 +484,183 @@ fun MangaDetailsScreen(
                     if (formattedDescription.text.isNotBlank()) {
                         EditorialCard(onClick = { descriptionExpanded = !descriptionExpanded }) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Description", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        if (descriptionExpanded) "Less" else "More",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                                 Text(
                                     text = formattedDescription,
                                     style = MaterialTheme.typography.bodySmall,
-                                    maxLines = if (descriptionExpanded) 25 else 3,
+                                    maxLines = if (descriptionExpanded) 30 else 4,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val totalChapters = chapters.size
+            val readChaptersCount = readIds.count { id -> chapters.any { it.chapterId == id } }
+            val currentChapterPos = remember(chapters, resumeChapter, readChaptersCount) {
+                if (totalChapters == 0) 0
+                else if (readChaptersCount > 0) readChaptersCount.coerceAtMost(totalChapters)
+                else if (resumeChapter != null) {
+                    val ordered = chapters.sortedWith(compareBy<AndroidChapterEntity> { it.number }.thenBy { it.chapterId })
+                    (ordered.indexOfFirst { it.chapterId == resumeChapter.chapterId } + 1).coerceAtLeast(1)
+                } else 0
+            }
+            val progressFraction = if (totalChapters > 0) {
+                (readChaptersCount.toFloat() / totalChapters.toFloat()).coerceIn(0f, 1f)
+            } else 0f
+            val progressPercent = (progressFraction * 100f).toInt()
+            val estTotalMinutes = remember(chapters) {
+                chapters.sumOf { ch -> if (ch.pageCount > 0) (ch.pageCount * 0.45).toInt().coerceAtLeast(1) else 2 }
+            }
+            val estTimeLabel = remember(estTotalMinutes) {
+                if (estTotalMinutes >= 60) "${estTotalMinutes / 60}h ${estTotalMinutes % 60}m"
+                else "${estTotalMinutes.coerceAtLeast(1)}m"
+            }
+            val sourceLocaleLabel = remember(manga.sourceName) {
+                val src = runCatching {
+                    mangaRepo.getFilteredSources(hideNsfw = false).firstOrNull {
+                        it.name.equals(manga.sourceName, ignoreCase = true) ||
+                            it.title.equals(manga.sourceName, ignoreCase = true)
+                    }
+                }.getOrNull()
+                val loc = src?.locale?.trim()?.lowercase().orEmpty()
+                when {
+                    loc.startsWith("en") -> "English"
+                    loc.startsWith("ja") -> "Japanese"
+                    loc.startsWith("ko") -> "Korean"
+                    loc.startsWith("zh") -> "Chinese"
+                    loc.startsWith("id") -> "Indonesian"
+                    loc.startsWith("es") -> "Spanish"
+                    loc.startsWith("fr") -> "French"
+                    loc.startsWith("ru") -> "Russian"
+                    loc.startsWith("pt") -> "Portuguese"
+                    loc.isNotBlank() -> java.util.Locale.forLanguageTag(loc).displayLanguage.ifBlank { loc.uppercase() }
+                    else -> "Unknown"
+                }
+            }
+
+            val tsukimiInfoCardBlock: @Composable () -> Unit = {
+                EditorialCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        @Composable
+                        fun infoRow(
+                            label: String,
+                            value: String,
+                            clickable: Boolean = false,
+                            onClick: () -> Unit = {}
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    if (descriptionExpanded) "Show less" else "Read synopsis...",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                                    label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.width(86.dp)
+                                )
+                                Text(
+                                    value,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (clickable) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (clickable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .let { m -> if (clickable) m.clickable(onClick = onClick) else m }
+                                )
+                            }
+                        }
+
+                        infoRow(
+                            label = "Source",
+                            value = manga.sourceName,
+                            clickable = manga.sourceName != "LOCAL_CBZ",
+                            onClick = { onOpenSourceCatalog(manga.sourceName) }
+                        )
+                        if (manga.authors.isNotEmpty()) {
+                            infoRow(
+                                label = "Author",
+                                value = manga.authors.joinToString(", "),
+                                clickable = true,
+                                onClick = { onOpenAuthorSearch(manga.authors.first()) }
+                            )
+                        }
+                        infoRow(label = "Translation", value = sourceLocaleLabel)
+                        infoRow(label = "State", value = manga.stateName?.takeIf { it.isNotBlank() } ?: "Unknown")
+                        infoRow(
+                            label = "Chapters",
+                            value = if (totalChapters > 0) "Chapter $currentChapterPos of $totalChapters ($estTimeLabel)" else "0 chapters"
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Progress",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.width(86.dp)
+                            )
+                            LinearProgressIndicator(
+                                progress = { progressFraction },
+                                modifier = Modifier.weight(1f).height(6.dp)
+                            )
+                            Text(
+                                "$progressPercent%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            val clickableTagsBlock: @Composable () -> Unit = {
+                if (manga.tags.isNotEmpty()) {
+                    val maxCollapsed = 10
+                    val visibleTags = if (tagsExpanded || manga.tags.size <= maxCollapsed) manga.tags else manga.tags.take(maxCollapsed)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            visibleTags.forEach { tag ->
+                                SuggestionChip(
+                                    onClick = { selectedTagForAction = tag },
+                                    label = { Text(tag, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                )
+                            }
+                            if (manga.tags.size > maxCollapsed) {
+                                FilterChip(
+                                    selected = tagsExpanded,
+                                    onClick = { tagsExpanded = !tagsExpanded },
+                                    label = {
+                                        Text(
+                                            if (tagsExpanded) "Less" else "+${manga.tags.size - maxCollapsed} more",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
                                 )
                             }
                         }
@@ -419,6 +696,8 @@ fun MangaDetailsScreen(
                             }
                         }
                         item { heroHeaderBlock() }
+
+            item { tsukimiInfoCardBlock() }
                         item { resumeRowBlock() }
                         item { synopsisBlock() }
                         if (manga.tags.isNotEmpty()) {
@@ -607,6 +886,8 @@ fun MangaDetailsScreen(
 
             item { heroHeaderBlock() }
 
+            item { tsukimiInfoCardBlock() }
+
             if (seriesConflict != null) {
                 item {
                     EditorialCard(modifier = Modifier.fillMaxWidth()) {
@@ -639,13 +920,7 @@ fun MangaDetailsScreen(
             }
 
             if (manga.tags.isNotEmpty()) {
-                item {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(manga.tags) { tag ->
-                            SuggestionChip(onClick = {}, label = { Text(tag) })
-                        }
-                    }
-                }
+                item { clickableTagsBlock() }
             }
 
             if (availableBranches.size > 1) {
@@ -865,6 +1140,125 @@ fun MangaDetailsScreen(
         }
             }
         }
+    }
+
+    selectedTagForAction?.let { chosenTag ->
+        AlertDialog(
+            onDismissRequest = { selectedTagForAction = null },
+            title = { Text("Explore \"$chosenTag\"") },
+            text = { Text("Where would you like to browse manga with this genre/tag?") },
+            confirmButton = {
+                Button(onClick = {
+                    selectedTagForAction = null
+                    onOpenTagCatalog(manga.sourceName, chosenTag)
+                }) {
+                    Text("On ${manga.sourceName}")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(onClick = {
+                        selectedTagForAction = null
+                        onOpenTagGlobalSearch(chosenTag)
+                    }) {
+                        Text("All Sources")
+                    }
+                    TextButton(onClick = { selectedTagForAction = null }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
+    }
+
+    if (showEditDialog) {
+        var editTitle by remember(manga.mangaId) { mutableStateOf(manga.title) }
+        var editAuthors by remember(manga.mangaId) { mutableStateOf(manga.authors.joinToString(", ")) }
+        var editState by remember(manga.mangaId) { mutableStateOf(manga.stateName.orEmpty()) }
+        var editTags by remember(manga.mangaId) { mutableStateOf(manga.tags.joinToString(", ")) }
+        AlertDialog(
+            onDismissRequest = { showEditDialog = false },
+            title = { Text("Edit Manga Details") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = editTitle,
+                        onValueChange = { editTitle = it },
+                        label = { Text("Title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editAuthors,
+                        onValueChange = { editAuthors = it },
+                        label = { Text("Authors (comma-separated)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editState,
+                        onValueChange = { editState = it },
+                        label = { Text("State (Ongoing / Finished)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editTags,
+                        onValueChange = { editTags = it },
+                        label = { Text("Genres / Tags (comma-separated)") },
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val saved = db.updateMangaMetadata(
+                        mangaId = manga.mangaId,
+                        title = editTitle,
+                        authors = editAuthors.split(","),
+                        stateName = editState,
+                        tags = editTags.split(",")
+                    )
+                    showEditDialog = false
+                    feedbackBanner = if (saved) "Manga details updated." else "Could not update manga details."
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showStatsDialog) {
+        val offlineCount = chapters.count { it.isLocallyAvailable }
+        val totalSizeBytes = chapters.filter { it.isLocallyAvailable }.sumOf { it.fileSizeBytes }
+        val readCount = readIds.count { id -> chapters.any { it.chapterId == id } }
+        val pct = if (chapters.isNotEmpty()) (readCount * 100) / chapters.size else 0
+        val estMins = chapters.sumOf { ch -> if (ch.pageCount > 0) (ch.pageCount * 0.45).toInt().coerceAtLeast(1) else 2 }
+        val estLabel = if (estMins >= 60) "${estMins / 60}h ${estMins % 60}m" else "${estMins.coerceAtLeast(1)}m"
+        AlertDialog(
+            onDismissRequest = { showStatsDialog = false },
+            title = { Text("Reading Statistics") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Source: ${manga.sourceName}", style = MaterialTheme.typography.bodySmall)
+                    Text("Chapters read: $readCount / ${chapters.size} ($pct%)", style = MaterialTheme.typography.bodySmall)
+                    Text("Downloaded chapters: $offlineCount (${FormatUtils.formatSizeBytes(totalSizeBytes)})", style = MaterialTheme.typography.bodySmall)
+                    Text("Estimated reading time: $estLabel", style = MaterialTheme.typography.bodySmall)
+                    Text("Current page: ${(resumePageIndex + 1)}", style = MaterialTheme.typography.bodySmall)
+                    if (hist != null && hist.updatedAt > 0L) {
+                        Text("Last read: ${FormatUtils.formatTimestamp(hist.updatedAt)}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (manga.rating > 0f) {
+                        Text("Rating: ★ ${"%.1f".format(manga.rating * 5f)} / 5.0", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showStatsDialog = false }) { Text("Close") }
+            }
+        )
     }
 
     pendingBatchConfirmChapters?.let { batch ->

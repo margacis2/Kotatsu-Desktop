@@ -445,6 +445,7 @@ fun KotatsuApp(
                         errorMessage = err.message ?: "PC AI colorization failed"
                     )
                 }
+                val outputBytes = res.outputFile.readBytes()
                 registerArtifact(
                     mangaId = req.mangaId,
                     chapterId = req.chapterId,
@@ -457,7 +458,8 @@ fun KotatsuApp(
                     },
                     targetLang = s.translationTargetLanguage,
                     modelId = requestedModel,
-                    file = res.outputFile
+                    file = res.outputFile,
+                    preReadBytes = outputBytes
                 )
                 return@withLock PcColorizePageResponse(
                     success = true,
@@ -466,7 +468,7 @@ fun KotatsuApp(
                     processingMs = res.diagnostics.inferenceMs,
                     imageWidth = res.diagnostics.originalWidth,
                     imageHeight = res.diagnostics.originalHeight,
-                    colorizedImageBase64 = Base64.getEncoder().encodeToString(res.outputFile.readBytes())
+                    colorizedImageBase64 = Base64.getEncoder().encodeToString(outputBytes)
                 )
             }
 
@@ -496,6 +498,8 @@ fun KotatsuApp(
                 ImageSecurityValidator.validateImageBytes(imgBytes)
                 val key = "pc_${req.mangaId}_${req.chapterId}_${req.pageIndex}_${req.pageSha256.take(12)}"
                 val tr = translationService.translatePageBytes(key, imgBytes, cfg).getOrThrow()
+                val trBytes = tr.translatedFile.readBytes()
+                val inpBytes = tr.inpaintedFile?.takeIf(File::exists)?.readBytes()
                 registerArtifact(
                     mangaId = req.mangaId,
                     chapterId = req.chapterId,
@@ -504,7 +508,9 @@ fun KotatsuApp(
                     variant = com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
                     targetLang = cfg.targetLanguage,
                     modelId = tr.meta.translationProviderId,
-                    file = tr.translatedFile
+                    file = tr.translatedFile,
+                    preReadBytes = trBytes,
+                    extraProtectedFiles = listOfNotNull(tr.inpaintedFile).toSet()
                 )
                 return@withLock PcTranslatePageResponse(
                     success = true,
@@ -526,8 +532,8 @@ fun KotatsuApp(
                             confidence = r.ocrConfidence
                         )
                     },
-                    translatedImageBase64 = Base64.getEncoder().encodeToString(tr.translatedFile.readBytes()),
-                    inpaintedImageBase64 = tr.inpaintedFile?.takeIf(File::exists)?.let { Base64.getEncoder().encodeToString(it.readBytes()) },
+                    translatedImageBase64 = Base64.getEncoder().encodeToString(trBytes),
+                    inpaintedImageBase64 = inpBytes?.let { Base64.getEncoder().encodeToString(it) },
                     inpaintingApplied = tr.meta.inpaintingApplied,
                     providerName = tr.meta.translationProviderId,
                     processingMs = tr.meta.processingMs,
@@ -545,10 +551,13 @@ fun KotatsuApp(
                 variant: com.kishore.kotatsu.companion.core.ProcessedArtifactVariant,
                 targetLang: String,
                 modelId: String,
-                file: File
+                file: File,
+                preReadBytes: ByteArray? = null,
+                extraProtectedFiles: Set<File> = emptySet()
             ) {
-                if (!file.exists() || file.length() <= 128L) return
-                val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
+                val bytes = preReadBytes?.takeIf { it.size > 128 }
+                    ?: file.takeIf { it.exists() && it.length() > 128L }?.let { runCatching { it.readBytes() }.getOrNull() }
+                    ?: return
                 val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
                 val seriesKey = "manga_$mangaId"
                 val id = com.kishore.kotatsu.companion.core.ProcessedArtifactSyncPlanner.buildStableArtifactId(
@@ -575,7 +584,10 @@ fun KotatsuApp(
                     sourceDeviceId = userStore.ensureCompanionDeviceIdentity().first
                 )
                 artifactFilesById[id] = desc to file
-                userStore.enforceAiCacheSizeLimit(userStore.getSettings().aiCacheMaxSizeMb)
+                userStore.enforceAiCacheSizeLimit(
+                    maxSizeMb = userStore.getSettings().aiCacheMaxSizeMb,
+                    protectedFiles = extraProtectedFiles + file
+                )
             }
 
             override fun listProcessedArtifacts(chapterIdFilter: Long?): List<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto> =

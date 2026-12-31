@@ -14,7 +14,9 @@ import com.kishore.kotatsu.companion.core.CompanionCbzArchive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -50,12 +52,18 @@ class ReaderPageSource private constructor(
     private val pageCacheDir = File(context.cacheDir, "reader_pages/${chapter.chapterId}").apply { mkdirs() }
     private val fetchLocks = ConcurrentHashMap<Int, Mutex>()
     private val pageHashes = ConcurrentHashMap<Int, String>()
+    private val verifiedImageFiles = ConcurrentHashMap<String, Long>()
+    private val activePrefetchJobs = ConcurrentHashMap<Int, Job>()
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val zipMutex = Any()
 
+    @Volatile
+    private var lastPlanAtMs: Long = 0L
+    @Volatile
+    private var cachedPlan: com.kishore.kotatsu.companion.core.AdaptiveExecutionPlan? = null
+
     private val memoryCache: LruCache<String, Bitmap> = run {
-        val caps = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.inspect(context)
-        val plan = com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(caps)
+        val plan = adaptiveDecodePlan()
         val capKb = (plan.imageMemoryCacheMb * 1024).coerceIn(12 * 1024, 96 * 1024)
         object : LruCache<String, Bitmap>(capKb) {
             override fun sizeOf(key: String, value: Bitmap): Int =
@@ -64,8 +72,15 @@ class ReaderPageSource private constructor(
     }
 
     private fun adaptiveDecodePlan(): com.kishore.kotatsu.companion.core.AdaptiveExecutionPlan {
+        val now = System.currentTimeMillis()
+        cachedPlan?.let { existing ->
+            if (now - lastPlanAtMs < 2000L) return existing
+        }
         val caps = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.inspect(context)
-        return com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(caps)
+        return com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(caps).also {
+            cachedPlan = it
+            lastPlanAtMs = now
+        }
     }
 
     fun pageStableKey(pageIndex: Int): String =
@@ -185,7 +200,13 @@ class ReaderPageSource private constructor(
     ): Bitmap? {
         if (pageIndex !in 0 until pageCount) return null
         val effectiveMaxDim = minOf(maxDimension.coerceAtLeast(720), adaptiveDecodePlan().maxImageDecodeLongSidePx)
-        val colorFile = colorizedOverrideFile?.takeIf { isCompleteCachedImage(it) }
+        // Main-thread safe signature check: avoid RandomAccessFile disk reads during Compose measure/composition
+        val colorFile = colorizedOverrideFile?.takeIf { f ->
+            val len = f.length()
+            len > 256L && (verifiedImageFiles[f.absolutePath] == len || isCompleteCachedImage(f).also { ok ->
+                if (ok) verifiedImageFiles[f.absolutePath] = len
+            })
+        }
         val colorTag = if (colorFile != null) "${colorFile.name}:${colorFile.lastModified()}:${colorFile.length()}" else "orig"
         val cacheKey = "${pageStableKey(pageIndex)}|color=$colorTag|crop=$cropBorders|max=$effectiveMaxDim"
         return memoryCache.get(cacheKey)?.takeIf { !it.isRecycled }
@@ -279,13 +300,33 @@ class ReaderPageSource private constructor(
     }
 
     fun prefetchAround(centerIndex: Int, count: Int) {
-        if (zipFile != null) return
         val safeCount = count.coerceIn(1, 5)
+        val minKeep = (centerIndex - 1).coerceAtLeast(0)
+        val maxKeep = (centerIndex + safeCount).coerceAtMost((pageCount - 1).coerceAtLeast(0))
+
+        // Cancel stale out-of-window prefetches so rapid chapter flings don't waste bandwidth/CPU
+        val iter = activePrefetchJobs.entries.iterator()
+        while (iter.hasNext()) {
+            val (idx, job) = iter.next()
+            if (idx !in minKeep..maxKeep || !job.isActive) {
+                if (idx !in minKeep..maxKeep) job.cancel()
+                iter.remove()
+            }
+        }
+
         for (delta in 1..safeCount) {
             val target = centerIndex + delta
-            if (target in 0 until pageCount) {
-                prefetchScope.launch {
-                    runCatching { loadPageBytes(target) }
+            if (target !in 0 until pageCount) continue
+            if (activePrefetchJobs[target]?.isActive == true) continue
+            activePrefetchJobs[target] = prefetchScope.launch {
+                runCatching {
+                    if (zipFile == null) {
+                        loadPageBytes(target)
+                    }
+                    // Pre-decode immediate next page into LruCache so page turns don't stall on BitmapFactory
+                    if (delta == 1) {
+                        loadPageBitmap(target, colorizedOverrideFile = null, cropBorders = false, maxDimension = 2048)
+                    }
                 }
             }
         }
@@ -347,6 +388,8 @@ class ReaderPageSource private constructor(
     }
 
     override fun close() {
+        prefetchScope.cancel()
+        activePrefetchJobs.clear()
         memoryCache.evictAll()
         synchronized(zipMutex) {
             runCatching { zipFile?.close() }

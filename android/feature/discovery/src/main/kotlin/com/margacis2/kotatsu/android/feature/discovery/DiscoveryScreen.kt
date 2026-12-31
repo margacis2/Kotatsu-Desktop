@@ -59,6 +59,19 @@ private enum class SourceQuickCategory(val label: String) {
     ENABLED("Enabled")
 }
 
+private data class CachedCatalogPage(
+    val items: List<Manga>,
+    val endReached: Boolean,
+    val filterOptions: MangaListFilterOptions,
+    val savedAtMs: Long
+)
+
+private object DiscoveryMemoryCache {
+    val catalogByKey = java.util.concurrent.ConcurrentHashMap<String, CachedCatalogPage>()
+    const val TTL_MS = 15L * 60L * 1000L
+    @Volatile var lastSelectedSourceName: String? = null
+}
+
 @OptIn(ExperimentalMaterial3Api::class, DirectParsersAccess::class, InternalParsersApi::class)
 @Composable
 fun DiscoveryScreen(
@@ -66,9 +79,13 @@ fun DiscoveryScreen(
     mangaRepo: AndroidMangaRepository,
     initialTab: Int = 0,
     tabSelectionNonce: Int = 0,
+    initialSourceName: String? = null,
+    initialTagFilter: String? = null,
+    sourceNavNonce: Int = 0,
     onOpenMangaDetails: (AndroidMangaEntity) -> Unit,
     onOpenGlobalSearch: () -> Unit,
-    onOpenDownloads: (() -> Unit)? = null
+    onOpenDownloads: (() -> Unit)? = null,
+    onRequestNsfwAccess: ((() -> Unit) -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val settings by db.settings.collectAsState()
@@ -99,34 +116,93 @@ fun DiscoveryScreen(
     var selectedSource by remember {
         mutableStateOf(
             runCatching {
-                enabledCatalogSources.firstOrNull { it.name == settings.recentSourceNames.firstOrNull() }
+                val cachedName = DiscoveryMemoryCache.lastSelectedSourceName
+                enabledCatalogSources.firstOrNull { it.name == cachedName }
+                    ?: allCatalogSources.firstOrNull { it.name == cachedName }
+                    ?: enabledCatalogSources.firstOrNull { it.name == settings.recentSourceNames.firstOrNull() }
                     ?: enabledCatalogSources.firstOrNull()
                     ?: allCatalogSources.firstOrNull()
                     ?: mangaRepo.getDefaultBrowseSource()
             }.getOrElse { MangaParserSource.MANGATOWN }
         )
     }
-    // Keep selectedSource valid whenever language/disabled filters change
-    LaunchedEffect(enabledCatalogSources, allCatalogSources) {
-        if (allCatalogSources.isNotEmpty() && selectedSource !in enabledCatalogSources && selectedSource !in allCatalogSources) {
+    LaunchedEffect(selectedSource) {
+        DiscoveryMemoryCache.lastSelectedSourceName = selectedSource.name
+    }
+    // Keep selectedSource valid whenever language/disabled filters change (unless explicitly navigated via See more)
+    LaunchedEffect(enabledCatalogSources, allCatalogSources, sourceNavNonce) {
+        if (sourceNavNonce == 0 && allCatalogSources.isNotEmpty() && selectedSource !in enabledCatalogSources && selectedSource !in allCatalogSources) {
             selectedSource = enabledCatalogSources.firstOrNull() ?: allCatalogSources.first()
         }
     }
+
     var sortOrders by remember(selectedSource) {
         mutableStateOf(
             runCatching { mangaRepo.getAvailableSortOrders(selectedSource) }
-                .getOrElse { listOf(SortOrder.POPULARITY, SortOrder.UPDATED) }
+                .getOrElse { listOf(SortOrder.NEWEST, SortOrder.UPDATED, SortOrder.POPULARITY) }
         )
     }
-    var selectedSort by remember(selectedSource) {
+    var selectedSort by remember(selectedSource, settings.defaultCatalogSortName) {
+        val pref = mangaRepo.resolvePreferredSortOrder(settings.defaultCatalogSortName)
+        val fallback = when (pref) {
+            SortOrder.NEWEST -> sortOrders.firstOrNull { it == SortOrder.UPDATED }
+            SortOrder.UPDATED -> sortOrders.firstOrNull { it == SortOrder.NEWEST }
+            else -> null
+        }
         mutableStateOf(
-            sortOrders.firstOrNull { it == SortOrder.POPULARITY }
+            sortOrders.firstOrNull { it == pref }
+                ?: fallback
                 ?: sortOrders.firstOrNull()
-                ?: SortOrder.POPULARITY
+                ?: pref
         )
     }
     var filterOptions by remember(selectedSource) { mutableStateOf(MangaListFilterOptions()) }
     var selectedTags by remember(selectedSource) { mutableStateOf<Set<MangaTag>>(emptySet()) }
+    var pendingSourceTagNav by remember { mutableStateOf<Pair<MangaParserSource, String?>?>(null) }
+
+    LaunchedEffect(sourceNavNonce, initialSourceName, initialTagFilter) {
+        if (sourceNavNonce > 0 && !initialSourceName.isNullOrBlank()) {
+            val target = allCatalogSources.firstOrNull {
+                it.name.equals(initialSourceName, ignoreCase = true) ||
+                    it.title.equals(initialSourceName, ignoreCase = true)
+            } ?: runCatching {
+                mangaRepo.getFilteredSources(hideNsfw = false).firstOrNull {
+                    it.name.equals(initialSourceName, ignoreCase = true) ||
+                        it.title.equals(initialSourceName, ignoreCase = true)
+                }
+            }.getOrNull()
+            if (target != null) {
+                pendingSourceTagNav = target to initialTagFilter?.trim()?.takeIf { it.isNotBlank() }
+                selectedSource = target
+                browseTab = 0
+            }
+        }
+    }
+
+    LaunchedEffect(selectedSource, pendingSourceTagNav) {
+        val pending = pendingSourceTagNav ?: return@LaunchedEffect
+        if (selectedSource == pending.first) {
+            val tagText = pending.second
+            if (tagText != null) {
+                val matched = runCatching { mangaRepo.getFilterOptions(selectedSource) }.getOrNull()
+                    ?.getOrNull()
+                    ?.availableTags
+                    ?.firstOrNull {
+                        it.title.equals(tagText, ignoreCase = true) ||
+                            it.key.equals(tagText, ignoreCase = true) ||
+                            it.title.contains(tagText, ignoreCase = true)
+                    }
+                selectedTags = if (matched != null) {
+                    setOf(matched)
+                } else {
+                    setOf(MangaTag(title = tagText, key = tagText.lowercase().replace(' ', '_'), source = selectedSource))
+                }
+            } else {
+                selectedTags = emptySet()
+            }
+            pendingSourceTagNav = null
+        }
+    }
     var items by remember { mutableStateOf<List<Manga>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -162,11 +238,29 @@ fun DiscoveryScreen(
         isLoading = false
     }
 
-    fun loadPage(offset: Int, append: Boolean) {
+    fun catalogCacheKey(src: MangaParserSource, sort: SortOrder, tags: Set<MangaTag>): String {
+        val tagKey = tags.map { it.key.ifBlank { it.title } }.sorted().joinToString(",")
+        return "${src.name}|${sort.name}|$tagKey|${settings.hideNsfw}"
+    }
+
+    fun loadPage(offset: Int, append: Boolean, forceRefresh: Boolean = false) {
         activeLoadJob?.cancel()
         val src = selectedSource
         val sort = selectedSort
         val tagsSnapshot = selectedTags.toSet()
+        val cacheKey = catalogCacheKey(src, sort, tagsSnapshot)
+        if (!append && !forceRefresh) {
+            val cached = DiscoveryMemoryCache.catalogByKey[cacheKey]
+            if (cached != null && cached.items.isNotEmpty() && (System.currentTimeMillis() - cached.savedAtMs) < DiscoveryMemoryCache.TTL_MS) {
+                items = cached.items
+                endReached = cached.endReached
+                if (cached.filterOptions.availableTags.isNotEmpty()) filterOptions = cached.filterOptions
+                errorMsg = null
+                paginationError = null
+                isLoading = false
+                return
+            }
+        }
         activeLoadJob = scope.launch {
             isLoading = true
             if (append) paginationError = null else {
@@ -191,9 +285,22 @@ fun DiscoveryScreen(
                 } else {
                     if (append && res.items.isEmpty()) {
                         endReached = true
+                        DiscoveryMemoryCache.catalogByKey[cacheKey] = CachedCatalogPage(
+                            items = items,
+                            endReached = true,
+                            filterOptions = filterOptions,
+                            savedAtMs = System.currentTimeMillis()
+                        )
                     } else {
                         val combined = if (append) items + res.items else res.items
-                        items = combined.distinctBy { it.id }
+                        val distinct = combined.distinctBy { it.id }
+                        items = distinct
+                        DiscoveryMemoryCache.catalogByKey[cacheKey] = CachedCatalogPage(
+                            items = distinct,
+                            endReached = endReached,
+                            filterOptions = filterOptions,
+                            savedAtMs = System.currentTimeMillis()
+                        )
                     }
                 }
             } catch (t: Throwable) {
@@ -214,11 +321,25 @@ fun DiscoveryScreen(
     LaunchedEffect(selectedSource, selectedSort, selectedTags, browseTab) {
         if (browseTab == 0) {
             val src = selectedSource
+            val cacheKey = catalogCacheKey(src, selectedSort, selectedTags)
+            val cached = DiscoveryMemoryCache.catalogByKey[cacheKey]
+            if (cached != null && cached.items.isNotEmpty() && (System.currentTimeMillis() - cached.savedAtMs) < DiscoveryMemoryCache.TTL_MS) {
+                items = cached.items
+                endReached = cached.endReached
+                if (cached.filterOptions.availableTags.isNotEmpty()) filterOptions = cached.filterOptions
+                errorMsg = null
+                isLoading = false
+                return@LaunchedEffect
+            }
             val orders = runCatching { mangaRepo.getAvailableSortOrdersSafe(src) }
-                .getOrElse { listOf(SortOrder.POPULARITY, SortOrder.UPDATED) }
+                .getOrElse { listOf(SortOrder.NEWEST, SortOrder.UPDATED, SortOrder.POPULARITY) }
             sortOrders = orders
             if (selectedSort !in orders && orders.isNotEmpty()) {
-                selectedSort = orders.firstOrNull { it == SortOrder.POPULARITY } ?: orders.first()
+                val pref = mangaRepo.resolvePreferredSortOrder(settings.defaultCatalogSortName)
+                selectedSort = orders.firstOrNull { it == pref }
+                    ?: orders.firstOrNull { it == SortOrder.NEWEST }
+                    ?: orders.firstOrNull { it == SortOrder.UPDATED }
+                    ?: orders.first()
             }
             loadPage(offset = 0, append = false)
             mangaRepo.getFilterOptions(src)
@@ -227,7 +348,11 @@ fun DiscoveryScreen(
                         .filter { it.title.isNotBlank() || it.key.isNotBlank() }
                         .distinctBy { "${it.key}|${it.title}" }
                         .toSet()
-                    filterOptions = opts.copy(availableTags = safeTags)
+                    val cleaned = opts.copy(availableTags = safeTags)
+                    filterOptions = cleaned
+                    DiscoveryMemoryCache.catalogByKey[cacheKey]?.let { cur ->
+                        DiscoveryMemoryCache.catalogByKey[cacheKey] = cur.copy(filterOptions = cleaned)
+                    }
                 }
                 .onFailure {
                     filterOptions = MangaListFilterOptions()
@@ -246,7 +371,6 @@ fun DiscoveryScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .statusBarsPadding()
                             .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -288,8 +412,15 @@ fun DiscoveryScreen(
                             Text(if (selectedLangs.isEmpty()) "Lang: All" else "Lang (${selectedLangs.size})", maxLines = 1)
                         }
                         if (browseTab == 0) {
+                            IconButton(onClick = { loadPage(offset = 0, append = false, forceRefresh = true) }, modifier = Modifier.size(36.dp)) {
+                                Icon(AppIcons.Refresh, contentDescription = "Refresh Catalog")
+                            }
                             IconButton(onClick = { showFilterSheet = true }, modifier = Modifier.size(36.dp)) {
                                 Icon(AppIcons.Filter, contentDescription = "Genres & Tags")
+                            }
+                        } else if (browseTab == 2) {
+                            IconButton(onClick = { mangaRepo.clearDiscoverCache() }, modifier = Modifier.size(36.dp)) {
+                                Icon(AppIcons.Refresh, contentDescription = "Refresh Discover")
                             }
                         }
                         IconButton(onClick = onOpenGlobalSearch, modifier = Modifier.size(36.dp)) {
@@ -304,6 +435,7 @@ fun DiscoveryScreen(
                 }
             } else {
                 TopAppBar(
+                    windowInsets = WindowInsets(0, 0, 0, 0),
                     title = {
                         Column {
                             Text(
@@ -349,8 +481,15 @@ fun DiscoveryScreen(
                             )
                         }
                         if (browseTab == 0) {
+                            IconButton(onClick = { loadPage(offset = 0, append = false, forceRefresh = true) }) {
+                                Icon(AppIcons.Refresh, contentDescription = "Refresh Catalog")
+                            }
                             IconButton(onClick = { showFilterSheet = true }) {
                                 Icon(AppIcons.Filter, contentDescription = "Genres & Tags")
+                            }
+                        } else if (browseTab == 2) {
+                            IconButton(onClick = { mangaRepo.clearDiscoverCache() }) {
+                                Icon(AppIcons.Refresh, contentDescription = "Refresh Discover")
                             }
                         }
                         IconButton(onClick = onOpenGlobalSearch) {
@@ -566,6 +705,7 @@ fun DiscoveryScreen(
                                                 remoteCoverUrl = m.largeCoverUrl ?: m.coverUrl,
                                                 title = m.title,
                                                 refererUrl = m.publicUrl,
+                                                blurNsfw = settings.blurNsfwThumbnails && (mangaRepo.isNsfwSource(selectedSource) || mangaRepo.isNsfwManga(m)),
                                                 modifier = Modifier.fillMaxWidth().height(if (isTablet) 196.dp else if (isLandscape) 150.dp else 168.dp)
                                             )
                                         }
@@ -754,6 +894,7 @@ fun DiscoveryScreen(
                                                         remoteCoverUrl = m.largeCoverUrl ?: m.coverUrl,
                                                         title = m.title,
                                                         refererUrl = m.publicUrl,
+                                                        blurNsfw = settings.blurNsfwThumbnails && (mangaRepo.isNsfwSource(shelf.source) || mangaRepo.isNsfwManga(m)),
                                                         modifier = Modifier
                                                             .fillMaxWidth()
                                                             .height(if (isTablet) 186.dp else if (isLandscape) 142.dp else 156.dp)
@@ -1124,9 +1265,13 @@ fun DiscoveryScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    db.updateSettings(settings.copy(hideNsfw = false))
-                    quickCat = SourceQuickCategory.NSFW
                     showNsfwUnlockDialog = false
+                    val unlockAction = {
+                        db.updateSettings(db.settings.value.copy(hideNsfw = false))
+                        quickCat = SourceQuickCategory.NSFW
+                    }
+                    if (onRequestNsfwAccess != null) onRequestNsfwAccess(unlockAction)
+                    else unlockAction()
                 }) { Text("Show NSFW Sources") }
             },
             dismissButton = {

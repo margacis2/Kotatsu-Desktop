@@ -36,7 +36,7 @@ object DesktopOnlineApiTranslator {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
+    private val client: OkHttpClient = com.kishore.kotatsu.NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)

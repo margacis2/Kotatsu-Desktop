@@ -209,7 +209,7 @@ class AndroidColorizationManager(
     private val db: KotatsuAndroidDatabase
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient = AndroidNetworkStack.sharedPoolClient.newBuilder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -221,7 +221,11 @@ class AndroidColorizationManager(
     private val cacheDir = File(db.appFilesDir, "colorization/cache").apply { mkdirs() }
     private val pcSyncedCacheDir = File(cacheDir, "pc_synced").apply { mkdirs() }
     private val companionApi by lazy {
-        CompanionApiClient(context.applicationContext, db, AndroidNetworkStack(context.applicationContext, db))
+        CompanionApiClient.getInstance(
+            context.applicationContext,
+            db,
+            AndroidNetworkStack.getInstance(context.applicationContext, db)
+        )
     }
 
     interface ChapterPageAccessor : java.io.Closeable {
@@ -254,15 +258,34 @@ class AndroidColorizationManager(
     @Volatile
     private var ortSession: OrtSession? = null
     @Volatile
+    private var auxSessionKey: String = ""
+    @Volatile
+    private var auxSession: OrtSession? = null
+    @Volatile
+    private var cachedRefTokens: Pair<String, QuadTensor>? = null
+    @Volatile
+    private var cachedOrtProviders: List<String>? = null
+    @Volatile
     private var activeProviderLabel: String = "CPU"
 
     val availableModels: List<SharedModelSpec> = SharedColorizationCatalog.models
 
     private val _modelStates = MutableStateFlow<Map<String, AndroidModelDownloadState>>(
-        availableModels.associate { spec ->
+        availableModels.associate { it.id to AndroidModelDownloadState.NotInstalled }
+    )
+    val modelStates: StateFlow<Map<String, AndroidModelDownloadState>> = _modelStates.asStateFlow()
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            refreshModelStatesFromDisk()
+        }
+    }
+
+    fun refreshModelStatesFromDisk() {
+        _modelStates.value = availableModels.associate { spec ->
             val ready = isSpecReadyOnDisk(spec)
-            val dlSoFar = computeDownloadedOrPartialBytes(spec)
-            val hasPart = spec.allFiles().any { c ->
+            val dlSoFar = if (ready) spec.expectedSizeBytes else computeDownloadedOrPartialBytes(spec)
+            val hasPart = !ready && spec.allFiles().any { c ->
                 val p = componentPartFile(spec, c)
                 p.exists() && p.length() > 0L
             }
@@ -273,8 +296,7 @@ class AndroidColorizationManager(
             }
             spec.id to st
         }
-    )
-    val modelStates: StateFlow<Map<String, AndroidModelDownloadState>> = _modelStates.asStateFlow()
+    }
 
     private val _chapterProgress = MutableStateFlow<Map<Long, AndroidChapterColorProgress>>(emptyMap())
     val chapterProgress: StateFlow<Map<Long, AndroidChapterColorProgress>> = _chapterProgress.asStateFlow()
@@ -358,9 +380,12 @@ class AndroidColorizationManager(
         _chapterProgress.value = _chapterProgress.value.toMutableMap().apply { put(chapterId, progress) }
     }
 
-    fun availableOrtProviderNames(): List<String> = runCatching {
-        OrtEnvironment.getAvailableProviders().map { it.name }
-    }.getOrDefault(emptyList())
+    fun availableOrtProviderNames(): List<String> {
+        cachedOrtProviders?.let { return it }
+        return runCatching {
+            OrtEnvironment.getAvailableProviders().map { it.name }.also { cachedOrtProviders = it }
+        }.getOrDefault(emptyList())
+    }
 
     fun inspectHardwareCapabilities(): UniversalHardwareCapabilities =
         AndroidHardwareDetector.inspect(context, availableOrtProviderNames())
@@ -412,9 +437,35 @@ class AndroidColorizationManager(
                 runCatching { ortSession?.close() }
                 ortSession = null
                 ortSessionKey = ""
+                runCatching { auxSession?.close() }
+                auxSession = null
+                auxSessionKey = ""
+                cachedRefTokens = null
             }
         } finally {
             if (acquired) inferenceMutex.unlock()
+        }
+    }
+
+    private fun getOrCreateAuxSession(env: OrtEnvironment, modelFile: File, threads: Int): OrtSession {
+        val key = "${modelFile.absolutePath}|${threads.coerceIn(1, 4)}"
+        val existing = auxSession
+        if (existing != null && auxSessionKey == key) return existing
+        runCatching { existing?.close() }
+        auxSession = null
+        auxSessionKey = ""
+        val opts = OrtSession.SessionOptions().apply {
+            setIntraOpNumThreads(threads.coerceIn(1, 4))
+            runCatching { setCPUArenaAllocator(false) }
+            runCatching { setMemoryPatternOptimization(false) }
+        }
+        return try {
+            env.createSession(modelFile.absolutePath, opts).also {
+                auxSession = it
+                auxSessionKey = key
+            }
+        } finally {
+            runCatching { opts.close() }
         }
     }
 
@@ -2624,30 +2675,20 @@ class AndroidColorizationManager(
             ) {
                 val samFile = File(modelDir(spec), "manga-light-v6-sam-encoder.onnx")
                 if (samFile.exists() && samFile.length() > 1024L) {
-                    val samOpts = OrtSession.SessionOptions().apply {
-                        setIntraOpNumThreads(threads.coerceIn(1, 4))
-                        runCatching { setCPUArenaAllocator(false) }
-                        runCatching { setMemoryPatternOptimization(false) }
-                    }
-                    try {
-                        val samRgb = ColorizationPixelCore.prepareMangaLightSamInput(origPixels, origW, origH)
-                        env.createSession(samFile.absolutePath, samOpts).use { samSess ->
-                            val rgbName = if (samSess.inputNames.contains("rgb_input")) "rgb_input" else samSess.inputNames.first()
-                            createTypedTensor(env, samSess, rgbName, samRgb, longArrayOf(1L, 3L, 1024L, 1024L), tensors).let { samIn ->
-                                samSess.run(mapOf(rgbName to samIn)).use { samRes ->
-                                    val s0 = (if (samSess.outputNames.contains("sam_level0")) samRes.get("sam_level0").get() else samRes.get(0)) as OnnxTensor
-                                    val s1 = (if (samSess.outputNames.contains("sam_level1")) samRes.get("sam_level1").get() else samRes.get(1)) as OnnxTensor
-                                    val f0 = extractFloatArray(s0)
-                                    val f1 = extractFloatArray(s1)
-                                    feed["sam_level0"] = createTypedTensor(env, session, "sam_level0", f0, s0.info.shape, tensors)
-                                    feed["sam_level1"] = createTypedTensor(env, session, "sam_level1", f1, s1.info.shape, tensors)
-                                }
-                            }
+                    val samRgb = ColorizationPixelCore.prepareMangaLightSamInput(origPixels, origW, origH)
+                    val samSess = getOrCreateAuxSession(env, samFile, threads)
+                    val rgbName = if (samSess.inputNames.contains("rgb_input")) "rgb_input" else samSess.inputNames.first()
+                    createTypedTensor(env, samSess, rgbName, samRgb, longArrayOf(1L, 3L, 1024L, 1024L), tensors).let { samIn ->
+                        samSess.run(mapOf(rgbName to samIn)).use { samRes ->
+                            val s0 = (if (samSess.outputNames.contains("sam_level0")) samRes.get("sam_level0").get() else samRes.get(0)) as OnnxTensor
+                            val s1 = (if (samSess.outputNames.contains("sam_level1")) samRes.get("sam_level1").get() else samRes.get(1)) as OnnxTensor
+                            val f0 = extractFloatArray(s0)
+                            val f1 = extractFloatArray(s1)
+                            feed["sam_level0"] = createTypedTensor(env, session, "sam_level0", f0, s0.info.shape, tensors)
+                            feed["sam_level1"] = createTypedTensor(env, session, "sam_level1", f1, s1.info.shape, tensors)
                         }
-                        activeProviderLabel = "$activeProviderLabel + SAM2.1"
-                    } finally {
-                        runCatching { samOpts.close() }
                     }
+                    activeProviderLabel = "$activeProviderLabel + SAM2.1"
                 }
             }
 
@@ -2689,6 +2730,8 @@ class AndroidColorizationManager(
         }?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.length() > 128L }
         val encFile = File(dir, "ref-encoder-fp16.onnx")
         if (coverFile != null && encFile.exists() && encFile.length() > 1024L) {
+            val cacheKey = "${coverFile.absolutePath}:${coverFile.lastModified()}:${coverFile.length()}:${encFile.absolutePath}"
+            cachedRefTokens?.takeIf { it.first == cacheKey }?.let { return it.second }
             val coverBmp = BitmapFactory.decodeFile(coverFile.absolutePath)
             if (coverBmp != null) {
                 try {
@@ -2699,32 +2742,26 @@ class AndroidColorizationManager(
                         ColorizationPixelCore.prepareColorUNetReferenceTensorFromArgb(pixels, coverBmp.width, coverBmp.height)
                     } else null
                     if (refTensor != null) {
-                        val encOpts = OrtSession.SessionOptions().apply {
-                            setIntraOpNumThreads(threads.coerceIn(1, 4))
-                            runCatching { setCPUArenaAllocator(false) }
-                        }
                         val encTrack = mutableListOf<OnnxTensor>()
                         try {
-                            env.createSession(encFile.absolutePath, encOpts).use { encSess ->
-                                val refInName = if (encSess.inputNames.contains("ref")) "ref" else encSess.inputNames.first()
-                                encSess.run(
-                                    mapOf(refInName to createTypedTensor(env, encSess, refInName, refTensor, longArrayOf(1L, 3L, 256L, 256L), encTrack))
-                                ).use { res ->
-                                    val tokT = (if (encSess.outputNames.contains("tokens")) res.get("tokens").get() else res.get(0)) as OnnxTensor
-                                    val brkT = (if (encSess.outputNames.contains("brake")) res.get("brake").get() else res.get(1)) as OnnxTensor
-                                    return QuadTensor(
-                                        tokens = extractFloatArray(tokT),
-                                        tokensShape = tokT.info.shape,
-                                        brake = extractFloatArray(brkT),
-                                        brakeShape = brkT.info.shape
-                                    )
-                                }
+                            val encSess = getOrCreateAuxSession(env, encFile, threads)
+                            val refInName = if (encSess.inputNames.contains("ref")) "ref" else encSess.inputNames.first()
+                            encSess.run(
+                                mapOf(refInName to createTypedTensor(env, encSess, refInName, refTensor, longArrayOf(1L, 3L, 256L, 256L), encTrack))
+                            ).use { res ->
+                                val tokT = (if (encSess.outputNames.contains("tokens")) res.get("tokens").get() else res.get(0)) as OnnxTensor
+                                val brkT = (if (encSess.outputNames.contains("brake")) res.get("brake").get() else res.get(1)) as OnnxTensor
+                                return QuadTensor(
+                                    tokens = extractFloatArray(tokT),
+                                    tokensShape = tokT.info.shape,
+                                    brake = extractFloatArray(brkT),
+                                    brakeShape = brkT.info.shape
+                                ).also { cachedRefTokens = cacheKey to it }
                             }
                         } catch (_: Throwable) {
                             // Fall through to null-tokens.bin cleanly if ref encoder cannot run
                         } finally {
                             encTrack.forEach { runCatching { it.close() } }
-                            runCatching { encOpts.close() }
                         }
                     }
                 } finally {

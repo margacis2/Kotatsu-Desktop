@@ -60,6 +60,11 @@ class DesktopTranslationService(
         val normExpected = expectedTargetLanguage.trim().lowercase().ifBlank { "en" }
         if (meta.targetLanguage.trim().lowercase().ifBlank { "en" } != normExpected) return null
         val inpainted = File(dir, "inpainted.png").takeIf { it.exists() && it.length() > 100L }
+        val now = System.currentTimeMillis()
+        runCatching {
+            transFile.setLastModified(now)
+            inpainted?.setLastModified(now)
+        }
         return DesktopTranslationResult(
             pageKey = pageKey,
             translatedFile = transFile,

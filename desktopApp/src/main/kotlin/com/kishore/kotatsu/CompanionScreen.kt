@@ -95,7 +95,7 @@ internal fun CompanionScreen(
     }
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.isRunning, state.pairingExpiresAt) {
-        while (state.isRunning) {
+        while (state.isRunning && state.pairingExpiresAt > System.currentTimeMillis()) {
             nowMs = System.currentTimeMillis()
             delay(1000L)
         }
@@ -257,6 +257,15 @@ internal fun CompanionScreen(
                             else if (remSec > 0L) "Expires in ${remSec / 60}m ${remSec % 60}s"
                             else "Expired — regenerate code"
                             Text(expText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (state.isRunning && state.certFingerprint.isNotBlank()) {
+                                val sasCode = com.kishore.kotatsu.companion.core.CompanionCrypto.formatShortVerificationCode(state.certFingerprint)
+                                Text(
+                                    "PC Security Code: $sasCode",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
 
                             Text(
                                 text = "LAN IPs: ${state.hostIps.joinToString(", ")} • Port ${state.port}",
@@ -955,7 +964,7 @@ private fun PcTranslationServerCard(
                 OutlinedTextField(
                     value = tokenDraft,
                     onValueChange = { tokenDraft = it },
-                    label = { Text("Bearer Token (optional)") },
+                    label = { Text("Bearer Token (recommended; required on LAN)") },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
@@ -963,6 +972,13 @@ private fun PcTranslationServerCard(
                 if (tokenDraft.isNotBlank()) {
                     TextButton(onClick = { onCopy(tokenDraft) }) { Text("Copy") }
                 }
+            }
+            if (appSettings.translationServerBindLan) {
+                Text(
+                    "Security notice: Legacy standalone :${portDraft.ifBlank { "8780" }} LAN mode uses unencrypted HTTP. Prefer paired Companion HTTPS (:8443) for phone-to-PC AI offload over Wi-Fi.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary
+                )
             }
 
             Text("Optional PC Translation Backend (Ollama / LM Studio / OpenAI-Compatible)", style = MaterialTheme.typography.labelMedium)
@@ -986,6 +1002,7 @@ private fun PcTranslationServerCard(
                 value = backendKeyDraft,
                 onValueChange = { backendKeyDraft = it },
                 label = { Text("Backend API Key (optional)") },
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )

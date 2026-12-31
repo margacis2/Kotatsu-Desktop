@@ -152,7 +152,7 @@ internal fun ReaderTranslationDialog(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Icon(Icons.Rounded.Translate, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Column {
-                            Text("AI Manga Translator (English)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("AI Manga Translator (${appSettings.translationTargetLanguage.uppercase()})", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                             Text(
                                 "Local ONNX detection, OCR, Marian MT & LaMa inpainting — or OpenAI-compatible / Ollama API",
                                 style = MaterialTheme.typography.bodySmall,
@@ -403,19 +403,28 @@ internal fun ReaderTranslationDialog(
                                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         listOf(
                                             "en" to "English",
+                                            "id" to "Indonesian",
                                             "es" to "Spanish",
-                                            "fr" to "French",
-                                            "de" to "German",
                                             "pt" to "Portuguese",
-                                            "id" to "Indonesian"
+                                            "fr" to "French",
+                                            "vi" to "Vietnamese",
+                                            "ar" to "Arabic",
+                                            "tr" to "Turkish",
+                                            "ru" to "Russian",
+                                            "th" to "Thai"
                                         ).forEach { (code, label) ->
                                             FilterChip(
                                                 selected = appSettings.translationTargetLanguage == code,
                                                 onClick = { onSettingsChanged(appSettings.copy(translationTargetLanguage = code)) },
-                                                label = { Text(label) }
+                                                label = { Text("$label ($code)") }
                                             )
                                         }
                                     }
+                                    Text(
+                                        com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog.targetLanguageCoverageSummary(appSettings.translationTargetLanguage),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
 
                                     cachedResult?.meta?.inpaintingFallbackNote?.let { note ->
                                         Surface(color = androidx.compose.ui.graphics.Color(0xFF2B261A), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {

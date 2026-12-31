@@ -53,7 +53,26 @@ fun DownloadsScreen(
     var selectedTaskIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
 
-    val storageStats = remember(downloadTasks, transfers) { downloadRepo.computeStorageStats() }
+    val completedCounts = remember(downloadTasks, transfers) {
+        downloadTasks.count { it.state == "COMPLETED" } + transfers.count { it.state == "COMPLETED" }
+    }
+    var storageStats by remember {
+        mutableStateOf(
+            com.margacis2.kotatsu.android.core.downloads.StorageStats(
+                downloadedBytes = 0L,
+                cacheBytes = 0L,
+                colorizationBytes = 0L,
+                aiModelsBytes = 0L,
+                freeDeviceBytes = 0L
+            )
+        )
+    }
+    LaunchedEffect(completedCounts, downloadTasks.size, transfers.size) {
+        kotlinx.coroutines.delay(250)
+        storageStats = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            downloadRepo.computeStorageStats()
+        }
+    }
 
     val filteredTasks = remember(downloadTasks, searchQuery, stateFilter) {
         val q = searchQuery.trim()

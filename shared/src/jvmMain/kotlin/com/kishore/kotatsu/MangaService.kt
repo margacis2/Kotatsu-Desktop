@@ -67,7 +67,7 @@ class MangaService internal constructor(
     @Volatile
     private var activeDns: Dns = Dns.SYSTEM
     private var preferredChapterLanguage: String = "en"
-    private val bootstrapClient = OkHttpClient.Builder().build()
+    private val bootstrapClient = NetworkConfig.sharedBaseClient.newBuilder().build()
 
     private val cloudflareDns = DnsOverHttps.Builder()
         .client(bootstrapClient)
@@ -102,16 +102,18 @@ class MangaService internal constructor(
     }
 
     // Inside MangaService class / object:
-    val httpClient: OkHttpClient = OkHttpClient.Builder()
+    val httpClient: OkHttpClient = NetworkConfig.sharedBaseClient.newBuilder()
         .cookieJar(cookieJar)
         .dns(NetworkConfig.smartDns)
         .proxySelector(NetworkConfig.dynamicProxySelector)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
         val original = chain.request()
-        com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUri(original.url.toUri(), allowPrivateLan = allowPrivateLanForTesting)
+        com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUriOrThrowIo(original.url.toUri(), allowPrivateLan = allowPrivateLanForTesting)
         fun buildWithClearance(req: Request): Request {
             val isMangaDex = req.url.host.contains("mangadex", ignoreCase = true)
             val builder = req.newBuilder()
@@ -150,25 +152,53 @@ class MangaService internal constructor(
             return builder.build()
         }
 
-        var response = chain.proceed(buildWithClearance(original))
-        if (response.isRedirect) {
-            val loc = response.header("Location")
-            if (!loc.isNullOrBlank()) {
-                val resolved = original.url.resolve(loc)
-                    ?: throw SecurityException("Blocked malformed redirect target.")
-                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUri(resolved.toUri(), allowPrivateLan = allowPrivateLanForTesting)
+        fun followValidatedRedirects(initialResp: Response): Response {
+            var resp = initialResp
+            var hops = 0
+            while (resp.isRedirect && hops < 8) {
+                val loc = resp.header("Location")?.trim()
+                if (loc.isNullOrBlank()) break
+                val prevReq = resp.request
+                val resolved = prevReq.url.resolve(loc) ?: run {
+                    resp.close()
+                    throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked malformed redirect target.")
+                }
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUriOrThrowIo(resolved.toUri(), allowPrivateLan = allowPrivateLanForTesting)
+                val code = resp.code
+                resp.close()
+                val nb = prevReq.newBuilder().url(resolved)
+                if (!resolved.host.equals(prevReq.url.host, ignoreCase = true)) {
+                    nb.removeHeader("Authorization")
+                    nb.removeHeader("Cookie")
+                    nb.removeHeader("Referer")
+                }
+                if (code != 307 && code != 308 && prevReq.method != "GET" && prevReq.method != "HEAD") {
+                    nb.method("GET", null)
+                    nb.removeHeader("Transfer-Encoding")
+                    nb.removeHeader("Content-Length")
+                    nb.removeHeader("Content-Type")
+                }
+                resp = chain.proceed(buildWithClearance(nb.build()))
+                hops++
             }
+            if (resp.isRedirect) {
+                resp.close()
+                throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked excessive HTTP redirects.")
+            }
+            return resp
         }
+
+        var response = followValidatedRedirects(chain.proceed(buildWithClearance(original)))
         val contentLen = response.header("Content-Length")?.trim()?.toLongOrNull()
         if (contentLen != null && contentLen > com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.MAX_REMOTE_RESPONSE_BYTES) {
             response.close()
-            throw SecurityException("Blocked oversized remote response ($contentLen bytes).")
+            throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked oversized remote response ($contentLen bytes).")
         }
         if (NetworkConfig.flareSolverrEnabled && FlareSolverrClient.isCloudflareChallenge(response)) {
             val solved = FlareSolverrClient.solveForUrl(original.url, NetworkConfig.flareSolverrUrl)
             if (solved.isSuccess) {
                 response.close()
-                response = chain.proceed(buildWithClearance(original))
+                response = followValidatedRedirects(chain.proceed(buildWithClearance(original)))
             }
         }
         response
@@ -178,7 +208,7 @@ class MangaService internal constructor(
             if (!allowPrivateLanForTesting && remoteAddr != null && NetworkConfig.activeProxy == Proxy.NO_PROXY &&
                 com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.isPrivateOrLocalAddress(remoteAddr)
             ) {
-                throw SecurityException("Blocked untrusted access to local/private IP address.")
+                throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked untrusted access to local/private IP address.")
             }
             chain.proceed(chain.request())
         }
@@ -223,11 +253,26 @@ class MangaService internal constructor(
         .cookieJar(cookieJar)
         .dns(NetworkConfig.smartDns)
         .proxySelector(NetworkConfig.dynamicProxySelector)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .addInterceptor { chain ->
+            val validatingChain = object : Interceptor.Chain by chain {
+                override fun proceed(request: Request): Response {
+                    com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUriOrThrowIo(
+                        request.url.toUri(),
+                        allowPrivateLan = allowPrivateLanForTesting
+                    )
+                    return chain.proceed(request)
+                }
+            }
             val original = chain.request()
+            com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUriOrThrowIo(
+                original.url.toUri(),
+                allowPrivateLan = allowPrivateLanForTesting
+            )
             val host = original.url.host.lowercase()
             val taggedSource = original.tag(MangaParserSource::class.java)
             val resolvedEntry = if (taggedSource != null) {
@@ -238,9 +283,10 @@ class MangaService internal constructor(
             }
 
             fun applyHeaders(req: Request, parser: MangaParser?, fallbackRef: String?): Request {
+                val h = req.url.host.lowercase()
                 val builder = req.newBuilder()
-                val clearedUa = NetworkConfig.getClearedUserAgent(req.url.host)
-                val clearedCookies = NetworkConfig.getClearedCookiesForHost(req.url.host)
+                val clearedUa = NetworkConfig.getClearedUserAgent(h)
+                val clearedCookies = NetworkConfig.getClearedCookiesForHost(h)
                 val cf = NetworkConfig.activeClearanceCookie
                 val parserHeaders = parser?.let { runCatching { it.getRequestHeaders() }.getOrNull() }
                 if (parserHeaders != null) {
@@ -260,7 +306,7 @@ class MangaService internal constructor(
                 }
                 if (interim.header("Referer") == null) {
                     val ref = fallbackRef?.takeIf { it.startsWith("http", ignoreCase = true) }
-                        ?: "${req.url.scheme}://$host/"
+                        ?: "${req.url.scheme}://$h/"
                     builder.header("Referer", ref)
                 }
                 val cookiePairs = mutableListOf<String>()
@@ -278,32 +324,87 @@ class MangaService internal constructor(
             }
 
             val parser = resolvedEntry?.first?.let { runCatching { getParser(it) }.getOrNull() }
-            val preparedReq = applyHeaders(original, parser, resolvedEntry?.second)
-
-            val wrappedChain = if (preparedReq !== original) {
-                object : Interceptor.Chain by chain {
-                    override fun request(): Request = preparedReq
-                    override fun proceed(request: Request): Response = chain.proceed(request)
+            fun executeImageOne(req: Request, hopChain: Interceptor.Chain): Response {
+                val preparedReq = applyHeaders(req, parser, resolvedEntry?.second)
+                val wrapped = if (preparedReq !== hopChain.request()) {
+                    object : Interceptor.Chain by hopChain {
+                        override fun request(): Request = preparedReq
+                    }
+                } else hopChain
+                return if (parser != null) {
+                    runCatching { parser.intercept(wrapped) }
+                        .getOrElse { ex ->
+                            if (ex is SecurityException || ex is com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException) throw ex
+                            hopChain.proceed(preparedReq)
+                        }
+                } else {
+                    hopChain.proceed(preparedReq)
                 }
-            } else {
-                chain
             }
 
-            var response = if (parser != null) {
-                runCatching { parser.intercept(wrappedChain) }
-                    .getOrElse { chain.proceed(preparedReq) }
-            } else {
-                chain.proceed(preparedReq)
+            fun followImageRedirects(initialResp: Response): Response {
+                var resp = initialResp
+                var hops = 0
+                while (resp.isRedirect && hops < 8) {
+                    val loc = resp.header("Location")?.trim()
+                    if (loc.isNullOrBlank()) break
+                    val prevReq = resp.request
+                    val resolved = prevReq.url.resolve(loc) ?: run {
+                        resp.close()
+                        throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked malformed image redirect target.")
+                    }
+                    com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUriOrThrowIo(
+                        resolved.toUri(),
+                        allowPrivateLan = allowPrivateLanForTesting
+                    )
+                    val code = resp.code
+                    resp.close()
+                    val nb = prevReq.newBuilder().url(resolved)
+                    if (!resolved.host.equals(prevReq.url.host, ignoreCase = true)) {
+                        nb.removeHeader("Authorization")
+                        nb.removeHeader("Cookie")
+                        nb.removeHeader("Referer")
+                    }
+                    if (code != 307 && code != 308 && prevReq.method != "GET" && prevReq.method != "HEAD") {
+                        nb.method("GET", null)
+                    }
+                    val nextReq = nb.build()
+                    val hopChain = object : Interceptor.Chain by validatingChain {
+                        override fun request(): Request = nextReq
+                    }
+                    resp = executeImageOne(nextReq, hopChain)
+                    hops++
+                }
+                if (resp.isRedirect) {
+                    resp.close()
+                    throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked excessive image HTTP redirects.")
+                }
+                return resp
             }
 
+            var response = followImageRedirects(executeImageOne(original, validatingChain))
+            val imgLen = response.header("Content-Length")?.trim()?.toLongOrNull()
+            if (imgLen != null && imgLen > com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.MAX_REMOTE_RESPONSE_BYTES) {
+                response.close()
+                throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked oversized remote image response ($imgLen bytes).")
+            }
             if (NetworkConfig.flareSolverrEnabled && FlareSolverrClient.isCloudflareChallenge(response)) {
                 val solved = FlareSolverrClient.solveForUrl(original.url, NetworkConfig.flareSolverrUrl)
                 if (solved.isSuccess) {
                     response.close()
-                    response = chain.proceed(applyHeaders(original, parser, resolvedEntry?.second))
+                    response = followImageRedirects(executeImageOne(original, validatingChain))
                 }
             }
             response
+        }
+        .addNetworkInterceptor { chain ->
+            val remoteAddr = chain.connection()?.socket()?.inetAddress
+            if (!allowPrivateLanForTesting && remoteAddr != null && NetworkConfig.activeProxy == Proxy.NO_PROXY &&
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.isPrivateOrLocalAddress(remoteAddr)
+            ) {
+                throw com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException("Blocked untrusted image request to local/private IP address.")
+            }
+            chain.proceed(chain.request())
         }
         .build()
 
@@ -684,7 +785,7 @@ class MangaService internal constructor(
     }
 
     class DohDnsResolver(private val dohEndpoint: String) : okhttp3.Dns {
-        private val bootstrapClient = okhttp3.OkHttpClient.Builder()
+        private val bootstrapClient = NetworkConfig.sharedBaseClient.newBuilder()
             .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
             .build()

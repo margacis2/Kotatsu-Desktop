@@ -86,10 +86,22 @@ object NetworkConfig {
         hostSolvedAt.clear()
     }
 
-    private val bootstrapClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .build()
+    /**
+     * Shared base OkHttpClient providing one unified Dispatcher thread pool and ConnectionPool
+     * across Desktop MangaService, FlareSolverr, AI model downloaders, Translators, Updater, and Sync.
+     */
+    val sharedBaseClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
+            .build()
+    }
+
+    private val bootstrapClient by lazy {
+        sharedBaseClient.newBuilder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val ipRegex = Regex(""""data"\s*:\s*"(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})"""")
 

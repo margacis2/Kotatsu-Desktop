@@ -17,7 +17,7 @@ data class KotatsuSyncSummary(
 
 object KotatsuSyncClient {
 
-    private val client = OkHttpClient.Builder()
+    private val client = NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()

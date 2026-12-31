@@ -10,18 +10,22 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.margacis2.kotatsu.android.core.common.FormatUtils
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
+import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog
 import com.kishore.kotatsu.companion.core.translation.SharedTranslationComponentFile
 import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
 import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -44,7 +48,7 @@ class TranslationModelManager(
     private val db: KotatsuAndroidDatabase
 ) {
     private val modelsDir = File(db.appFilesDir, "translation/models").apply { mkdirs() }
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient = AndroidNetworkStack.sharedPoolClient.newBuilder()
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -52,6 +56,7 @@ class TranslationModelManager(
         .retryOnConnectionFailure(true)
         .build()
 
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val downloadMutexes = ConcurrentHashMap<String, Mutex>()
     private val pauseRequested = ConcurrentHashMap.newKeySet<String>()
     private val cancelRequested = ConcurrentHashMap.newKeySet<String>()
@@ -60,9 +65,15 @@ class TranslationModelManager(
     val availableModels: List<SharedTranslationModelSpec> = SharedTranslationCatalog.models
 
     private val _modelStates = MutableStateFlow<Map<String, AndroidModelDownloadState>>(
-        availableModels.associate { spec -> spec.id to initialDiskState(spec) }
+        availableModels.associate { it.id to AndroidModelDownloadState.NotInstalled }
     )
     val modelStates: StateFlow<Map<String, AndroidModelDownloadState>> = _modelStates.asStateFlow()
+
+    init {
+        ioScope.launch {
+            _modelStates.value = availableModels.associate { spec -> spec.id to initialDiskState(spec) }
+        }
+    }
 
     fun registerUnloadHook(hook: (modelId: String) -> Unit) {
         synchronized(unloadHooks) { unloadHooks.add(hook) }

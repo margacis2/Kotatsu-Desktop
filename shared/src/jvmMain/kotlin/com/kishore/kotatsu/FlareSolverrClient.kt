@@ -25,7 +25,7 @@ object FlareSolverrClient {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonType = "application/json; charset=utf-8".toMediaType()
-    private val solveClient = OkHttpClient.Builder()
+    private val solveClient = NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(55, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)

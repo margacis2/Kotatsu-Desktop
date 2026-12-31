@@ -389,7 +389,7 @@ class OnnxOcrEngine(
     }
 
     private fun buildOpts(threads: Int): OrtSession.SessionOptions =
-        OrtTranslationSupport.createCpuSessionOptions(threads)
+        OrtTranslationSupport.createCpuSessionOptions(threads, preferXnnpack = false)
 
     companion object {
         internal fun decodePaddleCtc(timesteps: Array<FloatArray>, dict: List<String>): Pair<String, Float> {

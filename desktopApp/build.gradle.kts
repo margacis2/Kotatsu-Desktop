@@ -1,5 +1,8 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Base64
+import java.util.zip.ZipFile
 
 plugins {
     alias(libs.plugins.kotlinJvm)
@@ -51,7 +54,10 @@ tasks.withType<Jar> {
 compose.desktop {
     application {
         mainClass = "com.kishore.kotatsu.MainKt"
-        jvmArgs("-splash:\$APPDIR/resources/splash.png")
+        jvmArgs(
+            "-Dfile.encoding=UTF-8",
+            "-splash:\$APPDIR/resources/splash.png"
+        )
 
         buildTypes.release.proguard {
             // ProGuard 7.10.0 cannot parse Kotlin 2.5.0 KmEffectType metadata in kotlin-stdlib
@@ -69,13 +75,14 @@ compose.desktop {
                 TargetFormat.Rpm
             )
             packageName = "KotatsuDesktop"
-            packageVersion = "1.0.3"
+            packageVersion = "1.0.4"
             vendor = "margacis2 (Kotatsu-Redo Fork)"
             description = "Kotatsu-Redo (Fork) - Unofficial Desktop Manga & Manhwa Reader"
 
             modules(
                 "java.base",
                 "java.desktop",
+                "java.instrument",
                 "java.logging",
                 "java.management",
                 "jdk.management",
@@ -83,7 +90,10 @@ compose.desktop {
                 "java.net.http",
                 "java.sql",
                 "java.xml",
+                "jdk.accessibility",
+                "jdk.charsets",
                 "jdk.crypto.ec",
+                "jdk.crypto.mscapi",
                 "jdk.httpserver",
                 "jdk.unsupported",
                 "jdk.zipfs"
@@ -107,6 +117,52 @@ compose.desktop {
                 appCategory = "Graphics"
             }
         }
+    }
+}
+
+tasks.matching { it.name == "createDistributable" || it.name == "createReleaseDistributable" }.configureEach {
+    val subDirName = if (name == "createReleaseDistributable") "main-release" else "main"
+    val appDirProvider = project.layout.buildDirectory.dir("compose/releases/$subDirName/app/KotatsuDesktop")
+    doLast {
+        if (!System.getProperty("os.name").lowercase().contains("win")) return@doLast
+        val appDir = appDirProvider.get().asFile
+        val requiredFiles = listOf(
+            "KotatsuDesktop.exe",
+            "runtime/release",
+            "runtime/bin/server/jvm.dll",
+            "runtime/bin/jli.dll",
+            "runtime/bin/java.dll",
+            "runtime/bin/vcruntime140.dll",
+            "runtime/bin/vcruntime140_1.dll",
+            "runtime/bin/msvcp140.dll",
+            "runtime/lib/modules",
+            "app/KotatsuDesktop.cfg",
+            "app/skiko-windows-x64.dll"
+        )
+        val missing = requiredFiles.filter { rel ->
+            val f = File(appDir, rel)
+            !f.isFile || f.length() == 0L
+        }
+        if (missing.isNotEmpty()) {
+            throw GradleException("Windows runtime verification failed! Missing/empty in $appDir: ${missing.joinToString()}")
+        }
+        val relText = File(appDir, "runtime/release").readText()
+        if (!relText.contains("java.instrument")) {
+            throw GradleException("Windows runtime verification failed! java.instrument module is missing from runtime/release.")
+        }
+        if (!relText.contains("jdk.accessibility")) {
+            throw GradleException("Windows runtime verification failed! jdk.accessibility module is missing from runtime/release (causes AccessBridge AWTError / 'Failed to launch JVM' on laptops with .accessibility.properties).")
+        }
+        // Verify PE x64 (0x8664) architecture for native launcher, JVM, and Skiko
+        listOf("KotatsuDesktop.exe", "runtime/bin/server/jvm.dll", "app/skiko-windows-x64.dll").forEach { rel ->
+            val bytes = File(appDir, rel).readBytes()
+            val peOff = ByteBuffer.wrap(bytes, 0x3C, 4).order(ByteOrder.LITTLE_ENDIAN).int
+            val machine = ByteBuffer.wrap(bytes, peOff + 4, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+            if (machine != 0x8664) {
+                throw GradleException("Windows runtime verification failed! $rel is not x64 (PE machine=0x${machine.toString(16)})")
+            }
+        }
+        logger.lifecycle("Verified complete Windows x64 runtime bundle in $appDir (${requiredFiles.size} critical files OK).")
     }
 }
 
@@ -229,3 +285,81 @@ tasks.matching { it.name == "packageMsi" || it.name == "packageReleaseMsi" }.con
         }
     }
 }
+
+val universalSkikoRuntimes: Configuration = configurations.create("universalSkikoRuntimes") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+    isTransitive = false
+}
+
+dependencies {
+    val skikoVer = "0.156.1"
+    universalSkikoRuntimes("org.jetbrains.skiko:skiko-awt-runtime-windows-x64:$skikoVer")
+    universalSkikoRuntimes("org.jetbrains.skiko:skiko-awt-runtime-windows-arm64:$skikoVer")
+    universalSkikoRuntimes("org.jetbrains.skiko:skiko-awt-runtime-linux-x64:$skikoVer")
+    universalSkikoRuntimes("org.jetbrains.skiko:skiko-awt-runtime-linux-arm64:$skikoVer")
+    universalSkikoRuntimes("org.jetbrains.skiko:skiko-awt-runtime-macos-x64:$skikoVer")
+    universalSkikoRuntimes("org.jetbrains.skiko:skiko-awt-runtime-macos-arm64:$skikoVer")
+}
+
+tasks.register<Jar>("packageUniversalJar") {
+    group = "compose desktop"
+    description = "Builds a cross-platform Java 21+ uber JAR bundling Skiko natives for Windows, Linux, and macOS (x64 & ARM64)."
+    dependsOn("packageUberJarForCurrentOS")
+
+    val pkgVersion = "1.0.4"
+    val jarsDir = project.layout.buildDirectory.dir("compose/jars")
+    archiveFileName.set("KotatsuDesktop-Universal-Java21-$pkgVersion.jar")
+    destinationDirectory.set(jarsDir)
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    isZip64 = true
+
+    manifest {
+        attributes(
+            "Main-Class" to "com.kishore.kotatsu.MainKt",
+            "Implementation-Title" to "Kotatsu-Redo (Fork)",
+            "Implementation-Version" to pkgVersion
+        )
+    }
+
+    from(provider {
+        val dir = jarsDir.get().asFile
+        val baseJar = dir.listFiles { f ->
+            f.isFile && f.extension.equals("jar", true) &&
+                !f.name.contains("Universal", ignoreCase = true) &&
+                f.name.endsWith("-$pkgVersion.jar")
+        }?.maxByOrNull { it.lastModified() }
+            ?: throw GradleException("Base uber JAR for $pkgVersion not found in $dir")
+        zipTree(baseJar)
+    }) {
+        exclude("META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
+    }
+
+    from(provider {
+        universalSkikoRuntimes.resolve().map { jarFile -> zipTree(jarFile) }
+    }) {
+        exclude("META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "META-INF/versions/**")
+    }
+
+    doLast {
+        val outJar = archiveFile.get().asFile
+        val entries = ZipFile(outJar).use { zf ->
+            zf.entries().asSequence().map { it.name }.toSet()
+        }
+        val required = listOf(
+            "skiko-windows-x64.dll",
+            "skiko-windows-arm64.dll",
+            "libskiko-linux-x64.so",
+            "libskiko-linux-arm64.so",
+            "libskiko-macos-x64.dylib",
+            "libskiko-macos-arm64.dylib",
+            "com/kishore/kotatsu/MainKt.class"
+        )
+        val missing = required.filter { it !in entries }
+        if (missing.isNotEmpty()) {
+            throw GradleException("Universal JAR verification failed! Missing: ${missing.joinToString()}")
+        }
+        logger.lifecycle("Verified Universal Java 21 JAR (${outJar.length()} bytes) with all 6 OS Skiko natives: ${outJar.absolutePath}")
+    }
+}
+

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Trust system CAs globally while pinning sensitive infrastructure/API/update hosts to HTTPS-only.
+         Cleartext remains available only for user-configured LAN bridges and legacy HTTP-only sources. -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">githubusercontent.com</domain>
+        <domain includeSubdomains="true">kotatsuredo.app</domain>
+        <domain includeSubdomains="true">api.openai.com</domain>
+        <domain includeSubdomains="true">anilist.co</domain>
+        <domain includeSubdomains="true">myanimelist.net</domain>
+        <domain includeSubdomains="true">kitsu.app</domain>
+        <domain includeSubdomains="true">mangabaka.org</domain>
+        <domain includeSubdomains="true">api.mangaupdates.com</domain>
+        <domain includeSubdomains="true">cloudflare-dns.com</domain>
+        <domain includeSubdomains="true">dns.google</domain>
+        <domain includeSubdomains="true">dns.adguard-dns.com</domain>
+    </domain-config>
+</network-security-config>

@@ -47,57 +47,117 @@ object LocalArchiveExtractor {
         return extracted.sortedBy { naturalSortKey(it.name) }
     }
 
+    private const val MAX_IMAGES = 5000
+    private const val MAX_PDF_PAGES = 2000
+
     private fun extractCbr(file: File, destDir: File): List<File> {
-        val rawEntries = mutableListOf<Pair<String, ByteArray>>()
+        val staging = File(destDir, ".staging_cbr").apply { mkdirs() }
+        val entries = mutableListOf<Pair<String, File>>()
+        val totalBytes = java.util.concurrent.atomic.AtomicLong(0L)
         try {
             Archive(file).use { rar ->
                 if (rar.isEncrypted) {
                     error("Password-protected RAR/CBR archives are not supported.")
                 }
-                while (true) {
+                var idx = 0
+                while (entries.size < MAX_IMAGES) {
                     val hdr = rar.nextFileHeader() ?: break
                     if (hdr.isDirectory) continue
                     val rawName = (hdr.fileName ?: "").replace('\\', '/')
-                    if (!CompanionCbzArchive.isImageEntryName(rawName)) continue
+                    if (!CompanionCbzArchive.isSafeArchiveEntryName(rawName) || !CompanionCbzArchive.isImageEntryName(rawName)) continue
+                    if (hdr.fullUnpackSize > CompanionCbzArchive.MAX_ARCHIVE_ENTRY_BYTES) {
+                        throw SecurityException("RAR entry exceeds size safety limit.")
+                    }
                     val cleanExt = rawName.substringAfterLast('.', "jpg").lowercase(Locale.US)
-                    val baos = java.io.ByteArrayOutputStream()
-                    rar.extractFile(hdr, baos)
-                    rawEntries.add(rawName to baos.toByteArray())
+                    val tmpOut = CompanionCbzArchive.resolveSafeDestFile(staging, "entry_${idx++}.$cleanExt")
+                    BufferedOutputStream(FileOutputStream(tmpOut), 64 * 1024).use { bos ->
+                        val bounded = object : java.io.OutputStream() {
+                            var entryCount = 0L
+                            override fun write(b: Int) {
+                                entryCount++
+                                if (entryCount > CompanionCbzArchive.MAX_ARCHIVE_ENTRY_BYTES ||
+                                    totalBytes.incrementAndGet() > CompanionCbzArchive.MAX_ARCHIVE_TOTAL_BYTES
+                                ) {
+                                    throw SecurityException("RAR decompression exceeds safety limit.")
+                                }
+                                bos.write(b)
+                            }
+
+                            override fun write(b: ByteArray, off: Int, len: Int) {
+                                if (len <= 0) return
+                                entryCount += len
+                                val tot = totalBytes.addAndGet(len.toLong())
+                                if (entryCount > CompanionCbzArchive.MAX_ARCHIVE_ENTRY_BYTES ||
+                                    tot > CompanionCbzArchive.MAX_ARCHIVE_TOTAL_BYTES
+                                ) {
+                                    throw SecurityException("RAR decompression exceeds safety limit.")
+                                }
+                                bos.write(b, off, len)
+                            }
+                        }
+                        rar.extractFile(hdr, bounded)
+                    }
+                    entries.add(rawName to tmpOut)
                 }
             }
+            val ordered = entries.sortedBy { naturalSortKey(it.first) }
+            return ordered.mapIndexed { idx, (name, tmpFile) ->
+                val ext = name.substringAfterLast('.', "jpg").lowercase(Locale.US)
+                val target = CompanionCbzArchive.resolveSafeDestFile(destDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
+                if (target.exists()) target.delete()
+                if (!tmpFile.renameTo(target)) tmpFile.copyTo(target, overwrite = true)
+                target
+            }
+        } catch (sec: SecurityException) {
+            throw sec
         } catch (t: Throwable) {
-            if (rawEntries.isEmpty()) {
+            if (entries.isEmpty()) {
                 val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
                 error("Could not extract CBR/RAR archive (note: proprietary RAR5 format requires converting to CBZ/7z): $msg")
             }
-        }
-        val ordered = rawEntries.sortedBy { naturalSortKey(it.first) }
-        return ordered.mapIndexed { idx, (name, bytes) ->
-            val ext = name.substringAfterLast('.', "jpg").lowercase(Locale.US)
-            val out = File(destDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
-            out.writeBytes(bytes)
-            out
+            val ordered = entries.sortedBy { naturalSortKey(it.first) }
+            return ordered.mapIndexed { idx, (name, tmpFile) ->
+                val ext = name.substringAfterLast('.', "jpg").lowercase(Locale.US)
+                val target = CompanionCbzArchive.resolveSafeDestFile(destDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
+                if (target.exists()) target.delete()
+                if (!tmpFile.renameTo(target)) tmpFile.copyTo(target, overwrite = true)
+                target
+            }
+        } finally {
+            staging.deleteRecursively()
         }
     }
 
     private fun extractCb7(file: File, destDir: File): List<File> {
         val entries = mutableListOf<Pair<String, File>>()
         val staging = File(destDir, ".staging_7z").apply { mkdirs() }
+        val totalBytes = java.util.concurrent.atomic.AtomicLong(0L)
         try {
             SevenZFile.builder().setFile(file).get().use { sz ->
                 var idx = 0
-                while (true) {
+                while (entries.size < MAX_IMAGES) {
                     val entry = sz.nextEntry ?: break
                     if (entry.isDirectory) continue
                     val name = entry.name.replace('\\', '/')
-                    if (!CompanionCbzArchive.isImageEntryName(name)) continue
+                    if (!CompanionCbzArchive.isSafeArchiveEntryName(name) || !CompanionCbzArchive.isImageEntryName(name)) continue
+                    if (entry.size > CompanionCbzArchive.MAX_ARCHIVE_ENTRY_BYTES) {
+                        throw SecurityException("7z entry exceeds size safety limit.")
+                    }
                     val ext = name.substringAfterLast('.', "jpg").lowercase(Locale.US)
-                    val tmpOut = File(staging, "entry_${idx++}.$ext")
+                    val tmpOut = CompanionCbzArchive.resolveSafeDestFile(staging, "entry_${idx++}.$ext")
                     BufferedOutputStream(FileOutputStream(tmpOut), 64 * 1024).use { out ->
                         val buf = ByteArray(64 * 1024)
+                        var entryRead = 0L
                         while (true) {
                             val n = sz.read(buf)
                             if (n <= 0) break
+                            entryRead += n
+                            val tot = totalBytes.addAndGet(n.toLong())
+                            if (entryRead > CompanionCbzArchive.MAX_ARCHIVE_ENTRY_BYTES ||
+                                tot > CompanionCbzArchive.MAX_ARCHIVE_TOTAL_BYTES
+                            ) {
+                                throw SecurityException("7z decompression exceeds safety limit.")
+                            }
                             out.write(buf, 0, n)
                         }
                     }
@@ -107,7 +167,7 @@ object LocalArchiveExtractor {
             val ordered = entries.sortedBy { naturalSortKey(it.first) }
             return ordered.mapIndexed { idx, (name, tmpFile) ->
                 val ext = name.substringAfterLast('.', "jpg").lowercase(Locale.US)
-                val target = File(destDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
+                val target = CompanionCbzArchive.resolveSafeDestFile(destDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
                 if (target.exists()) target.delete()
                 if (!tmpFile.renameTo(target)) tmpFile.copyTo(target, overwrite = true)
                 target
@@ -120,18 +180,22 @@ object LocalArchiveExtractor {
     private fun extractTar(file: File, destDir: File): List<File> {
         val entries = mutableListOf<Pair<String, File>>()
         val staging = File(destDir, ".staging_tar").apply { mkdirs() }
+        val totalBytes = java.util.concurrent.atomic.AtomicLong(0L)
         try {
             TarArchiveInputStream(BufferedInputStream(FileInputStream(file), 64 * 1024)).use { tis ->
                 var idx = 0
-                while (true) {
+                while (entries.size < MAX_IMAGES) {
                     val entry = tis.nextEntry ?: break
                     if (entry.isDirectory) continue
                     val name = entry.name.replace('\\', '/')
-                    if (!CompanionCbzArchive.isImageEntryName(name)) continue
+                    if (!CompanionCbzArchive.isSafeArchiveEntryName(name) || !CompanionCbzArchive.isImageEntryName(name)) continue
+                    if (entry.size > CompanionCbzArchive.MAX_ARCHIVE_ENTRY_BYTES) {
+                        throw SecurityException("TAR entry exceeds size safety limit.")
+                    }
                     val ext = name.substringAfterLast('.', "jpg").lowercase(Locale.US)
-                    val tmpOut = File(staging, "entry_${idx++}.$ext")
+                    val tmpOut = CompanionCbzArchive.resolveSafeDestFile(staging, "entry_${idx++}.$ext")
                     BufferedOutputStream(FileOutputStream(tmpOut), 64 * 1024).use { out ->
-                        tis.copyTo(out)
+                        CompanionCbzArchive.copyBounded(tis, out, cumulativeExtractedBytes = totalBytes)
                     }
                     entries.add(name to tmpOut)
                 }
@@ -139,7 +203,7 @@ object LocalArchiveExtractor {
             val ordered = entries.sortedBy { naturalSortKey(it.first) }
             return ordered.mapIndexed { idx, (name, tmpFile) ->
                 val ext = name.substringAfterLast('.', "jpg").lowercase(Locale.US)
-                val target = File(destDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
+                val target = CompanionCbzArchive.resolveSafeDestFile(destDir, "${(idx + 1).toString().padStart(4, '0')}.$ext")
                 if (target.exists()) target.delete()
                 if (!tmpFile.renameTo(target)) tmpFile.copyTo(target, overwrite = true)
                 target
@@ -153,9 +217,10 @@ object LocalArchiveExtractor {
         val outFiles = mutableListOf<File>()
         Loader.loadPDF(file).use { doc ->
             val renderer = PDFRenderer(doc)
-            for (pageIndex in 0 until doc.numberOfPages) {
+            val count = minOf(doc.numberOfPages, MAX_PDF_PAGES)
+            for (pageIndex in 0 until count) {
                 val rendered = renderer.renderImageWithDPI(pageIndex, dpi, ImageType.RGB)
-                val target = File(destDir, "${(pageIndex + 1).toString().padStart(4, '0')}.png")
+                val target = CompanionCbzArchive.resolveSafeDestFile(destDir, "${(pageIndex + 1).toString().padStart(4, '0')}.png")
                 ImageIO.write(rendered, "png", target)
                 outFiles.add(target)
             }

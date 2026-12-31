@@ -34,6 +34,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -64,10 +65,10 @@ import com.margacis2.kotatsu.android.core.common.AndroidVisualStyle
 import java.io.File
 
 private val InkDarkColors: ColorScheme = darkColorScheme(
-    primary = Color(0xFFFF6B4A),
+    primary = Color(0xFF2B7BFF),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFF47201A),
-    onPrimaryContainer = Color(0xFFFFDAD2),
+    primaryContainer = Color(0xFF0B2E66),
+    onPrimaryContainer = Color(0xFFD6E6FF),
     secondary = Color(0xFF56CCF2),
     onSecondary = Color(0xFF042636),
     secondaryContainer = Color(0xFF153447),
@@ -121,10 +122,10 @@ private val SakuraColors: ColorScheme = InkDarkColors.copy(
 )
 
 private val PaperLightColors: ColorScheme = lightColorScheme(
-    primary = Color(0xFFD8432E),
+    primary = Color(0xFF0060F0),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFFFDAD3),
-    onPrimaryContainer = Color(0xFF410E06),
+    primaryContainer = Color(0xFFD6E6FF),
+    onPrimaryContainer = Color(0xFF001C4D),
     secondary = Color(0xFF1967D2),
     onSecondary = Color(0xFFFFFFFF),
     secondaryContainer = Color(0xFFD6E6FF),
@@ -622,24 +623,27 @@ fun MangaCoverArtwork(
     title: String,
     modifier: Modifier = Modifier,
     refererUrl: String = "",
-    pcImageLoader: Pair<ImageLoader, String>? = null
+    pcImageLoader: Pair<ImageLoader, String>? = null,
+    blurNsfw: Boolean = false
 ) {
     val ctx = LocalContext.current
     val sharedLoader = LocalKotatsuImageLoader.current
     val file = localCoverPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() }
+    val imgMod = if (blurNsfw) Modifier.fillMaxSize().blur(18.dp) else Modifier.fillMaxSize()
 
     Surface(
         modifier = modifier,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(12.dp)
     ) {
+        Box(modifier = Modifier.fillMaxSize()) {
         when {
             file != null -> {
                 AsyncImage(
                     model = file,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = imgMod
                 )
             }
             !remoteCoverUrl.isNullOrBlank() -> {
@@ -657,14 +661,14 @@ fun MangaCoverArtwork(
                         imageLoader = sharedLoader,
                         contentDescription = title,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = imgMod
                     )
                 } else {
                     AsyncImage(
                         model = req,
                         contentDescription = title,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = imgMod
                     )
                 }
             }
@@ -675,7 +679,7 @@ fun MangaCoverArtwork(
                     imageLoader = loader,
                     contentDescription = title,
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = imgMod
                 )
             }
             else -> {
@@ -703,6 +707,22 @@ fun MangaCoverArtwork(
                     )
                 }
             }
+        }
+        if (blurNsfw) {
+            Surface(
+                color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.58f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Text(
+                    "18+",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
         }
     }
 }

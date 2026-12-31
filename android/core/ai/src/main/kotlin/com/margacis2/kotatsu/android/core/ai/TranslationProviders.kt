@@ -156,8 +156,22 @@ class OpusMtOnnxTranslator(
         val vocabFile = modelManager.componentFile(spec, "vocab") ?: error("Missing ${spec.name} vocab.json")
 
         val env = OrtEnvironment.getEnvironment()
-        encSession = OrtTranslationSupport.createSessionWithFallback(env, encFile.absolutePath, "${spec.id}_enc", threads)
-        decSession = OrtTranslationSupport.createSessionWithFallback(env, decFile.absolutePath, "${spec.id}_dec", threads)
+        // Disable XNNPACK EP for Marian encoder/decoder: dynamic-sequence transformer Softmax hits
+        // a native SIGSEGV inside ARM64 xnn_f32_rmax_ukernel__neon on ONNX Runtime 1.32.
+        encSession = OrtTranslationSupport.createSessionWithFallback(
+            env = env,
+            modelPath = encFile.absolutePath,
+            modelId = "${spec.id}_enc",
+            threads = threads,
+            allowXnnpack = false
+        )
+        decSession = OrtTranslationSupport.createSessionWithFallback(
+            env = env,
+            modelPath = decFile.absolutePath,
+            modelId = "${spec.id}_dec",
+            threads = threads,
+            allowXnnpack = false
+        )
         tokenizer = SentencePieceUnigramTokenizer.load(srcSpm, tgtSpm, vocabFile)
         activeSpec = spec
         loadedModelId = spec.id
@@ -193,8 +207,9 @@ class OpusMtOnnxTranslator(
         val startId = spec.decoderStartTokenId.toInt()
         val generated = mutableListOf(startId)
         val numLayers = detectLayerCount(dec)
-        val numHeads = 8L
-        val headDim = 64L
+        val kvShape = (dec.inputInfo["past_key_values.0.decoder.key"]?.info as? TensorInfo)?.shape
+        val numHeads = kvShape?.getOrNull(1)?.takeIf { it > 0L } ?: 8L
+        val headDim = kvShape?.getOrNull(3)?.takeIf { it > 0L } ?: 64L
 
         val emptyPastFloat = FloatArray(0)
         var pastDecoderKeys = Array(numLayers) { emptyPastFloat to longArrayOf(1L, numHeads, 0L, headDim) }
@@ -349,7 +364,7 @@ class OnlineApiTranslator(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val mediaJson = "application/json; charset=utf-8".toMediaType()
-    private val client = OkHttpClient.Builder()
+    private val client = com.margacis2.kotatsu.android.core.network.AndroidNetworkStack.sharedPoolClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -427,6 +442,8 @@ class OnlineApiTranslator(
                 "Invalid online API endpoint URL. Enter a valid http:// or https:// endpoint."
             }
             val model = settings.onlineTranslateModel.trim().ifBlank { "gpt-4o-mini" }
+            val targetLangEnum = com.margacis2.kotatsu.android.core.common.AndroidTranslationTargetLanguage.fromCode(targetLanguage)
+            val targetLangLabel = "${targetLangEnum.label} (${targetLangEnum.code})"
 
             val payloadObj = buildJsonObject {
                 put("model", model)
@@ -436,14 +453,14 @@ class OnlineApiTranslator(
                         put("role", "system")
                         put(
                             "content",
-                            "You are a professional manga translator converting speech bubbles from $sourceLanguage into natural conversational $targetLanguage. Preserve character names, honorifics where appropriate, tone, and punctuation. Do not invent missing dialogue. Reply strictly as JSON: {\"translations\":[{\"index\":0,\"text\":\"...\"}]}"
+                            "You are a professional manga translator converting speech bubbles from $sourceLanguage into natural conversational $targetLangLabel. Preserve character names, honorifics where appropriate, tone, and punctuation. Do not invent missing dialogue. Reply strictly as JSON: {\"translations\":[{\"index\":0,\"text\":\"...\"}]}"
                         )
                     })
                     add(buildJsonObject {
                         put("role", "user")
                         val ctx = if (chapterContextHistory.isEmpty()) "" else "Previous dialogue context:\n" + chapterContextHistory.takeLast(4).joinToString("\n") + "\n\n"
                         val lines = items.joinToString("\n") { "${it.regionIndex}: ${it.sourceText}" }
-                        put("content", "${ctx}Translate these manga regions into $targetLanguage preserving exact region index:\n$lines")
+                        put("content", "${ctx}Translate these manga regions into $targetLangLabel preserving exact region index:\n$lines")
                     })
                 }
             }
@@ -587,7 +604,7 @@ class PcServerTranslationClient(
     constructor(db: KotatsuAndroidDatabase) : this({ key -> db.loadTranslationSecret(key) })
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val mediaJson = "application/json; charset=utf-8".toMediaType()
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient = com.margacis2.kotatsu.android.core.network.AndroidNetworkStack.sharedPoolClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
@@ -802,8 +819,17 @@ class HybridTranslatorRouter(
             )
         }
 
+        val normTarget = targetLanguage.trim().lowercase().ifBlank { "en" }
+        val isEnglishTarget = normTarget == "en"
         return when (settings.translationMode) {
             AndroidTranslationMode.OFFLINE -> {
+                if (!isEnglishTarget) {
+                    return Result.failure(
+                        IllegalStateException(
+                            "Offline OPUS-MT models only output English (en). For '$normTarget', switch to Hybrid/Online mode with Free Online Translator, Paid API, or Desktop M2M100."
+                        )
+                    )
+                }
                 offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds)
             }
             AndroidTranslationMode.ONLINE -> {
@@ -817,7 +843,7 @@ class HybridTranslatorRouter(
                         ).map { (pId, map) -> TranslationBatchOutput(pId, map) }
                     }
                     if (freeRes.isSuccess) return freeRes
-                    if (settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                    if (isEnglishTarget && settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
                         return offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds)
                             .map { out -> out.copy(providerId = "offline_fallback(${out.providerId})") }
                     }
@@ -835,7 +861,7 @@ class HybridTranslatorRouter(
                         ).map { (pId, map) -> TranslationBatchOutput(pId, map) }
                     }
                     if (freeRes.isSuccess) freeRes else onlineRes
-                } else if (settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                } else if (isEnglishTarget && settings.onlineTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
                     offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds).map { out ->
                         out.copy(providerId = "offline_fallback(${out.providerId})")
                     }
@@ -846,7 +872,7 @@ class HybridTranslatorRouter(
             AndroidTranslationMode.PC_SERVER -> {
                 val pcRes = pcClient.translateTextBatchViaServer(items, normLang, targetLanguage, settings)
                 if (pcRes.isSuccess) pcRes
-                else if (settings.pcTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                else if (isEnglishTarget && settings.pcTranslateAllowOfflineFallback && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
                     offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds).map { out ->
                         out.copy(providerId = "offline_fallback(${out.providerId})")
                     }
@@ -867,8 +893,8 @@ class HybridTranslatorRouter(
                     }
                     if (freeRes.isSuccess) return freeRes
                 }
-                // 2. Local OPUS-MT ONNX model when installed for the detected script
-                if (offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
+                // 2. Local OPUS-MT ONNX model when target is English and installed for the detected script
+                if (isEnglishTarget && offlineTranslator.canTranslateLanguage(normLang, settings.disabledTranslationModelIds)) {
                     val localRes = offlineTranslator.translateItems(items, normLang, chapterContextHistory, threads, settings.disabledTranslationModelIds)
                     if (localRes.isSuccess) return localRes
                 }
@@ -887,7 +913,9 @@ class HybridTranslatorRouter(
                 val spec = modelId?.let { SharedTranslationCatalog.getSpec(it) }
                 Result.failure(
                     IllegalStateException(
-                        if (spec != null) {
+                        if (!isEnglishTarget) {
+                            "Target '$normTarget' requires Free Online OCR Translator, Paid API, or PC Server (M2M100 418M). Local OPUS-MT models only output English."
+                        } else if (spec != null) {
                             "${spec.name} is not downloaded and Free Online / Paid Online / PC translator is not enabled."
                         } else {
                             "No offline model for '$normLang'. Enable Free Online OCR Translator or Paid Online API in Settings."

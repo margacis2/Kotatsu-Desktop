@@ -98,10 +98,12 @@ fun DevicesScreen(
             return@LaunchedEffect
         }
         while (isActive) {
-            transferManager.api.fetchPcAiCapabilities(activePc).onSuccess { cap ->
-                livePcCap = cap
+            if (!com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.isAppInBackground()) {
+                transferManager.api.fetchPcAiCapabilities(activePc).onSuccess { cap ->
+                    livePcCap = cap
+                }
             }
-            delay(3500)
+            delay(4500)
         }
     }
 

@@ -542,6 +542,24 @@ class TranslationPipelineUnitTest {
     }
 
     @Test
+    fun xnnpackSafetyPolicy_disablesXnnpackForTransformersAndDynamicOcrModels() {
+        assertFalse(OrtTranslationSupport.shouldAllowXnnpack("opus_mt_ja_en_int8"))
+        assertFalse(OrtTranslationSupport.shouldAllowXnnpack("opus_mt_ja_en_int8_enc"))
+        assertFalse(OrtTranslationSupport.shouldAllowXnnpack("opus_mt_ko_en_int8_dec"))
+        assertFalse(OrtTranslationSupport.shouldAllowXnnpack("opus_mt_zh_en_int8"))
+        assertFalse(OrtTranslationSupport.shouldAllowXnnpack("manga_ocr_kv_int8"))
+        assertFalse(OrtTranslationSupport.shouldAllowXnnpack("ppocr_v3_mobile_det"))
+        assertFalse(OrtTranslationSupport.shouldAllowXnnpack("ppocr_v5_korean_mobile"))
+
+        assertTrue(OrtTranslationSupport.shouldAllowXnnpack("rtdetr_v2_bubble_text_int8"))
+        assertTrue(OrtTranslationSupport.shouldAllowXnnpack("manga_lama_inpaint_int8"))
+
+        assertFalse(OrtTranslationSupport.shouldAttemptXnnpack("opus_mt_ja_en_int8_enc"))
+        assertFalse(OrtTranslationSupport.shouldAttemptXnnpack("rtdetr_v2_bubble_text_int8", allowXnnpack = false))
+        assertTrue(OrtTranslationSupport.shouldAttemptXnnpack("rtdetr_v2_bubble_text_int8", allowXnnpack = true))
+    }
+
+    @Test
     fun modelDeactivation_skipsOrFailsCleanlyWithoutSilentFallback() = runTest {
         val disabled = setOf("opus_mt_ja_en_int8", "manga_ocr_kv_int8")
         val settings = AndroidSettings(

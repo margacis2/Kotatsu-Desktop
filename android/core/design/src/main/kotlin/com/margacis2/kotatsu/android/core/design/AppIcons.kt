@@ -193,6 +193,26 @@ object AppIcons {
         }
     }
 
+    val Refresh: ImageVector by lazy {
+        vec("Refresh") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.1f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                // Single circular clockwise reload arrow (distinct from dual-arrow Sync)
+                moveTo(20f, 12f)
+                curveTo(20f, 16.42f, 16.42f, 20f, 12f, 20f)
+                curveTo(7.58f, 20f, 4f, 16.42f, 4f, 12f)
+                curveTo(4f, 7.58f, 7.58f, 4f, 12f, 4f)
+                curveTo(14.76f, 4f, 17.2f, 5.4f, 18.64f, 7.52f)
+                moveTo(19f, 3.5f); lineTo(19f, 8.2f); lineTo(14.3f, 8.2f)
+            }
+        }
+    }
+
     val Sync: ImageVector by lazy {
         vec("Sync") {
             path(

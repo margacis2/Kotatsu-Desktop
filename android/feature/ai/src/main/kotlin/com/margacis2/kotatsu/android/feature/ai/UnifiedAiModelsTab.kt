@@ -39,14 +39,26 @@ internal fun UnifiedAiModelsTab(
     val panelStatuses by panelDetector.modelManager.statuses.collectAsState()
     val trModelStates by translationManager.modelManager.modelStates.collectAsState()
     val hw = remember { colorManager.inspectDeviceHardware() }
+    var freeStorageBytes by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        freeStorageBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            colorManager.freeStorageBytes()
+        }
+    }
 
     var usageFilter by remember(initialUsageFilter) { mutableStateOf(initialUsageFilter) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var verifyStates by remember { mutableStateOf<Map<String, Pair<Boolean?, String>>>(emptyMap()) }
 
-    val installedColorCount = colorManager.availableModels.count { colorModelStates[it.id] is AndroidModelDownloadState.Installed }
-    val installedPanelCount = AndroidPanelModelVariant.entries.count { panelStatuses[it] is AndroidPanelModelStatus.Installed }
-    val installedTrCount = translationManager.modelManager.availableModels.count { trModelStates[it.id] is AndroidModelDownloadState.Installed }
+    val installedColorCount = remember(colorModelStates) {
+        colorManager.availableModels.count { colorModelStates[it.id] is AndroidModelDownloadState.Installed }
+    }
+    val installedPanelCount = remember(panelStatuses) {
+        AndroidPanelModelVariant.entries.count { panelStatuses[it] is AndroidPanelModelStatus.Installed }
+    }
+    val installedTrCount = remember(trModelStates) {
+        translationManager.modelManager.availableModels.count { trModelStates[it.id] is AndroidModelDownloadState.Installed }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -88,8 +100,9 @@ internal fun UnifiedAiModelsTab(
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Device AI Engine & Storage", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    val freeText = if (freeStorageBytes > 0L) FormatUtils.formatSizeBytes(freeStorageBytes) else "..."
                     Text(
-                        "RAM: ${hw.availRamMb} MB free / ${hw.totalRamMb} MB • NNAPI: ${if (hw.supportsNnapi) "Ready" else "CPU"} • Thermal: ${hw.thermalStatusLabel} • Free: ${FormatUtils.formatSizeBytes(colorManager.freeStorageBytes())}",
+                        "RAM: ${hw.availRamMb} MB free / ${hw.totalRamMb} MB • NNAPI: ${if (hw.supportsNnapi) "Ready" else "CPU"} • Thermal: ${hw.thermalStatusLabel} • Free: $freeText",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

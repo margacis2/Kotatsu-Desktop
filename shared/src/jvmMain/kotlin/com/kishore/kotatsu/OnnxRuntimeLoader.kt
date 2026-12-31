@@ -53,6 +53,9 @@ object OnnxRuntimeLoader {
     @Volatile
     private var sharedBridgeLoader: IsolatedOrtClassLoader? = null
 
+    @Volatile
+    private var cachedOrtProviders: List<String>? = null
+
     private val runtimeDir: File by lazy {
         File(System.getProperty("user.home"), ".kotatsu-desktop.fork/runtime").apply { mkdirs() }
     }
@@ -67,11 +70,13 @@ object OnnxRuntimeLoader {
     val runtimeStatus = _runtimeStatus.asStateFlow()
 
     fun queryAvailableProviders(): List<String> {
+        cachedOrtProviders?.let { return it }
         val bridge = sharedBridgeLoader ?: return emptyList()
         return runCatching {
             val envCls = bridge.loadClass("ai.onnxruntime.OrtEnvironment")
             val avail = envCls.getMethod("getAvailableProviders").invoke(null) as? Iterable<*>
             avail?.map { it?.toString().orEmpty() }?.filter { it.isNotBlank() }.orEmpty()
+                .also { cachedOrtProviders = it }
         }.getOrDefault(emptyList())
     }
 

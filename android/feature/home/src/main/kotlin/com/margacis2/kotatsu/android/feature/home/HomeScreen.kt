@@ -57,18 +57,27 @@ fun HomeScreen(
 
     var popularMixed by remember { mutableStateOf<List<Manga>>(emptyList()) }
     var popularRefreshing by remember { mutableStateOf(true) }
+    var refreshNonce by remember { mutableIntStateOf(0) }
     var checkingUpdates by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    LaunchedEffect(settings.hideNsfw, settings.disabledSourceNames, settings.selectedBrowseLanguages) {
-        popularRefreshing = true
+    LaunchedEffect(
+        settings.hideNsfw,
+        settings.disabledSourceNames,
+        settings.selectedBrowseLanguages,
+        settings.defaultCatalogSortName,
+        refreshNonce
+    ) {
         mangaRepo.observeDiscoverFeed(
             selectedLanguages = settings.selectedBrowseLanguages,
             hideNsfw = settings.hideNsfw,
-            forceRefresh = false
+            preferredSort = mangaRepo.resolvePreferredSortOrder(settings.defaultCatalogSortName),
+            forceRefresh = refreshNonce > 0
         ).collect { feed ->
-            val nonEmptyShelves = feed.sections.filter { it.items.isNotEmpty() }
+            val nonEmptyShelves = feed.sections.filter { shelf ->
+                shelf.items.isNotEmpty() && (!settings.hideNsfw || !mangaRepo.isNsfwSource(shelf.source))
+            }
             if (nonEmptyShelves.isNotEmpty()) {
                 // Round-robin mix across working sources so users see variety & only healthy sites load
                 val mixed = ArrayList<Manga>(24)
@@ -77,6 +86,7 @@ fun HomeScreen(
                 for (depth in 0 until maxDepth) {
                     for (shelf in nonEmptyShelves) {
                         val item = shelf.items.getOrNull(depth) ?: continue
+                        if (settings.hideNsfw && mangaRepo.isNsfwManga(item)) continue
                         if (seenIds.add(item.id)) {
                             mixed.add(item)
                             if (mixed.size >= 24) break
@@ -90,9 +100,13 @@ fun HomeScreen(
         }
     }
 
-    val activePc = pairedPcs.firstOrNull { it.isActive }
-    val activeDownloads = downloadTasks.filter { it.state in setOf("QUEUED", "DOWNLOADING") }
-    val activeTransfers = transfers.filter { it.state in setOf("QUEUED", "TRANSFERRING", "DUPLICATE_PROMPT") }
+    val activePc = remember(pairedPcs) { pairedPcs.firstOrNull { it.isActive } }
+    val activeDownloads = remember(downloadTasks) {
+        downloadTasks.filter { it.state in setOf("QUEUED", "DOWNLOADING") }
+    }
+    val activeTransfers = remember(transfers) {
+        transfers.filter { it.state in setOf("QUEUED", "TRANSFERRING", "DUPLICATE_PROMPT") }
+    }
 
     val latestContinuePair = remember(mangaList, history, progressMap) {
         val sortedProg = progressMap.values
@@ -155,24 +169,28 @@ fun HomeScreen(
                         color = if (settings.incognitoMode) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    IconButton(onClick = onOpenSearch) {
-                        Icon(AppIcons.Search, contentDescription = "Global Search")
+                Row(horizontalArrangement = Arrangement.spacedBy(0.dp), verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { refreshNonce++ }, modifier = Modifier.size(36.dp)) {
+                        Icon(AppIcons.Refresh, contentDescription = "Refresh Home", modifier = Modifier.size(20.dp))
                     }
-                    IconButton(onClick = onOpenDownloads) {
+                    IconButton(onClick = onOpenSearch, modifier = Modifier.size(36.dp)) {
+                        Icon(AppIcons.Search, contentDescription = "Global Search", modifier = Modifier.size(20.dp))
+                    }
+                    IconButton(onClick = onOpenDownloads, modifier = Modifier.size(36.dp)) {
                         val qBadge = activeDownloads.size + activeTransfers.size
                         BadgedBox(badge = { if (qBadge > 0) Badge { Text("$qBadge") } }) {
-                            Icon(AppIcons.Download, contentDescription = "Downloads & Queue")
+                            Icon(AppIcons.Download, contentDescription = "Downloads & Queue", modifier = Modifier.size(20.dp))
                         }
                     }
-                    IconButton(onClick = onOpenBookmarks) {
-                        Icon(AppIcons.BookmarkOutline, contentDescription = "Bookmarks")
+                    IconButton(onClick = onOpenBookmarks, modifier = Modifier.size(36.dp)) {
+                        Icon(AppIcons.BookmarkOutline, contentDescription = "Bookmarks", modifier = Modifier.size(20.dp))
                     }
-                    IconButton(onClick = onOpenDevices) {
+                    IconButton(onClick = onOpenDevices, modifier = Modifier.size(36.dp)) {
                         Icon(
                             AppIcons.Desktop,
                             contentDescription = "Desktop Sync",
-                            tint = if (activePc != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = if (activePc != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
                 }
@@ -221,6 +239,7 @@ fun HomeScreen(
                             localCoverPath = manga.coverPath,
                             remoteCoverUrl = manga.remoteCoverUrl ?: rec.coverUrl,
                             title = manga.title,
+                            blurNsfw = settings.blurNsfwThumbnails && manga.isNsfw,
                             modifier = Modifier.size(width = 78.dp, height = 112.dp)
                         )
                         Column(
@@ -362,6 +381,7 @@ fun HomeScreen(
                             subtitle = hist?.let { "Ch. ${it.lastChapterNumber.toInt()} • p.${it.lastPageIndex + 1}" } ?: manga.sourceName,
                             localCover = manga.coverPath,
                             remoteCover = manga.remoteCoverUrl,
+                            blurNsfw = settings.blurNsfwThumbnails && manga.isNsfw,
                             onClick = { onOpenMangaDetails(manga) },
                             onRemoveRecent = {
                                 val removed = db.deleteHistoryEntries(setOf(manga.mangaId))
@@ -415,6 +435,7 @@ fun HomeScreen(
                             subtitle = if (offlineCount > 0) "$offlineCount offline ch" else manga.sourceName,
                             localCover = manga.coverPath,
                             remoteCover = manga.remoteCoverUrl,
+                            blurNsfw = settings.blurNsfwThumbnails && manga.isNsfw,
                             onClick = { onOpenMangaDetails(manga) }
                         )
                     }
@@ -461,12 +482,15 @@ fun HomeScreen(
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(topShelf, key = { "pop1_${it.source.name}_${it.id}" }) { m ->
+                        val pSrc = m.source as? org.koitharu.kotatsu.parsers.model.MangaParserSource
+                        val isNsfwItem = mangaRepo.isNsfwManga(m) || (pSrc != null && mangaRepo.isNsfwSource(pSrc))
                         MangaCarouselCard(
                             title = m.title,
-                            subtitle = (m.source as? org.koitharu.kotatsu.parsers.model.MangaParserSource)?.title ?: m.source.name,
+                            subtitle = pSrc?.title ?: m.source.name,
                             localCover = null,
                             remoteCover = m.largeCoverUrl ?: m.coverUrl,
                             refererUrl = m.publicUrl,
+                            blurNsfw = settings.blurNsfwThumbnails && isNsfwItem,
                             cardWidth = cardW,
                             cardHeight = cardH,
                             onClick = {
@@ -480,22 +504,37 @@ fun HomeScreen(
             }
             if (secondShelf.isNotEmpty()) {
                 item {
-                    Text(
-                        "Trending Across Sources",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Trending Across Sources",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        TextButton(
+                            onClick = onOpenDiscover,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("View More", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                 }
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(secondShelf, key = { "pop2_${it.source.name}_${it.id}" }) { m ->
+                            val pSrc = m.source as? org.koitharu.kotatsu.parsers.model.MangaParserSource
+                            val isNsfwItem = mangaRepo.isNsfwManga(m) || (pSrc != null && mangaRepo.isNsfwSource(pSrc))
                             MangaCarouselCard(
                                 title = m.title,
-                                subtitle = (m.source as? org.koitharu.kotatsu.parsers.model.MangaParserSource)?.title ?: m.source.name,
+                                subtitle = pSrc?.title ?: m.source.name,
                                 localCover = null,
                                 remoteCover = m.largeCoverUrl ?: m.coverUrl,
                                 refererUrl = m.publicUrl,
+                                blurNsfw = settings.blurNsfwThumbnails && isNsfwItem,
                                 cardWidth = cardW,
                                 cardHeight = cardH,
                                 onClick = {
@@ -539,6 +578,7 @@ private fun MangaCarouselCard(
     localCover: String?,
     remoteCover: String?,
     refererUrl: String = "",
+    blurNsfw: Boolean = false,
     cardWidth: androidx.compose.ui.unit.Dp = 122.dp,
     cardHeight: androidx.compose.ui.unit.Dp = 172.dp,
     onClick: () -> Unit,
@@ -556,6 +596,7 @@ private fun MangaCarouselCard(
                 remoteCoverUrl = remoteCover,
                 title = title,
                 refererUrl = refererUrl,
+                blurNsfw = blurNsfw,
                 modifier = Modifier.fillMaxWidth().height(cardHeight)
             )
             if (onRemoveRecent != null) {

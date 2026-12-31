@@ -269,7 +269,7 @@ data class AppSettings(
     val windowY: Int = -1,
     val windowMaximized: Boolean = false,
     val useSystemTheme: Boolean = false,
-    val accentColorHex: Long = 0xFF0078D4,
+    val accentColorHex: Long = 0xFF0060F0,
     val gridCoverSizeDp: Int = 155,
     val libraryListMode: Boolean = false,
     val homeViewMode: String = "GRID", // GRID or LIST
@@ -528,6 +528,8 @@ class UserDataStore(
     private val dataFile = File(appDir, "userdata.json")
     private val sqliteBackend = SqliteUserDataBackend(appDir, json)
 
+    @Volatile
+    private var sqliteInitializedFlag: Boolean = false
     private var lastPersistedData: KotatsuBackupData = KotatsuBackupData()
     private var currentData: KotatsuBackupData = loadInitialData()
 
@@ -583,9 +585,15 @@ class UserDataStore(
         return before
     }
 
-    fun enforceAiCacheSizeLimit(maxSizeMb: Int = currentData.settings.aiCacheMaxSizeMb): Long {
+    fun enforceAiCacheSizeLimit(
+        maxSizeMb: Int = currentData.settings.aiCacheMaxSizeMb,
+        protectedFiles: Set<File> = emptySet()
+    ): Long {
         if (maxSizeMb <= 0) return 0L
         val maxBytes = maxSizeMb.toLong() * 1024L * 1024L
+        val protectedPaths = protectedFiles.mapNotNull {
+            runCatching { it.canonicalPath }.getOrNull() ?: it.absolutePath
+        }.toSet()
         val files = aiCacheRoots()
             .filter { it.exists() }
             .flatMap { it.walkTopDown().filter { f -> f.isFile }.toList() }
@@ -594,6 +602,11 @@ class UserDataStore(
         var freed = 0L
         for (file in files.sortedBy { it.lastModified() }) {
             if (total <= maxBytes) break
+            // Never evict active request files, chapter manifests (.tsv), or translation metadata (.json)
+            val ext = file.extension.lowercase()
+            if (ext == "tsv" || ext == "json") continue
+            val canon = runCatching { file.canonicalPath }.getOrNull() ?: file.absolutePath
+            if (canon in protectedPaths) continue
             val len = file.length()
             if (runCatching { file.delete() }.getOrDefault(false)) {
                 total -= len
@@ -610,27 +623,21 @@ class UserDataStore(
             null
         }
         if (loaded != null) {
+            sqliteInitializedFlag = true
             lastPersistedData = loaded
             return loaded
         }
         val legacy = loadLegacyJsonFromDisk()
-        runCatching { sqliteBackend.writeAll(legacy) }
+        runCatching {
+            sqliteBackend.writeAll(legacy)
+            sqliteInitializedFlag = true
+        }
         lastPersistedData = legacy
         return legacy
     }
 
     private fun loadLegacyJsonFromDisk(): KotatsuBackupData {
-        if (!dataFile.exists()) {
-            val backupFile = File(appDir, "userdata.json.bak")
-            if (backupFile.exists()) {
-                return runCatching { json.decodeFromString<KotatsuBackupData>(backupFile.readText()) }
-                    .getOrDefault(KotatsuBackupData())
-            }
-            return KotatsuBackupData()
-        }
-        return runCatching {
-            json.decodeFromString<KotatsuBackupData>(dataFile.readText())
-        }.getOrElse {
+        val rawDecoded = if (!dataFile.exists()) {
             val backupFile = File(appDir, "userdata.json.bak")
             if (backupFile.exists()) {
                 runCatching { json.decodeFromString<KotatsuBackupData>(backupFile.readText()) }
@@ -638,7 +645,25 @@ class UserDataStore(
             } else {
                 KotatsuBackupData()
             }
+        } else {
+            runCatching {
+                json.decodeFromString<KotatsuBackupData>(dataFile.readText())
+            }.getOrElse {
+                val backupFile = File(appDir, "userdata.json.bak")
+                if (backupFile.exists()) {
+                    runCatching { json.decodeFromString<KotatsuBackupData>(backupFile.readText()) }
+                        .getOrDefault(KotatsuBackupData())
+                } else {
+                    KotatsuBackupData()
+                }
+            }
         }
+        return rawDecoded.copy(
+            settings = DesktopSecretVault.decryptSettingsSecrets(appDir, rawDecoded.settings),
+            companionDeviceTokens = rawDecoded.companionDeviceTokens.mapValues { (_, tok) ->
+                DesktopSecretVault.decrypt(appDir, tok)
+            }
+        )
     }
 
     @Synchronized
@@ -647,11 +672,22 @@ class UserDataStore(
         val next = currentData
         runCatching {
             sqliteBackend.persistDelta(prev, next)
+            DesktopSecretVault.restrictOwnerOnlyPermissions(sqliteBackend.dbFile)
+            sqliteInitializedFlag = true
             lastPersistedData = next
         }.onFailure { err ->
             err.printStackTrace()
             // Emergency JSON fallback only if SQLite write encounters an unexpected disk error
-            runCatching { dataFile.writeText(json.encodeToString(next)) }
+            runCatching {
+                val sealed = next.copy(
+                    settings = DesktopSecretVault.encryptSettingsSecrets(appDir, next.settings),
+                    companionDeviceTokens = next.companionDeviceTokens.mapValues { (_, tok) ->
+                        DesktopSecretVault.encrypt(appDir, tok)
+                    }
+                )
+                dataFile.writeText(json.encodeToString(sealed))
+                DesktopSecretVault.restrictOwnerOnlyPermissions(dataFile)
+            }
         }
     }
 
@@ -709,12 +745,29 @@ class UserDataStore(
             updatedAt = System.currentTimeMillis()
         )
         val otherEntries = currentData.history.filterNot { it.manga.id == manga.id }
-        currentData = currentData.copy(
+        val hadDeletedTombstone = manga.id in currentData.settings.deletedHistoryIds
+        val updatedSettings = if (hadDeletedTombstone) {
+            currentData.settings.copy(deletedHistoryIds = currentData.settings.deletedHistoryIds - manga.id)
+        } else {
+            currentData.settings
+        }
+        val next = currentData.copy(
             history = listOf(newEntry) + otherEntries,
-            settings = currentData.settings.copy(
-                deletedHistoryIds = currentData.settings.deletedHistoryIds - manga.id
-            )
+            settings = updatedSettings
         )
+        currentData = next
+        if (!hadDeletedTombstone &&
+            sqliteInitializedFlag &&
+            lastPersistedData.settings === next.settings &&
+            lastPersistedData.favorites === next.favorites
+        ) {
+            // Fast O(1) single-row SQLite history write (1 JDBC connection instead of 2)
+            val ok = runCatching { sqliteBackend.upsertHistoryEntryFast(newEntry) }.isSuccess
+            if (ok) {
+                lastPersistedData = next
+                return
+            }
+        }
         saveToDisk()
     }
 
@@ -940,14 +993,22 @@ class UserDataStore(
             ?: obj["id"]?.jsonPrimitive?.longOrNull
             ?: return null
         val title = obj["title"]?.jsonPrimitive?.contentOrNull ?: return null
-        val url = obj["url"]?.jsonPrimitive?.contentOrNull ?: return null
-        val publicUrl = obj["public_url"]?.jsonPrimitive?.contentOrNull
-            ?: obj["publicUrl"]?.jsonPrimitive?.contentOrNull
-            ?: url
-        val coverUrl = obj["cover_url"]?.jsonPrimitive?.contentOrNull
-            ?: obj["coverUrl"]?.jsonPrimitive?.contentOrNull
-        val largeCoverUrl = obj["large_cover_url"]?.jsonPrimitive?.contentOrNull
-            ?: obj["largeCoverUrl"]?.jsonPrimitive?.contentOrNull
+        val url = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(
+            obj["url"]?.jsonPrimitive?.contentOrNull ?: return null
+        ).ifBlank { return null }
+        val publicUrl = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(
+            obj["public_url"]?.jsonPrimitive?.contentOrNull
+                ?: obj["publicUrl"]?.jsonPrimitive?.contentOrNull
+                ?: url
+        ).ifBlank { url }
+        val coverUrl = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl(
+            obj["cover_url"]?.jsonPrimitive?.contentOrNull
+                ?: obj["coverUrl"]?.jsonPrimitive?.contentOrNull
+        )
+        val largeCoverUrl = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl(
+            obj["large_cover_url"]?.jsonPrimitive?.contentOrNull
+                ?: obj["largeCoverUrl"]?.jsonPrimitive?.contentOrNull
+        ) ?: coverUrl
         val rating = obj["rating"]?.jsonPrimitive?.contentOrNull?.toFloatOrNull() ?: -1f
         val stateName = obj["state"]?.jsonPrimitive?.contentOrNull
         val rawSource = obj["source"]?.jsonPrimitive?.contentOrNull ?: return null
@@ -1718,12 +1779,20 @@ class UserDataStore(
             put("manga_id", obj["manga_id"] ?: kotlinx.serialization.json.JsonPrimitive(0L))
             put("title", kotlinx.serialization.json.JsonPrimitive(obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty()))
             put("alt_title", kotlinx.serialization.json.JsonPrimitive(obj["alt_title"]?.jsonPrimitive?.contentOrNull.orEmpty()))
-            put("url", kotlinx.serialization.json.JsonPrimitive(obj["url"]?.jsonPrimitive?.contentOrNull.orEmpty()))
-            put("public_url", kotlinx.serialization.json.JsonPrimitive(obj["public_url"]?.jsonPrimitive?.contentOrNull.orEmpty()))
+            put("url", kotlinx.serialization.json.JsonPrimitive(
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(obj["url"]?.jsonPrimitive?.contentOrNull)
+            ))
+            put("public_url", kotlinx.serialization.json.JsonPrimitive(
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(obj["public_url"]?.jsonPrimitive?.contentOrNull)
+            ))
             put("rating", obj["rating"] ?: kotlinx.serialization.json.JsonPrimitive(-1f))
             put("content_rating", obj["content_rating"] ?: kotlinx.serialization.json.JsonNull)
-            put("cover_url", kotlinx.serialization.json.JsonPrimitive(obj["cover_url"]?.jsonPrimitive?.contentOrNull.orEmpty()))
-            put("large_cover_url", kotlinx.serialization.json.JsonPrimitive(obj["large_cover_url"]?.jsonPrimitive?.contentOrNull.orEmpty()))
+            put("cover_url", kotlinx.serialization.json.JsonPrimitive(
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl(obj["cover_url"]?.jsonPrimitive?.contentOrNull).orEmpty()
+            ))
+            put("large_cover_url", kotlinx.serialization.json.JsonPrimitive(
+                com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl(obj["large_cover_url"]?.jsonPrimitive?.contentOrNull).orEmpty()
+            ))
             put("tags", obj["tags"] ?: kotlinx.serialization.json.buildJsonArray { })
             put("state", obj["state"] ?: kotlinx.serialization.json.JsonNull)
             put("author", kotlinx.serialization.json.JsonPrimitive(obj["author"]?.jsonPrimitive?.contentOrNull.orEmpty()))
@@ -2150,13 +2219,16 @@ class UserDataStore(
             if (shouldUpdateHist) {
                 deletedMap.remove(targetMangaId)
                 val existingFav = currentData.favorites.find { it.id == targetMangaId }
+                val safeMangaUrl = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(rec.mangaUrl)
+                val safePublicUrl = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(rec.publicUrl)
+                val safeCoverUrl = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl(rec.coverUrl)
                 val baseManga = existingHist?.manga ?: existingFav ?: SavedManga(
                     id = targetMangaId,
                     title = rec.mangaTitle,
-                    url = rec.mangaUrl.ifBlank { rec.publicUrl },
-                    publicUrl = rec.publicUrl.ifBlank { rec.mangaUrl },
-                    coverUrl = rec.coverUrl,
-                    largeCoverUrl = rec.coverUrl,
+                    url = safeMangaUrl.ifBlank { safePublicUrl },
+                    publicUrl = safePublicUrl.ifBlank { safeMangaUrl },
+                    coverUrl = safeCoverUrl,
+                    largeCoverUrl = safeCoverUrl,
                     authors = rec.authors.toSet(),
                     sourceName = rec.sourceName.takeIf {
                         runCatching { MangaParserSource.valueOf(it) }.isSuccess
@@ -2181,7 +2253,7 @@ class UserDataStore(
                                 id = resolvedChapterId,
                                 title = rec.chapterTitle.ifBlank { "Chapter ${rec.chapterNumber}" },
                                 number = rec.chapterNumber,
-                                url = rec.mangaUrl,
+                                url = safeMangaUrl,
                                 sourceName = baseManga.sourceName
                             )
                         )
@@ -2285,13 +2357,17 @@ class UserDataStore(
                 updatedAt = chosen.updatedAt
             )
         } else {
+            val safeUrl = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(chosen.mangaUrl)
+            val safePublic = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedNavigationUrl(chosen.publicUrl)
+            val safeCover = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.sanitizeSyncedCoverUrl(chosen.coverUrl)
             ReadingHistoryEntry(
                 manga = SavedManga(
                     id = targetMangaId,
                     title = chosen.mangaTitle,
-                    url = chosen.mangaUrl,
-                    publicUrl = chosen.publicUrl,
-                    coverUrl = chosen.coverUrl,
+                    url = safeUrl.ifBlank { safePublic },
+                    publicUrl = safePublic.ifBlank { safeUrl },
+                    coverUrl = safeCover,
+                    largeCoverUrl = safeCover,
                     authors = chosen.authors.toSet(),
                     sourceName = chosen.sourceName.takeIf {
                         runCatching { MangaParserSource.valueOf(it) }.isSuccess
@@ -2410,13 +2486,28 @@ class UserDataStore(
         val syncReq = json.decodeFromString<CompanionSyncRequest>(syncEl.toString())
         val resp = applyCompanionSync(syncReq)
         val cloudToken = root["cloudToken"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val cloudUrl = root["cloudServerUrl"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val rawCloudUrl = root["cloudServerUrl"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val cloudEmail = root["cloudEmail"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        if (cloudToken.isNotBlank() && currentData.settings.kotatsuSyncToken.isBlank()) {
+        if (currentData.settings.encryptedCloudShareOnPair &&
+            cloudToken.isNotBlank() &&
+            currentData.settings.kotatsuSyncToken.isBlank()
+        ) {
+            val validatedCloudUrl = if (rawCloudUrl.isBlank()) {
+                currentData.settings.kotatsuSyncServerUrl
+            } else {
+                val parsed = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.validateUrlString(
+                    rawCloudUrl,
+                    allowPrivateLan = false
+                )
+                require(parsed.scheme.equals("https", ignoreCase = true)) {
+                    "Rejected non-HTTPS cloud sync server URL from paired device."
+                }
+                parsed.toString()
+            }
             updateSettings(
                 currentData.settings.copy(
                     kotatsuSyncEnabled = true,
-                    kotatsuSyncServerUrl = cloudUrl.ifBlank { currentData.settings.kotatsuSyncServerUrl },
+                    kotatsuSyncServerUrl = validatedCloudUrl,
                     kotatsuSyncEmail = cloudEmail.ifBlank { currentData.settings.kotatsuSyncEmail },
                     kotatsuSyncToken = cloudToken
                 )

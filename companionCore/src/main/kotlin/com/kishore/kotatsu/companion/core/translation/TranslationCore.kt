@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 enum class SharedTranslationPurpose(val label: String, val subtitle: String) {
     TEXT_DETECTION("Text & Bubble Detection", "Finds speech bubbles, narration boxes, and free text/SFX"),
     OCR("Optical Character Recognition", "Extracts Japanese, Korean, Chinese, and English text"),
-    TRANSLATION("Offline English Translator", "Translates extracted text into English completely offline"),
+    TRANSLATION("Offline Translation", "Translates extracted dialogue offline (OPUS-MT → EN; M2M100 for 10+ languages)"),
     INPAINTING("Text Removal & Inpainting", "Cleanly erases original text while preserving art & bubble strokes")
 }
 
@@ -21,6 +21,7 @@ enum class SharedTranslationAdapterType {
     MANGA_OCR_VIT_KV,
     PPOCR_CTC_REC,
     OPUS_MT_MARIAN_INT8,
+    MULTILINGUAL_SEQ2SEQ_INT8,
     LAMA_MANGA_SINGLE_INPUT
 }
 
@@ -59,7 +60,9 @@ data class SharedTranslationModelSpec(
     val inputSize: Int = 640,
     val supportedAbis: List<String> = listOf("arm64-v8a", "armeabi-v7a", "amd64", "x86_64", "aarch64"),
     val supportedRuntime: String = "ONNX Runtime >= 1.16",
-    val precisionLabel: String = if (formatLabel.contains("INT8", true)) "INT8" else if (formatLabel.contains("FP16", true)) "FP16" else "FP32"
+    val precisionLabel: String = if (formatLabel.contains("INT8", true)) "INT8" else if (formatLabel.contains("FP16", true)) "FP16" else "FP32",
+    val supportedTargetCodes: List<String> = listOf("en"),
+    val desktopRecommended: Boolean = false
 ) {
     fun estimatedMemoryMb(): Int =
         ((expectedSizeBytes / (1024L * 1024L)) * 2 + 160L).toInt().coerceAtLeast(180)
@@ -221,6 +224,7 @@ object SharedTranslationCatalog {
             modelSubdir = "det_rtdetr_v2",
             expectedSizeBytes = 43_838_857L,
             inputSize = 640,
+            desktopRecommended = true,
             components = listOf(
                 SharedTranslationComponentFile(
                     role = "detector",
@@ -573,6 +577,59 @@ object SharedTranslationCatalog {
             )
         ),
 
+        // ==================== 3B. MULTILINGUAL / DESKTOP POWERFUL TRANSLATION (100 LANGS, MIT) ====================
+        SharedTranslationModelSpec(
+            id = "m2m100_418m_q8",
+            name = "M2M100 418M (Quantized • Desktop Pro)",
+            purpose = SharedTranslationPurpose.TRANSLATION,
+            tier = SharedTranslationTier.HIGH_QUALITY,
+            adapterType = SharedTranslationAdapterType.MULTILINGUAL_SEQ2SEQ_INT8,
+            repoUrl = "https://huggingface.co/Xenova/m2m100_418M",
+            formatLabel = "ONNX INT8-Quantized (100-Lang)",
+            architecture = "Meta M2M100 Many-to-Many Transformer (418M)",
+            supportedLanguages = "100 languages incl. EN, ID, ES, PT, FR, VI, AR, TR, RU, TH (from JA/KO/ZH)",
+            limitationsNote = "Desktop / High-RAM multilingual model (~644 MB total); faster than NLLB-200 on mid-range PCs.",
+            description = "Meta's balanced many-to-many multilingual neural translator supporting 100 languages directly with verified ONNX weights.",
+            license = "MIT (Meta AI / Xenova)",
+            version = "m2m100-418m-q8",
+            minRamGb = 4,
+            modelSubdir = "mt_m2m100_418m_q8",
+            expectedSizeBytes = 643_681_167L,
+            supportedAbis = listOf("amd64", "x86_64", "aarch64"),
+            supportedTargetCodes = listOf("en", "id", "es", "pt", "fr", "vi", "ar", "tr", "ru", "th"),
+            desktopRecommended = true,
+            components = listOf(
+                SharedTranslationComponentFile(
+                    role = "encoder",
+                    downloadUrl = "https://huggingface.co/Xenova/m2m100_418M/resolve/main/onnx/encoder_model_quantized.onnx",
+                    fileName = "encoder_model_quantized.onnx",
+                    expectedSizeBytes = 287_856_370L,
+                    sha256 = "13a94e354a9140764eb81102d77d3ec6952d796e6f113c651eeb3c3443da0386"
+                ),
+                SharedTranslationComponentFile(
+                    role = "decoder",
+                    downloadUrl = "https://huggingface.co/Xenova/m2m100_418M/resolve/main/onnx/decoder_model_merged_quantized.onnx",
+                    fileName = "decoder_model_merged_quantized.onnx",
+                    expectedSizeBytes = 344_128_178L,
+                    sha256 = "007654bcabb6cea6fd3bde34ce933137b431330b3755781145d7b6906270b45a"
+                ),
+                SharedTranslationComponentFile(
+                    role = "tokenizer",
+                    downloadUrl = "https://huggingface.co/Xenova/m2m100_418M/resolve/main/tokenizer.json",
+                    fileName = "tokenizer.json",
+                    expectedSizeBytes = 7_988_527L,
+                    sha256 = "03d9e111731c2d71f39a2c2a88499743e4c251385d07f0384b4349a23ba54363"
+                ),
+                SharedTranslationComponentFile(
+                    role = "vocab",
+                    downloadUrl = "https://huggingface.co/Xenova/m2m100_418M/resolve/main/vocab.json",
+                    fileName = "vocab.json",
+                    expectedSizeBytes = 3_708_092L,
+                    sha256 = "b6e77e474aeea8f441363aca7614317c06381f3eacfe10fb9856d5081d1074cc"
+                )
+            )
+        ),
+
         // ==================== 4. INPAINTING MODELS (TEXT REMOVAL) ====================
         SharedTranslationModelSpec(
             id = "lama_manga_int8",
@@ -621,6 +678,7 @@ object SharedTranslationCatalog {
             modelSubdir = "inpaint_lama_fp16",
             expectedSizeBytes = 108_818_588L,
             inputSize = 512,
+            desktopRecommended = true,
             components = listOf(
                 SharedTranslationComponentFile(
                     role = "inpainter",
@@ -642,10 +700,38 @@ object SharedTranslationCatalog {
     fun defaultForPurpose(purpose: SharedTranslationPurpose): SharedTranslationModelSpec =
         models.firstOrNull { it.purpose == purpose && it.isDefault } ?: models.first { it.purpose == purpose }
 
-    fun resolveTranslatorIdForLanguage(langCode: String): String? = when (langCode.trim().lowercase()) {
-        "ja", "jp", "jpn" -> "opus_mt_ja_en_int8"
-        "ko", "kor" -> "opus_mt_ko_en_int8"
-        "zh", "zh-cn", "zh-tw", "zh-hans", "zh-hant", "zho" -> "opus_mt_zh_en_int8"
-        else -> null
+    val ALL_SUPPORTED_TARGET_CODES: List<String> = listOf("en", "id", "es", "pt", "fr", "vi", "ar", "tr", "ru", "th")
+
+    fun resolveTranslatorIdForLanguage(langCode: String, targetLangCode: String = "en"): String? {
+        val target = targetLangCode.trim().lowercase()
+        if (target != "en") {
+            return "m2m100_418m_q8"
+        }
+        return when (langCode.trim().lowercase()) {
+            "ja", "jp", "jpn" -> "opus_mt_ja_en_int8"
+            "ko", "kor" -> "opus_mt_ko_en_int8"
+            "zh", "zh-cn", "zh-tw", "zh-hans", "zh-hant", "zho" -> "opus_mt_zh_en_int8"
+            else -> null
+        }
+    }
+
+    fun resolveModelsForTargetLanguage(targetLangCode: String): List<SharedTranslationModelSpec> {
+        val code = targetLangCode.trim().lowercase().ifBlank { "en" }
+        return models.filter {
+            it.purpose == SharedTranslationPurpose.TRANSLATION &&
+                it.supportedTargetCodes.any { t -> t.equals(code, ignoreCase = true) }
+        }
+    }
+
+    fun resolveDesktopRecommendedModels(): List<SharedTranslationModelSpec> =
+        models.filter { it.desktopRecommended }
+
+    fun targetLanguageCoverageSummary(targetLangCode: String): String {
+        val code = targetLangCode.trim().lowercase().ifBlank { "en" }
+        return if (code == "en") {
+            "Offline OPUS-MT (JA/KO/ZH → EN) + M2M100 418M MIT (Desktop) + Free Online / API"
+        } else {
+            "Multilingual M2M100 418M MIT (Desktop) + Free Online / API (OPUS-MT offline packs are EN-only)"
+        }
     }
 }

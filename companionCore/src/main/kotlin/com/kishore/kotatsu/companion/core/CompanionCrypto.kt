@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.math.BigInteger
 import java.security.KeyFactory
+import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -15,11 +16,15 @@ import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
 import java.text.SimpleDateFormat
+import java.util.Base64
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
@@ -79,6 +84,93 @@ object CompanionCrypto {
         val ab = a.toByteArray(Charsets.UTF_8)
         val bb = b.toByteArray(Charsets.UTF_8)
         return MessageDigest.isEqual(ab, bb)
+    }
+
+    fun formatShortVerificationCode(certSha256: String): String {
+        val clean = certSha256.trim().uppercase(Locale.US).replace(":", "").filter { it in '0'..'9' || it in 'A'..'F' }
+        if (clean.length < 8) return "----"
+        return "${clean.substring(0, 4)}-${clean.substring(4, 8)}"
+    }
+
+    fun generateEcdhP256KeyPair(): KeyPair {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"), secureRandom)
+        return kpg.generateKeyPair()
+    }
+
+    /**
+     * Derives a channel-bound 32-byte pairing key from ECDH P-256 shared secret,
+     * the normalized 8-character pairing code (stretched with PBKDF2-HMAC-SHA256),
+     * the server TLS certificate SHA-256 fingerprint, and a one-time server nonce.
+     * Channel binding prevents MITM relay attacks and raises offline guessing cost.
+     */
+    fun deriveChannelBoundPairingKey(
+        privateKey: PrivateKey,
+        peerPublicKeyDerBase64: String,
+        normalizedCode: String,
+        serverCertSha256: String,
+        challengeNonce: String
+    ): ByteArray {
+        val peerPubBytes = Base64.getDecoder().decode(peerPublicKeyDerBase64.trim())
+        val peerPubKey = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(peerPubBytes))
+        val ka = KeyAgreement.getInstance("ECDH")
+        ka.init(privateKey)
+        ka.doPhase(peerPubKey, true)
+        val ecdhSecret = ka.generateSecret()
+
+        val normFp = serverCertSha256.trim().lowercase(Locale.US).replace(":", "")
+        val saltInput = "kotatsu-pair-v2|$normFp|$challengeNonce".toByteArray(Charsets.UTF_8)
+        val salt = MessageDigest.getInstance("SHA-256").digest(
+            saltInput + "|".toByteArray(Charsets.UTF_8) + ecdhSecret
+        )
+        val spec = PBEKeySpec(normalizedCode.toCharArray(), salt, 10_000, 256)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    fun computePairingProofHmac(
+        pairingKey: ByteArray,
+        challengeId: String,
+        deviceId: String,
+        clientPublicKeyBase64: String,
+        serverPublicKeyBase64: String,
+        serverCertSha256: String,
+        challengeNonce: String
+    ): String {
+        val normFp = serverCertSha256.trim().lowercase(Locale.US).replace(":", "")
+        val transcript = listOf(
+            "kotatsu-pair-v2",
+            challengeId,
+            deviceId,
+            clientPublicKeyBase64,
+            serverPublicKeyBase64,
+            normFp,
+            challengeNonce
+        ).joinToString("|")
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(pairingKey, "HmacSHA256"))
+        return Base64.getEncoder().encodeToString(mac.doFinal(transcript.toByteArray(Charsets.UTF_8)))
+    }
+
+    fun wrapSecretWithKey(key32: ByteArray, plaintext: String): String {
+        val iv = ByteArray(12).also { secureRandom.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key32, "AES"), GCMParameterSpec(128, iv))
+        val sealed = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        return "v2:${Base64.getEncoder().encodeToString(iv)}:${Base64.getEncoder().encodeToString(sealed)}"
+    }
+
+    fun unwrapSecretWithKey(key32: ByteArray, wrapped: String): String {
+        val parts = wrapped.split(':')
+        require(parts.size == 3 && parts[0] == "v2") { "Invalid encrypted token envelope." }
+        val iv = Base64.getDecoder().decode(parts[1])
+        val sealed = Base64.getDecoder().decode(parts[2])
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key32, "AES"), GCMParameterSpec(128, iv))
+        return String(cipher.doFinal(sealed), Charsets.UTF_8)
     }
 
     fun certificateFingerprintSha256(cert: X509Certificate): String =

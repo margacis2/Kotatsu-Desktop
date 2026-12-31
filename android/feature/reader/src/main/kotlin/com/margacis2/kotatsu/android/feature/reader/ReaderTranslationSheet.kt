@@ -1,6 +1,8 @@
 package com.margacis2.kotatsu.android.feature.reader
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -296,6 +298,23 @@ internal fun ReaderTranslationSheet(
                     checked = settings.freeOnlineTranslateEnabled,
                     onCheckedChange = { db.updateSettings(settings.copy(freeOnlineTranslateEnabled = it)) }
                 )
+            }
+
+            // Target language selector (English + 9 additional languages)
+            val activeLang = com.margacis2.kotatsu.android.core.common.AndroidTranslationTargetLanguage.fromCode(settings.translationTargetLang)
+            Text(
+                "Target Language: ${activeLang.label} (${activeLang.code})",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(com.margacis2.kotatsu.android.core.common.AndroidTranslationTargetLanguage.entries) { lang ->
+                    FilterChip(
+                        selected = activeLang == lang,
+                        onClick = { db.updateSettings(settings.copy(translationTargetLang = lang.code)) },
+                        label = { Text(lang.label, maxLines = 1) }
+                    )
+                }
             }
 
             // Primary Page & Chapter Actions

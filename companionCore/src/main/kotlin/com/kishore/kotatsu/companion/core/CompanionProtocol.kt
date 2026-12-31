@@ -153,12 +153,23 @@ data class CompanionDiscoveryBeacon(
 )
 
 @Serializable
+data class PairChallengeResponse(
+    val challengeId: String,
+    val nonce: String,
+    val serverEphemeralPubKey: String,
+    val certSha256: String
+)
+
+@Serializable
 data class PairExchangeRequest(
-    val code: String,
+    val code: String = "",
     val deviceId: String,
     val deviceName: String,
     val platform: String = "ANDROID",
-    val appVersion: String = "1.0.3"
+    val appVersion: String = "1.0.3",
+    val challengeId: String = "",
+    val clientEphemeralPubKey: String = "",
+    val pairingProofHmac: String = ""
 )
 
 @Serializable
@@ -167,6 +178,7 @@ data class PairExchangeResponse(
     val accepted: Boolean,
     val deviceId: String = "",
     val deviceToken: String = "",
+    val encryptedDeviceToken: String = "",
     val pcName: String = "",
     val serverCertSha256: String = "",
     val errorMessage: String? = null,

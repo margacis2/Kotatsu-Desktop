@@ -42,15 +42,41 @@ data class DesktopHardwareSnapshot(
 private data class StaticHostHardware(
     val cpuName: String,
     val gpuName: String,
-    val gpuVramMb: Long
+    val gpuVramMb: Long,
+    val osName: String = System.getProperty("os.name").orEmpty().ifBlank { "Windows" },
+    val arch: String = System.getProperty("os.arch").orEmpty().ifBlank { "amd64" },
+    val vulkanAvailable: Boolean = false,
+    val openClAvailable: Boolean = false,
+    val cudaAvailable: Boolean = false,
+    val screenWidthPx: Int = 1920,
+    val screenHeightPx: Int = 1080,
+    val refreshRateHz: Float = 60f
 )
 
 object DesktopHardwareMonitor {
     private val cachedStatic = AtomicReference<StaticHostHardware?>(null)
+    private val staticWarmupInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private val cachedLiveGpu = AtomicReference<Pair<Long, Quadruple<String, Int, Long, Long>>?>(null)
     private val gpuRefreshInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var nvidiaSmiAvailable: Boolean? = null
+
+    private fun warmupStaticHardwareAsync() {
+        if (cachedStatic.get() != null) return
+        if (!staticWarmupInFlight.compareAndSet(false, true)) return
+        val t = Thread {
+            try {
+                if (cachedStatic.get() == null) {
+                    cachedStatic.compareAndSet(null, queryStaticHardware())
+                }
+            } finally {
+                staticWarmupInFlight.set(false)
+            }
+        }
+        t.isDaemon = true
+        t.name = "kotatsu-hw-static-warmup"
+        t.start()
+    }
 
     private fun refreshLiveGpuCacheAsync() {
         val prev = cachedLiveGpu.get()
@@ -72,11 +98,19 @@ object DesktopHardwareMonitor {
         t.start()
     }
 
-    suspend fun sampleSnapshot(preferGpu: Boolean = true): DesktopHardwareSnapshot = withContext(Dispatchers.IO) {
+    suspend fun sampleSnapshot(preferGpu: Boolean = true, forceRefresh: Boolean = false): DesktopHardwareSnapshot = withContext(Dispatchers.IO) {
+        if (cachedStatic.get() == null) {
+            cachedStatic.compareAndSet(null, queryStaticHardware())
+        }
         val base = sampleSnapshotBlocking(preferGpu)
-        val gpuMetrics = queryLiveNvidiaMetrics() ?: queryWindowsGenericGpuMetrics()
-        if (gpuMetrics != null) {
-            cachedLiveGpu.set(System.currentTimeMillis() to gpuMetrics)
+        val now = System.currentTimeMillis()
+        val cachedGpu = cachedLiveGpu.get()
+        val gpuMetrics = if (!forceRefresh && cachedGpu != null && now - cachedGpu.first < 1800L) {
+            cachedGpu.second
+        } else {
+            (queryLiveNvidiaMetrics() ?: queryWindowsGenericGpuMetrics())?.also {
+                cachedLiveGpu.set(System.currentTimeMillis() to it)
+            }
         }
         val effectiveGpuName = gpuMetrics?.first?.takeIf { it.isNotBlank() } ?: base.gpuName
         val effectiveGpuVramMb = gpuMetrics?.third?.takeIf { it > 0L } ?: base.gpuVramMb
@@ -150,7 +184,18 @@ object DesktopHardwareMonitor {
     /** Non-suspending best-effort snapshot for synchronous endpoints & Compose initial state. */
     fun sampleSnapshotBlocking(preferGpu: Boolean = true): DesktopHardwareSnapshot {
         val osBean = ManagementFactory.getOperatingSystemMXBean()
-        val staticHw = cachedStatic.get() ?: queryStaticHardware().also { cachedStatic.compareAndSet(null, it) }
+        val staticHw = cachedStatic.get() ?: run {
+            if (java.awt.EventQueue.isDispatchThread()) {
+                warmupStaticHardwareAsync()
+                StaticHostHardware(
+                    cpuName = System.getenv("PROCESSOR_IDENTIFIER").orEmpty().ifBlank { "Detecting CPU..." },
+                    gpuName = "Detecting GPU...",
+                    gpuVramMb = 0L
+                )
+            } else {
+                queryStaticHardware().also { cachedStatic.compareAndSet(null, it) }
+            }
+        }
         val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
         val rawSysCpu = readOsDoubleMetric(osBean, "getCpuLoad", "getSystemCpuLoad")
@@ -171,14 +216,6 @@ object DesktopHardwareMonitor {
         val homeDir = runCatching { File(System.getProperty("user.home")) }.getOrNull()
         val availStorageMb = (homeDir?.usableSpace ?: 0L) / (1024L * 1024L)
         val totalStorageMb = (homeDir?.totalSpace ?: 0L) / (1024L * 1024L)
-        val (scrW, scrH, hz) = runCatching {
-            val dm = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.displayMode
-            Triple(dm.width.coerceAtLeast(800), dm.height.coerceAtLeast(600), dm.refreshRate.takeIf { it > 0 }?.toFloat() ?: 60f)
-        }.getOrDefault(Triple(1920, 1080, 60f))
-        val isWin = System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
-        val vulkanAvail = isWin && File("C:\\Windows\\System32\\vulkan-1.dll").exists()
-        val openClAvail = isWin && File("C:\\Windows\\System32\\OpenCL.dll").exists()
-        val cudaAvail = isWin && (File("C:\\Windows\\System32\\nvcuda.dll").exists() || findNvidiaSmiExecutable() != null)
 
         refreshLiveGpuCacheAsync()
         val cachedGpu = cachedLiveGpu.get()?.takeIf { System.currentTimeMillis() - it.first < 15_000L }?.second
@@ -201,17 +238,17 @@ object DesktopHardwareMonitor {
             gpuUsedVramMb = effectiveGpuUsedVram,
             gpuLoadPercent = effectiveGpuLoad,
             directMlAvailable = dmlReady,
-            osName = System.getProperty("os.name").orEmpty().ifBlank { "Windows" },
-            arch = System.getProperty("os.arch").orEmpty().ifBlank { "amd64" },
-            cudaAvailable = cudaAvail,
-            vulkanAvailable = vulkanAvail,
-            openClAvailable = openClAvail,
+            osName = staticHw.osName,
+            arch = staticHw.arch,
+            cudaAvailable = staticHw.cudaAvailable,
+            vulkanAvailable = staticHw.vulkanAvailable,
+            openClAvailable = staticHw.openClAvailable,
             onnxProviders = OnnxRuntimeLoader.queryAvailableProviders(),
             availableStorageMb = availStorageMb,
             totalStorageMb = totalStorageMb,
-            screenWidthPx = scrW,
-            screenHeightPx = scrH,
-            refreshRateHz = hz
+            screenWidthPx = staticHw.screenWidthPx,
+            screenHeightPx = staticHw.screenHeightPx,
+            refreshRateHz = staticHw.refreshRateHz
         )
     }
 
@@ -236,40 +273,58 @@ object DesktopHardwareMonitor {
     }
 
     private fun queryStaticHardware(): StaticHostHardware {
-        val isWin = System.getProperty("os.name").orEmpty().contains("win", ignoreCase = true)
+        val osName = System.getProperty("os.name").orEmpty().ifBlank { "Windows" }
+        val arch = System.getProperty("os.arch").orEmpty().ifBlank { "amd64" }
+        val isWin = osName.contains("win", ignoreCase = true)
+        val (scrW, scrH, hz) = runCatching {
+            val dm = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.displayMode
+            Triple(dm.width.coerceAtLeast(800), dm.height.coerceAtLeast(600), dm.refreshRate.takeIf { it > 0 }?.toFloat() ?: 60f)
+        }.getOrDefault(Triple(1920, 1080, 60f))
         if (!isWin) {
             return StaticHostHardware(
-                cpuName = System.getenv("PROCESSOR_IDENTIFIER") ?: "${System.getProperty("os.arch")} CPU",
+                cpuName = System.getenv("PROCESSOR_IDENTIFIER") ?: "$arch CPU",
                 gpuName = "Host GPU",
-                gpuVramMb = 0L
+                gpuVramMb = 0L,
+                osName = osName,
+                arch = arch,
+                screenWidthPx = scrW,
+                screenHeightPx = scrH,
+                refreshRateHz = hz
             )
         }
 
-        val cpuName = runRegQuery(
-            "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-            "/v",
-            "ProcessorNameString"
-        )?.lineSequence()
-            ?.firstOrNull { it.contains("ProcessorNameString") }
-            ?.substringAfter("REG_SZ")
-            ?.trim()
-            ?.replace(Regex("\\s+"), " ")
-            ?.takeIf { it.isNotBlank() }
-            ?: System.getenv("PROCESSOR_IDENTIFIER").orEmpty().ifBlank { "Windows x64 CPU" }
+        val cpuFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+            runRegQuery(
+                "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                "/v",
+                "ProcessorNameString"
+            )?.lineSequence()
+                ?.firstOrNull { it.contains("ProcessorNameString") }
+                ?.substringAfter("REG_SZ")
+                ?.trim()
+                ?.replace(Regex("\\s+"), " ")
+                ?.takeIf { it.isNotBlank() }
+                ?: System.getenv("PROCESSOR_IDENTIFIER").orEmpty().ifBlank { "Windows x64 CPU" }
+        }
+        val descFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+            runRegQuery(
+                "HKLM\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                "/s",
+                "/v",
+                "DriverDesc"
+            ).orEmpty()
+        }
+        val memFuture = java.util.concurrent.CompletableFuture.supplyAsync {
+            runRegQuery(
+                "HKLM\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+                "/s",
+                "/v",
+                "HardwareInformation.qwMemorySize"
+            ).orEmpty()
+        }
 
-        val descOutput = runRegQuery(
-            "HKLM\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
-            "/s",
-            "/v",
-            "DriverDesc"
-        ).orEmpty()
-        val memOutput = runRegQuery(
-            "HKLM\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
-            "/s",
-            "/v",
-            "HardwareInformation.qwMemorySize"
-        ).orEmpty()
-
+        val descOutput = runCatching { descFuture.get(950, TimeUnit.MILLISECONDS) }.getOrDefault("")
+        val memOutput = runCatching { memFuture.get(950, TimeUnit.MILLISECONDS) }.getOrDefault("")
         val adapters = parseDisplayRegistryAdapters(descOutput, memOutput)
         val bestAdapter = adapters
             .sortedWith(
@@ -284,10 +339,24 @@ object DesktopHardwareMonitor {
             )
             .firstOrNull()
 
+        val vulkanAvail = File("C:\\Windows\\System32\\vulkan-1.dll").exists()
+        val openClAvail = File("C:\\Windows\\System32\\OpenCL.dll").exists()
+        val cudaAvail = File("C:\\Windows\\System32\\nvcuda.dll").exists() || findNvidiaSmiExecutable() != null
+        val cpuName = runCatching { cpuFuture.get(900, TimeUnit.MILLISECONDS) }
+            .getOrElse { System.getenv("PROCESSOR_IDENTIFIER").orEmpty().ifBlank { "Windows x64 CPU" } }
+
         return StaticHostHardware(
             cpuName = cpuName,
             gpuName = bestAdapter?.first ?: "Integrated Display Adapter",
-            gpuVramMb = bestAdapter?.second ?: 0L
+            gpuVramMb = bestAdapter?.second ?: 0L,
+            osName = osName,
+            arch = arch,
+            vulkanAvailable = vulkanAvail,
+            openClAvailable = openClAvail,
+            cudaAvailable = cudaAvail,
+            screenWidthPx = scrW,
+            screenHeightPx = scrH,
+            refreshRateHz = hz
         )
     }
 

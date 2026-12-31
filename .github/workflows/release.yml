@@ -22,11 +22,44 @@ jobs:
       - name: Build Minified Windows MSI, Portable & JAR
         run: ./gradlew :desktopApp:packageReleaseMsi :desktopApp:createReleaseDistributable :desktopApp:packageReleaseUberJarForCurrentOS
 
+      - name: Verify Bundled Windows x64 Runtime
+        shell: pwsh
+        run: |
+          $appDir = "desktopApp/build/compose/releases/main-release/app/KotatsuDesktop"
+          $required = @(
+            "KotatsuDesktop.exe",
+            "runtime/release",
+            "runtime/bin/server/jvm.dll",
+            "runtime/bin/jli.dll",
+            "runtime/bin/java.dll",
+            "runtime/bin/vcruntime140.dll",
+            "runtime/bin/vcruntime140_1.dll",
+            "runtime/bin/msvcp140.dll",
+            "runtime/lib/modules",
+            "app/KotatsuDesktop.cfg",
+            "app/skiko-windows-x64.dll"
+          )
+          foreach ($rel in $required) {
+            $p = Join-Path $appDir $rel
+            if (-not (Test-Path $p) -or (Get-Item $p).Length -eq 0) {
+              throw "Missing or empty runtime file in release bundle: $p"
+            }
+          }
+          $relContent = Get-Content (Join-Path $appDir "runtime/release") -Raw
+          if ($relContent -notmatch "java\.instrument") {
+            throw "java.instrument module missing from runtime/release"
+          }
+          if ($relContent -notmatch "jdk\.accessibility") {
+            throw "jdk.accessibility module missing from runtime/release"
+          }
+          Write-Host "Release Windows x64 runtime verification passed."
+
       - name: Package Windows Release Artifacts
         shell: pwsh
         run: |
-          $ver = "1.0.3"
+          $ver = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME.Substring(1) } else { "1.0.4" }
           $msi = Get-ChildItem "desktopApp/build/compose/releases/main-release/msi/*.msi" | Select-Object -First 1
+          if (-not $msi) { throw "MSI artifact not found!" }
           Copy-Item $msi.FullName "Kotatsu-Redo-Fork-$ver-Windows-x64.msi" -Force
           Compress-Archive -Path "desktopApp/build/compose/releases/main-release/app/KotatsuDesktop" -DestinationPath "Kotatsu-Redo-Fork-$ver-Windows-x64-Portable.zip" -Force
 

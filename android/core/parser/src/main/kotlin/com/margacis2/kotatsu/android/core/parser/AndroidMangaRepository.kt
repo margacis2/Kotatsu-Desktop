@@ -110,7 +110,11 @@ class AndroidMangaRepository(
         "DOUJINDESU_MANHWA",
         "MANGAWORLDADULT",
         "PORNHWASCANS",
-        "LUNARHENTAI"
+        "LUNARHENTAI",
+        "TOONILY",
+        "TOONILYME",
+        "TOONILYNET",
+        "TOONILY_NET"
     )
 
     init {
@@ -213,8 +217,9 @@ class AndroidMangaRepository(
     fun isNsfwSource(source: MangaParserSource): Boolean {
         if (source.contentType == ContentType.HENTAI) return true
         if (source.name in nsfwOverrideSourceNames) return true
+        if (source.name.contains("TOONILY", ignoreCase = true)) return true
         val combined = "${source.name} ${source.title}".lowercase()
-        return nsfwKeywords.any { combined.contains(it) }
+        return nsfwKeywords.any { combined.contains(it) } || combined.contains("toonily")
     }
 
     fun isNsfwManga(manga: Manga): Boolean {
@@ -832,25 +837,48 @@ class AndroidMangaRepository(
         skipOpenCircuits: Boolean = false
     ): List<MangaParserSource> = coordinator.orderSources(sources, skipOpenCircuits = skipOpenCircuits)
 
+    fun resolvePreferredSortOrder(rawName: String = db.settings.value.defaultCatalogSortName): SortOrder =
+        when (rawName.trim().uppercase()) {
+            "NEWEST" -> SortOrder.NEWEST
+            "UPDATED" -> SortOrder.UPDATED
+            "POPULARITY" -> SortOrder.POPULARITY
+            "RATING" -> SortOrder.RATING
+            "ALPHABETICAL" -> SortOrder.ALPHABETICAL
+            "RELEVANCE" -> SortOrder.RELEVANCE
+            else -> SortOrder.NEWEST
+        }
+
     fun observeDiscoverFeed(
         selectedLanguages: Set<String> = db.settings.value.selectedBrowseLanguages,
         hideNsfw: Boolean = db.settings.value.hideNsfw,
+        contentTypeFilter: ContentType? = null,
+        preferredSort: SortOrder = resolvePreferredSortOrder(),
         forceRefresh: Boolean = false
     ): Flow<DiscoverFeedState> {
-        val pool = getCatalogSources(
+        val basePool = getCatalogSources(
             selectedLanguages = selectedLanguages,
             hideNsfw = hideNsfw,
             includeDisabled = false
         )
+        val pool = when (contentTypeFilter) {
+            null -> basePool
+            ContentType.HENTAI -> basePool.filter { isNsfwSource(it) }
+            else -> basePool.filter { it.contentType == contentTypeFilter }
+        }
+        val feedKey = "${selectedLanguages.sorted().joinToString(",")}|${contentTypeFilter?.name ?: "ALL"}"
         return coordinator.streamMultiSourceDiscover(
             repo = this,
             sources = pool,
             hideNsfw = hideNsfw,
-            forceRefresh = forceRefresh
+            preferredSort = preferredSort,
+            feedKey = feedKey,
+            forceRefresh = forceRefresh,
+            maxSources = if (contentTypeFilter != null) 48 else 40
         )
     }
 
     fun clearDiscoverCache() {
+        coordinator.clearInMemorySnapshots()
         coordinator.discoverCache.clearAll()
         coordinator.detailsCache.clear()
         coordinator.pagesCache.clear()

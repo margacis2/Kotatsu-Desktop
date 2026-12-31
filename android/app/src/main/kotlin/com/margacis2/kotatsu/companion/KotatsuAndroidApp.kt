@@ -29,6 +29,10 @@ import com.margacis2.kotatsu.android.core.parser.AndroidMangaRepository
 import com.margacis2.kotatsu.android.core.reader.ReaderPageSource
 import com.margacis2.kotatsu.android.core.sync.CompanionBackgroundSyncWorker
 import com.margacis2.kotatsu.android.core.sync.TransferManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Date
 import java.util.concurrent.TimeUnit
@@ -57,36 +61,10 @@ class KotatsuAndroidApp : Application(), Configuration.Provider {
                 }
             })
             .build()
-    lateinit var database: KotatsuAndroidDatabase
-        private set
-    lateinit var networkStack: AndroidNetworkStack
-        private set
-    lateinit var mangaRepo: AndroidMangaRepository
-        private set
-    lateinit var downloadRepo: DownloadRepository
-        private set
-    lateinit var transferManager: TransferManager
-        private set
-    lateinit var colorManager: AndroidColorizationManager
-        private set
-    lateinit var panelDetector: AndroidPanelDetector
-        private set
-    lateinit var translationManager: MangaTranslationManager
-        private set
-    lateinit var imageLoader: ImageLoader
-        private set
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    override fun onCreate() {
-        super.onCreate()
-        installCrashRecorder()
-        database = KotatsuAndroidDatabase.getInstance(this)
-        networkStack = AndroidNetworkStack.getInstance(this, database)
-        mangaRepo = AndroidMangaRepository.getInstance(this, database, networkStack)
-        downloadRepo = DownloadRepository.getInstance(this)
-        downloadRepo.ensureNotificationChannel()
-        transferManager = TransferManager.getInstance(this)
-        transferManager.ensureNotificationChannel()
-        val accessorFactory: suspend (com.margacis2.kotatsu.android.core.common.AndroidChapterEntity) -> Result<AndroidColorizationManager.ChapterPageAccessor> = { ch ->
+    private val sharedAccessorFactory: suspend (com.margacis2.kotatsu.android.core.common.AndroidChapterEntity) -> Result<AndroidColorizationManager.ChapterPageAccessor> =
+        { ch ->
             ReaderPageSource.open(this@KotatsuAndroidApp, ch, networkStack, mangaRepo).map { src ->
                 object : AndroidColorizationManager.ChapterPageAccessor {
                     override val pageCount: Int get() = src.pageCount
@@ -97,12 +75,54 @@ class KotatsuAndroidApp : Application(), Configuration.Provider {
                 }
             }
         }
-        colorManager = AndroidColorizationManager.getInstance(this)
-        colorManager.setChapterAccessorFactory(accessorFactory)
-        translationManager = MangaTranslationManager.getInstance(this)
-        translationManager.setChapterAccessorFactory(accessorFactory)
-        panelDetector = AndroidPanelDetector(database)
-        imageLoader = networkStack.buildCoilImageLoader()
+
+    private val databaseLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        KotatsuAndroidDatabase.getInstance(this)
+    }
+    private val networkStackLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AndroidNetworkStack.getInstance(this, database)
+    }
+    private val mangaRepoLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AndroidMangaRepository.getInstance(this, database, networkStack)
+    }
+    private val downloadRepoLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        DownloadRepository.getInstance(this).apply { ensureNotificationChannel() }
+    }
+    private val transferManagerLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        TransferManager.getInstance(this).apply { ensureNotificationChannel() }
+    }
+    private val colorManagerLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AndroidColorizationManager.getInstance(this).apply {
+            setChapterAccessorFactory(sharedAccessorFactory)
+        }
+    }
+    private val panelDetectorLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AndroidPanelDetector(database)
+    }
+    private val translationManagerLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        MangaTranslationManager.getInstance(this).apply {
+            setChapterAccessorFactory(sharedAccessorFactory)
+        }
+    }
+    private val imageLoaderLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        networkStack.buildCoilImageLoader()
+    }
+
+    val database: KotatsuAndroidDatabase by databaseLazy
+    val networkStack: AndroidNetworkStack by networkStackLazy
+    val mangaRepo: AndroidMangaRepository by mangaRepoLazy
+    val downloadRepo: DownloadRepository by downloadRepoLazy
+    val transferManager: TransferManager by transferManagerLazy
+    val colorManager: AndroidColorizationManager by colorManagerLazy
+    val panelDetector: AndroidPanelDetector by panelDetectorLazy
+    val translationManager: MangaTranslationManager by translationManagerLazy
+    val imageLoader: ImageLoader by imageLoaderLazy
+
+    override fun onCreate() {
+        super.onCreate()
+        installCrashRecorder()
+        coil3.SingletonImageLoader.setSafe { imageLoader }
+        val db = database
 
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             private var startedCount = 0
@@ -121,8 +141,15 @@ class KotatsuAndroidApp : Application(), Configuration.Provider {
             override fun onActivityDestroyed(a: android.app.Activity) = Unit
         })
 
-        runCatching { scheduleBackgroundSync() }
-        runCatching { scheduleFavoriteUpdatesCheck() }
+        // Defer secondary DB hydration, repository/notification channels, and WorkManager scheduling off the main startup frame
+        appScope.launch {
+            db.awaitInitialLoad()
+            runCatching { mangaRepo }
+            runCatching { downloadRepo }
+            runCatching { transferManager }
+            runCatching { scheduleBackgroundSync() }
+            runCatching { scheduleFavoriteUpdatesCheck() }
+        }
     }
 
     private fun crashLogFile(): File = File(filesDir, "last_crash.txt")
@@ -164,9 +191,9 @@ class KotatsuAndroidApp : Application(), Configuration.Provider {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
-            runCatching { colorManager.releaseIdleMemory() }
-            runCatching { translationManager.releaseIdleMemory() }
-            runCatching { panelDetector.closeSession() }
+            if (colorManagerLazy.isInitialized()) runCatching { colorManager.releaseIdleMemory() }
+            if (translationManagerLazy.isInitialized()) runCatching { translationManager.releaseIdleMemory() }
+            if (panelDetectorLazy.isInitialized()) runCatching { panelDetector.closeSession() }
         }
     }
 

@@ -14,7 +14,7 @@ import java.sql.DriverManager
  * so reading progress updates, bookmarks, and library edits never rewrite the entire multi-MB store.
  */
 internal class SqliteUserDataBackend(
-    appDir: File,
+    private val appDir: File,
     private val json: Json
 ) {
     val dbFile: File = File(appDir, "kotatsu.db")
@@ -215,8 +215,9 @@ internal class SqliteUserDataBackend(
         conn.prepareStatement("SELECT json FROM app_settings WHERE id = 1").use { ps ->
             ps.executeQuery().use { rs ->
                 if (rs.next()) {
-                    settings = runCatching { json.decodeFromString<AppSettings>(rs.getString(1)) }
+                    val decoded = runCatching { json.decodeFromString<AppSettings>(rs.getString(1)) }
                         .getOrDefault(AppSettings())
+                    settings = DesktopSecretVault.decryptSettingsSecrets(appDir, decoded)
                 }
             }
         }
@@ -326,7 +327,7 @@ internal class SqliteUserDataBackend(
             ps.executeQuery().use { rs ->
                 while (rs.next()) {
                     val devId = rs.getString(1)
-                    val tok = rs.getString(2).orEmpty()
+                    val tok = DesktopSecretVault.decrypt(appDir, rs.getString(2).orEmpty())
                     runCatching { json.decodeFromString<PairedDeviceInfo>(rs.getString(3)) }.getOrNull()?.let {
                         pairedDevices.add(it)
                         if (tok.isNotBlank()) deviceTokens[devId] = tok
@@ -581,9 +582,26 @@ internal class SqliteUserDataBackend(
         }
     }
 
+    /**
+     * O(1) single-row UPSERT used for high-frequency page-turn reading progress updates so we
+     * never hash or diff the full history list on every swipe.
+     */
+    fun upsertHistoryEntryFast(entry: ReadingHistoryEntry) = withConnection { conn ->
+        conn.prepareStatement(
+            "INSERT OR REPLACE INTO history(manga_id, updated_at, source_name, json) VALUES (?, ?, ?, ?)"
+        ).use { ps ->
+            ps.setLong(1, entry.manga.id)
+            ps.setLong(2, entry.updatedAt)
+            ps.setString(3, entry.manga.sourceName)
+            ps.setString(4, json.encodeToString(entry))
+            ps.executeUpdate()
+        }
+    }
+
     private fun persistSettings(conn: Connection, settings: AppSettings) {
+        val protected = DesktopSecretVault.encryptSettingsSecrets(appDir, settings)
         conn.prepareStatement("INSERT OR REPLACE INTO app_settings(id, json) VALUES (1, ?)").use { ps ->
-            ps.setString(1, json.encodeToString(settings))
+            ps.setString(1, json.encodeToString(protected))
             ps.executeUpdate()
         }
     }
@@ -728,7 +746,7 @@ internal class SqliteUserDataBackend(
         conn.prepareStatement("INSERT OR REPLACE INTO companion_devices(device_id, token, json) VALUES (?, ?, ?)").use { ps ->
             devices.forEach { dev ->
                 ps.setString(1, dev.deviceId)
-                ps.setString(2, tokens[dev.deviceId].orEmpty())
+                ps.setString(2, DesktopSecretVault.encrypt(appDir, tokens[dev.deviceId].orEmpty()))
                 ps.setString(3, json.encodeToString(dev))
                 ps.addBatch()
             }

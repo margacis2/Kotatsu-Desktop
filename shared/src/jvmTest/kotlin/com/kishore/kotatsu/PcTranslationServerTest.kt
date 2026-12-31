@@ -258,4 +258,33 @@ class PcTranslationServerTest {
             srv.stop()
         }
     }
+
+    @Test
+    fun browserCsrfGuards_rejectCrossOriginAndNonJsonPostRequests() {
+        val srv = PcTranslationServer()
+        val st = srv.start(PcTranslationServerConfig(bindLan = false, port = 0)).getOrThrow()
+        try {
+            val base = "http://127.0.0.1:${st.port}"
+            val textMedia = "text/plain; charset=utf-8".toMediaType()
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Origin", "https://evil.example")
+                    .get().build()
+            ).execute().use { assertEquals(403, it.code) }
+
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/capabilities")
+                    .header("Sec-Fetch-Site", "cross-site")
+                    .get().build()
+            ).execute().use { assertEquals(403, it.code) }
+
+            http.newCall(
+                Request.Builder().url("$base/api/v1/translate/chapter")
+                    .post("""{"mangaId":1,"chapterId":2,"pageCount":3}""".toRequestBody(textMedia))
+                    .build()
+            ).execute().use { assertEquals(415, it.code) }
+        } finally {
+            srv.stop()
+        }
+    }
 }

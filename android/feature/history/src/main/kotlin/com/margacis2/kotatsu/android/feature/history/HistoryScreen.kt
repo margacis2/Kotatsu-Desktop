@@ -1,5 +1,9 @@
 package com.margacis2.kotatsu.android.feature.history
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,6 +12,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -114,6 +121,7 @@ fun HistoryScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 title = {
                     Text(
                         when {
@@ -239,10 +247,15 @@ fun HistoryScreen(
                                 }
                             }
                             OutlinedCard(Modifier.weight(1f)) {
+                                val animatedPages by animateIntAsState(
+                                    targetValue = statsSummary.totalPagesRead,
+                                    animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+                                    label = "stats_pages_count"
+                                )
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text("Pages Read", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text(
-                                        com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.formatCompactNumber(statsSummary.totalPagesRead),
+                                        com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.formatCompactNumber(animatedPages),
                                         style = tabularStyle
                                     )
                                     Text(
@@ -256,9 +269,14 @@ fun HistoryScreen(
 
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedCard(Modifier.weight(1f)) {
+                                val animatedStreak by animateIntAsState(
+                                    targetValue = statsSummary.currentStreakDays,
+                                    animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing),
+                                    label = "stats_streak_count"
+                                )
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text("Current Streak", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text("${statsSummary.currentStreakDays}d", style = tabularStyle)
+                                    Text("${animatedStreak}d", style = tabularStyle)
                                     Text(
                                         "Best ${statsSummary.longestStreakDays}d",
                                         style = MaterialTheme.typography.labelSmall,
@@ -302,8 +320,13 @@ fun HistoryScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.Bottom
                                 ) {
-                                    sevenDayBars.forEach { bar ->
-                                        val fraction = if (bar.durationMs > 0L) (bar.durationMs.toFloat() / maxDayMs.toFloat()).coerceIn(0.10f, 1f) else 0.04f
+                                    sevenDayBars.forEachIndexed { barIdx, bar ->
+                                        val targetFraction = if (bar.durationMs > 0L) (bar.durationMs.toFloat() / maxDayMs.toFloat()).coerceIn(0.10f, 1f) else 0.04f
+                                        val animFraction by animateFloatAsState(
+                                            targetValue = targetFraction,
+                                            animationSpec = tween(durationMillis = 520 + (barIdx * 45), easing = FastOutSlowInEasing),
+                                            label = "stats_day_bar_$barIdx"
+                                        )
                                         val barColor = when {
                                             bar.isToday && bar.durationMs > 0L -> MaterialTheme.colorScheme.primary
                                             bar.isPeak -> MaterialTheme.colorScheme.tertiary
@@ -327,7 +350,7 @@ fun HistoryScreen(
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth(0.56f)
-                                                    .height((64f * fraction).dp)
+                                                    .height((64f * animFraction).dp)
                                                     .clip(RoundedCornerShape(topStart = 5.dp, topEnd = 5.dp))
                                                     .background(barColor)
                                             )
@@ -426,9 +449,112 @@ fun HistoryScreen(
                                                     color = MaterialTheme.colorScheme.primary
                                                 )
                                             }
+                                            val animProg by animateFloatAsState(
+                                                targetValue = progress,
+                                                animationSpec = tween(durationMillis = 550 + (idx * 60), easing = FastOutSlowInEasing),
+                                                label = "stats_series_prog_$idx"
+                                            )
                                             LinearProgressIndicator(
-                                                progress = { progress },
-                                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp))
+                                                progress = { animProg },
+                                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Library Breakdown + Top Genres & Top Sources (Tsukimi-style animated cards)
+                        val favCount = mangaList.count { it.isFavorite }
+                        val readingCount = history.size
+                        val offlineChCount = chaptersByManga.values.flatten().count { it.isLocallyAvailable }
+                        val genreCounts = remember(mangaList, history) {
+                            val readIds = history.map { it.mangaId }.toSet()
+                            val map = LinkedHashMap<String, Int>()
+                            mangaList.filter { it.isFavorite || it.mangaId in readIds }.forEach { m ->
+                                m.tags.forEach { tag ->
+                                    val clean = tag.trim()
+                                    if (clean.isNotBlank()) map[clean] = (map[clean] ?: 0) + 1
+                                }
+                            }
+                            map.entries.sortedByDescending { it.value }.take(6)
+                        }
+                        val sourceCounts = remember(mangaList, history) {
+                            val readIds = history.map { it.mangaId }.toSet()
+                            val map = LinkedHashMap<String, Int>()
+                            mangaList.filter { it.isFavorite || it.mangaId in readIds }.forEach { m ->
+                                val clean = m.sourceName.trim()
+                                if (clean.isNotBlank()) map[clean] = (map[clean] ?: 0) + 1
+                            }
+                            map.entries.sortedByDescending { it.value }.take(5)
+                        }
+
+                        OutlinedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Library Overview", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("$favCount", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                                        Text("Favorites", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("$readingCount", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.secondary)
+                                        Text("Read", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("$offlineChCount", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.tertiary)
+                                        Text("Offline Ch", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                        }
+
+                        if (genreCounts.isNotEmpty()) {
+                            OutlinedCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Top Genres", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    val maxG = genreCounts.maxOf { it.value }.coerceAtLeast(1)
+                                    genreCounts.forEachIndexed { idx, (genre, count) ->
+                                        val frac by animateFloatAsState(
+                                            targetValue = (count.toFloat() / maxG.toFloat()).coerceIn(0.08f, 1f),
+                                            animationSpec = tween(durationMillis = 520 + (idx * 55), easing = FastOutSlowInEasing),
+                                            label = "stats_genre_$idx"
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text(genre, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("$count", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { frac },
+                                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (sourceCounts.isNotEmpty()) {
+                            OutlinedCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Top Sources", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    val maxS = sourceCounts.maxOf { it.value }.coerceAtLeast(1)
+                                    sourceCounts.forEachIndexed { idx, (srcName, count) ->
+                                        val frac by animateFloatAsState(
+                                            targetValue = (count.toFloat() / maxS.toFloat()).coerceIn(0.08f, 1f),
+                                            animationSpec = tween(durationMillis = 520 + (idx * 55), easing = FastOutSlowInEasing),
+                                            label = "stats_src_$idx"
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text(srcName, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("$count series", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { frac },
+                                                color = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp))
                                             )
                                         }
                                     }
@@ -465,42 +591,176 @@ fun HistoryScreen(
             }
         } else {
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            Column(
-                modifier = Modifier.padding(horizontal = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("Search reading history...") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                if (sources.size > 1) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        item {
-                            FilterChip(selected = sourceFilter == null, onClick = { sourceFilter = null }, label = { Text("All Sources") })
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val isLandscapeList = maxWidth >= 680.dp || (maxWidth > maxHeight && maxHeight < 560.dp)
+                val gridCols = if (maxWidth >= 980.dp) 3 else 2
+
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (isLandscapeList) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                placeholder = { Text("Search reading history...") },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.45f)
+                            )
+                            if (sources.size > 1) {
+                                LazyRow(
+                                    modifier = Modifier.weight(0.55f),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    item {
+                                        FilterChip(selected = sourceFilter == null, onClick = { sourceFilter = null }, label = { Text("All Sources") })
+                                    }
+                                    items(sources) { src ->
+                                        FilterChip(selected = sourceFilter == src, onClick = { sourceFilter = src }, label = { Text(src) })
+                                    }
+                                }
+                            }
                         }
-                        items(sources) { src ->
-                            FilterChip(selected = sourceFilter == src, onClick = { sourceFilter = src }, label = { Text(src) })
+                    } else {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                placeholder = { Text("Search reading history...") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (sources.size > 1) {
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    item {
+                                        FilterChip(selected = sourceFilter == null, onClick = { sourceFilter = null }, label = { Text("All Sources") })
+                                    }
+                                    items(sources) { src ->
+                                        FilterChip(selected = sourceFilter == src, onClick = { sourceFilter = src }, label = { Text(src) })
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            if (joined.isEmpty()) {
-                Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                    StatePlaceholderCard(
-                        title = "No Reading History",
-                        subtitle = "Chapters you read appear here. Removing history preserves your favorites and offline downloads."
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                    if (joined.isEmpty()) {
+                        Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+                            StatePlaceholderCard(
+                                title = "No Reading History",
+                                subtitle = "Chapters you read appear here. Removing history preserves your favorites and offline downloads."
+                            )
+                        }
+                    } else if (isLandscapeList) {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(gridCols),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            gridItems(joined, key = { it.first.mangaId }) { (entry, manga) ->
+                                val isSelected = entry.mangaId in selectedIds
+                                val chapters = chaptersByManga[manga.mangaId].orEmpty()
+                                val targetCh = chapters.firstOrNull { it.chapterId == entry.lastChapterId }
+                                val hasOffline = chapters.any { it.isLocallyAvailable }
+                                EditorialCard(cornerRadius = 12.dp) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .combinedClickable(
+                                                onClick = {
+                                                    if (selectedIds.isNotEmpty()) {
+                                                        selectedIds = if (isSelected) selectedIds - entry.mangaId else selectedIds + entry.mangaId
+                                                    } else {
+                                                        onOpenMangaDetails(manga)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    selectedIds = if (isSelected) selectedIds - entry.mangaId else selectedIds + entry.mangaId
+                                                }
+                                            )
+                                            .padding(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        MangaCoverArtwork(
+                                            localCoverPath = manga.coverPath,
+                                            remoteCoverUrl = manga.remoteCoverUrl,
+                                            title = manga.title,
+                                            refererUrl = manga.publicUrl,
+                                            modifier = Modifier.size(width = 48.dp, height = 68.dp)
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                manga.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                "${entry.lastChapterTitle.ifBlank { "Ch. ${entry.lastChapterNumber}" }} • p.${entry.lastPageIndex + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                buildString {
+                                                    append(manga.sourceName)
+                                                    if (hasOffline) append(" • Offline")
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (hasOffline) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        if (selectedIds.isNotEmpty()) {
+                                            Checkbox(
+                                                checked = isSelected,
+                                                onCheckedChange = { on ->
+                                                    selectedIds = if (on) selectedIds + entry.mangaId else selectedIds - entry.mangaId
+                                                }
+                                            )
+                                        } else {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                if (targetCh != null) {
+                                                    IconButton(
+                                                        onClick = { onOpenReader(manga, targetCh, entry.lastPageIndex) },
+                                                        modifier = Modifier.size(30.dp)
+                                                    ) {
+                                                        Icon(AppIcons.PlayArrow, "Continue Reading", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                                    }
+                                                }
+                                                IconButton(
+                                                    onClick = { deleteWithUndo(setOf(entry.mangaId), "Removed '${manga.title}' from history") },
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(AppIcons.Delete, "Delete History Entry", modifier = Modifier.size(18.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                     items(joined, key = { it.first.mangaId }) { (entry, manga) ->
                         val isSelected = entry.mangaId in selectedIds
                         val chapters = chaptersByManga[manga.mangaId].orEmpty()
@@ -591,6 +851,8 @@ fun HistoryScreen(
                         }
                     }
                 }
+            }
+            }
             }
         }
         }

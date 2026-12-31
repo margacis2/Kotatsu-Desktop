@@ -436,7 +436,7 @@ fun ReaderScreen(
                 if (activePc != null) {
                     scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                         runCatching {
-                            val api = com.margacis2.kotatsu.android.core.sync.CompanionApiClient(context, db, networkStack)
+                            val api = com.margacis2.kotatsu.android.core.sync.CompanionApiClient.getInstance(context, db, networkStack)
                             val remoteManifest = api.fetchRemoteArtifactManifest(activePc, src.chapter.chapterId).getOrNull()
                                 ?: return@runCatching
                             val localAll = colorManager.listLocalProcessedArtifacts(src.chapter.chapterId) +

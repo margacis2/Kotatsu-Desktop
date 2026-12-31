@@ -13,6 +13,27 @@ import java.net.URI
 object RemoteUrlSecurityValidator {
     const val MAX_REMOTE_RESPONSE_BYTES = 64L * 1024L * 1024L
 
+    /**
+     * IOException subclass for security policy blocks inside OkHttp interceptors.
+     * OkHttp's async `enqueue()` dispatcher only catches `IOException` and crashes the
+     * process on unchecked `RuntimeException`s (such as bare `SecurityException`).
+     */
+    class NetworkSecurityBlockedException(
+        message: String,
+        cause: Throwable? = null
+    ) : java.io.IOException(message, cause)
+
+    fun validateUriOrThrowIo(uri: URI, allowPrivateLan: Boolean = false) {
+        try {
+            validateUri(uri, allowPrivateLan)
+        } catch (sec: SecurityException) {
+            throw NetworkSecurityBlockedException(
+                sec.message ?: "Blocked by network security policy.",
+                sec
+            )
+        }
+    }
+
     fun validateUrlString(rawUrl: String, allowPrivateLan: Boolean = false): URI {
         val trimmed = rawUrl.trim()
         val uri = runCatching { URI(trimmed) }.getOrNull()
@@ -67,5 +88,42 @@ object RemoteUrlSecurityValidator {
             if ((b[0].toInt() and 0xFE) == 0xFC) return true
         }
         return false
+    }
+
+    /**
+     * Allows only external HTTP(S) cover URLs (no embedded credentials, no `file://`,
+     * no UNC `\\` paths, and no scripting schemes) for synced remote manga metadata.
+     */
+    fun sanitizeSyncedCoverUrl(rawUrl: String?): String? {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isBlank()) return null
+        if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") return null
+        if (!uri.rawUserInfo.isNullOrEmpty()) return null
+        if (uri.host.isNullOrBlank()) return null
+        return trimmed
+    }
+
+    /**
+     * Sanitizes synced manga navigation URLs: allows `http://`, `https://`, internal
+     * `local://` CBZ URIs, or scheme-less parser paths (e.g. `/manga/123`), while
+     * blocking `file:`, `javascript:`, `smb:`, `data:`, `content:`, and UNC paths.
+     */
+    fun sanitizeSyncedNavigationUrl(rawUrl: String?): String {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isBlank()) return ""
+        if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) return ""
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return ""
+        val scheme = uri.scheme?.lowercase()
+        if (scheme.isNullOrBlank()) {
+            return if (trimmed.contains('\u0000')) "" else trimmed
+        }
+        if (scheme == "local") return trimmed
+        if ((scheme == "http" || scheme == "https") && uri.rawUserInfo.isNullOrEmpty() && !uri.host.isNullOrBlank()) {
+            return trimmed
+        }
+        return ""
     }
 }

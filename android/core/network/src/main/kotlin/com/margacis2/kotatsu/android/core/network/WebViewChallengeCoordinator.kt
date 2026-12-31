@@ -4,19 +4,24 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 data class WebViewChallengeRequest(
     val id: String,
@@ -38,8 +43,10 @@ object WebViewChallengeCoordinator {
     private val _activeChallenge = MutableStateFlow<WebViewChallengeRequest?>(null)
     val activeChallenge: StateFlow<WebViewChallengeRequest?> = _activeChallenge.asStateFlow()
 
-    private val hostLocks = ConcurrentHashMap<String, Any>()
+    private val coordinatorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightByHost = ConcurrentHashMap<String, CompletableFuture<Boolean>>()
     private val lastAttemptByHost = ConcurrentHashMap<String, Long>()
+    private val interactiveCooldownUntilByHost = ConcurrentHashMap<String, Long>()
 
     private fun looksLikeChallengeHtml(titleOrHtml: String): Boolean {
         val low = titleOrHtml.lowercase()
@@ -83,48 +90,70 @@ object WebViewChallengeCoordinator {
     ): Boolean {
         val urlStr = targetUrl.toString()
         val host = targetUrl.host.lowercase()
-        val lock = hostLocks.computeIfAbsent(host) { Any() }
-        synchronized(lock) {
-            val now = System.currentTimeMillis()
-            val prevAttempt = lastAttemptByHost[host] ?: 0L
-            // Avoid hammering WebView repeatedly within 12 seconds for the same host
-            if (now - prevAttempt < 12_000L) {
-                return syncCookiesFromWebView(urlStr, userAgent, onCookiesCaptured)
-            }
-            lastAttemptByHost[host] = now
+        val now = System.currentTimeMillis()
 
-            // 1. Passive offscreen WebView pass (handles automatic JS cookie checks cleanly)
-            val autoCleared = runCatching {
-                runBlocking {
-                    tryPassiveOffscreenClearance(context.applicationContext, urlStr, userAgent, onCookiesCaptured)
-                }
-            }.getOrDefault(false)
-            if (autoCleared) return true
-
-            // 2. If interactive CAPTCHA / human challenge is needed and app UI is active, show real WebView to user
-            if (!allowInteractiveUi) return false
-            return runCatching {
-                runBlocking {
-                    withTimeoutOrNull(90_000L) {
-                        val deferred = CompletableDeferred<Boolean>()
-                        _activeChallenge.value = WebViewChallengeRequest(
-                            id = "chl_${System.currentTimeMillis()}",
-                            url = urlStr,
-                            host = host,
-                            userAgent = userAgent,
-                            deferred = deferred
-                        )
-                        try {
-                            deferred.await()
-                        } finally {
-                            if (_activeChallenge.value?.deferred === deferred) {
-                                _activeChallenge.value = null
-                            }
-                        }
-                    } ?: false
-                }
-            }.getOrDefault(false)
+        // Wait on any existing challenge resolution for this exact host without blocking unrelated hosts or holding JVM monitors
+        inFlightByHost[host]?.let { existing ->
+            return runCatching { existing.get(95, TimeUnit.SECONDS) }.getOrDefault(false)
         }
+
+        val prevAttempt = lastAttemptByHost[host] ?: 0L
+        if (now - prevAttempt < 12_000L) {
+            return syncCookiesFromWebView(urlStr, userAgent, onCookiesCaptured)
+        }
+        val cooldownUntil = interactiveCooldownUntilByHost[host] ?: 0L
+        if (allowInteractiveUi && now < cooldownUntil) {
+            return syncCookiesFromWebView(urlStr, userAgent, onCookiesCaptured)
+        }
+
+        val future = CompletableFuture<Boolean>()
+        val race = inFlightByHost.putIfAbsent(host, future)
+        if (race != null) {
+            return runCatching { race.get(95, TimeUnit.SECONDS) }.getOrDefault(false)
+        }
+
+        lastAttemptByHost[host] = now
+        val appCtx = context.applicationContext
+        coordinatorScope.launch {
+            var outcome = false
+            try {
+                // 1. Passive offscreen WebView pass (handles automatic JS cookie checks cleanly)
+                val autoCleared = runCatching {
+                    tryPassiveOffscreenClearance(appCtx, urlStr, userAgent, onCookiesCaptured)
+                }.getOrDefault(false)
+                if (autoCleared) {
+                    outcome = true
+                } else if (allowInteractiveUi) {
+                    // 2. If interactive CAPTCHA / human challenge is needed and app UI is active, show real WebView to user
+                    outcome = runCatching {
+                        withTimeoutOrNull(90_000L) {
+                            val deferred = CompletableDeferred<Boolean>()
+                            _activeChallenge.value = WebViewChallengeRequest(
+                                id = "chl_${System.currentTimeMillis()}",
+                                url = urlStr,
+                                host = host,
+                                userAgent = userAgent,
+                                deferred = deferred
+                            )
+                            try {
+                                deferred.await()
+                            } finally {
+                                if (_activeChallenge.value?.deferred === deferred) {
+                                    _activeChallenge.value = null
+                                }
+                            }
+                        } ?: false
+                    }.getOrDefault(false)
+                    if (!outcome) {
+                        interactiveCooldownUntilByHost[host] = System.currentTimeMillis() + 45_000L
+                    }
+                }
+            } finally {
+                future.complete(outcome)
+                inFlightByHost.remove(host, future)
+            }
+        }
+        return runCatching { future.get(95, TimeUnit.SECONDS) }.getOrDefault(false)
     }
 
     private suspend fun tryPassiveOffscreenClearance(
@@ -138,13 +167,28 @@ object WebViewChallengeCoordinator {
             var effectiveUa = userAgent
             var pageLoaded = false
             try {
+                NetworkSecurityValidator.validateRemoteUrlString(urlStr, allowPrivateLan = false)
                 CookieManager.getInstance().setAcceptCookie(true)
                 wv = WebView(appCtx).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    @Suppress("DEPRECATION")
+                    settings.allowFileAccessFromFileURLs = false
+                    @Suppress("DEPRECATION")
+                    settings.allowUniversalAccessFromFileURLs = false
+                    settings.setGeolocationEnabled(false)
                     settings.userAgentString = userAgent
                     effectiveUa = settings.userAgentString ?: userAgent
                     webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            val target = request?.url?.toString().orEmpty()
+                            val allowed = runCatching {
+                                NetworkSecurityValidator.validateRemoteUrlString(target, allowPrivateLan = false)
+                            }.isSuccess
+                            return !allowed
+                        }
                         override fun onPageFinished(view: WebView?, url: String?) {
                             pageLoaded = true
                         }

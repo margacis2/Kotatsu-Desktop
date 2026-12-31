@@ -101,10 +101,11 @@ class DesktopSentencePieceTokenizer private constructor(
 
     companion object {
         private const val SPIECE_UNDERLINE = "\u2581"
+        private val tokenizerJson = Json { ignoreUnknownKeys = true }
 
         fun load(sourceSpmFile: File, targetSpmFile: File?, vocabJsonFile: File): DesktopSentencePieceTokenizer {
             val srcPieces = parseSpmModelProto(sourceSpmFile)
-            val vocabObj = Json { ignoreUnknownKeys = true }.parseToJsonElement(vocabJsonFile.readText(Charsets.UTF_8)).jsonObject
+            val vocabObj = tokenizerJson.parseToJsonElement(vocabJsonFile.readText(Charsets.UTF_8)).jsonObject
             val vocab = HashMap<String, Int>(vocabObj.size * 2)
             val reverse = HashMap<Int, String>(vocabObj.size * 2)
             vocabObj.forEach { (tok, el) ->

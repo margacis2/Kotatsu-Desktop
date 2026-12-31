@@ -75,7 +75,15 @@ data class CompanionServerUiState(
 private data class PreparedShareEntry(
     val transferId: String,
     val file: File,
-    val manifest: CbzTransferManifest
+    val manifest: CbzTransferManifest,
+    val targetDeviceId: String = ""
+)
+
+private data class ActivePairChallenge(
+    val keyPair: java.security.KeyPair,
+    val serverPubB64: String,
+    val nonce: String,
+    val expiresAt: Long
 )
 
 private data class ActiveUploadSession(
@@ -125,6 +133,7 @@ class WindowsCompanionServer(
     private val outgoingQueue = ConcurrentHashMap<String, OutgoingTransferItemDto>()
     private val outgoingControlFlags = ConcurrentHashMap<String, String>() // ACTIVE, PAUSED, CANCELLED
     private val uploadSessions = ConcurrentHashMap<String, ActiveUploadSession>()
+    private val pairChallenges = ConcurrentHashMap<String, ActivePairChallenge>()
     private val transfersById = ConcurrentHashMap<String, DesktopCompanionTransferItem>()
     private val aiJobs = ConcurrentHashMap<String, PcRemoteAiJobStatusDto>()
     private val aiJobCoroutines = ConcurrentHashMap<String, Job>()
@@ -323,7 +332,7 @@ class WindowsCompanionServer(
                     transferId = transferId,
                     explicitSourceCbz = explicitSourceFile
                 )
-                preparedShares[transferId] = PreparedShareEntry(transferId, cbzFile, manifest)
+                preparedShares[transferId] = PreparedShareEntry(transferId, cbzFile, manifest, targetDeviceId)
                 outgoingControlFlags[transferId] = "ACTIVE"
                 outgoingQueue[transferId] = OutgoingTransferItemDto(
                     transferId = transferId,
@@ -415,7 +424,47 @@ class WindowsCompanionServer(
     }
 
     private fun registerContexts(srv: HttpServer, pcName: String, identity: CompanionCrypto.TlsIdentity) {
-        // 1. Pairing exchange (unauthenticated only with valid expiring code)
+        // 1a. Channel-bound ECDH challenge so manual pairing never sends plaintext codes over unpinned TLS
+        srv.createContext("/api/v1/pair/challenge") { ex ->
+            runCatching {
+                if (!ex.requestMethod.equals("GET", ignoreCase = true)) {
+                    sendJson(ex, 405, """{"error":"Method not allowed"}""")
+                    return@createContext
+                }
+                val now = System.currentTimeMillis()
+                if (now < pairLockoutUntilMs) {
+                    val waitSec = ((pairLockoutUntilMs - now) / 1000L).coerceAtLeast(1L)
+                    sendJson(ex, 429, """{"error":"Too many failed pairing attempts. Try again in ${waitSec}s."}""")
+                    return@createContext
+                }
+                pairChallenges.entries.removeIf { it.value.expiresAt <= now }
+                if (pairChallenges.size >= 32) {
+                    val oldest = pairChallenges.entries.minByOrNull { it.value.expiresAt }?.key
+                    if (oldest != null) pairChallenges.remove(oldest)
+                }
+                val kp = CompanionCrypto.generateEcdhP256KeyPair()
+                val pubB64 = java.util.Base64.getEncoder().encodeToString(kp.public.encoded)
+                val challengeId = "ch_" + CompanionCrypto.generateSecureTokenHex(12)
+                val nonce = CompanionCrypto.generateSecureTokenHex(16)
+                pairChallenges[challengeId] = ActivePairChallenge(kp, pubB64, nonce, now + 90_000L)
+                sendJson(
+                    ex,
+                    200,
+                    json.encodeToString(
+                        PairChallengeResponse(
+                            challengeId = challengeId,
+                            nonce = nonce,
+                            serverEphemeralPubKey = pubB64,
+                            certSha256 = identity.sha256Fingerprint
+                        )
+                    )
+                )
+            }.onFailure { err ->
+                sendJson(ex, 500, """{"error":"${escapeJson(err.message ?: "Challenge error")}"}""")
+            }
+        }
+
+        // 1b. Pairing exchange (V2 channel-bound ECDH proof or V1 QR-pinned exchange)
         srv.createContext("/api/v1/pair") { ex ->
             runCatching {
                 if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
@@ -435,7 +484,6 @@ class WindowsCompanionServer(
 
                 val reqBody = readBoundedBody(ex, 4 * 1024 * 1024) ?: return@createContext
                 val req = json.decodeFromString<PairExchangeRequest>(reqBody)
-                val normProvided = CompanionCrypto.normalizePairingCode(req.code)
                 val normExpected = CompanionCrypto.normalizePairingCode(currentPairingCode)
 
                 if (normExpected.isBlank() || currentPairingExpiresAt <= now) {
@@ -447,7 +495,46 @@ class WindowsCompanionServer(
                     return@createContext
                 }
 
-                if (!CompanionCrypto.constantTimeEquals(normProvided, normExpected)) {
+                val deviceId = req.deviceId.trim().take(64).ifBlank {
+                    "android-" + CompanionCrypto.generateSecureTokenHex(8)
+                }
+
+                var derivedWrappingKey: ByteArray? = null
+                val verified = if (req.challengeId.isNotBlank()) {
+                    val challenge = pairChallenges.remove(req.challengeId)
+                    if (challenge == null || challenge.expiresAt <= now ||
+                        req.clientEphemeralPubKey.isBlank() || req.pairingProofHmac.isBlank()
+                    ) {
+                        false
+                    } else {
+                        runCatching {
+                            val key = CompanionCrypto.deriveChannelBoundPairingKey(
+                                privateKey = challenge.keyPair.private,
+                                peerPublicKeyDerBase64 = req.clientEphemeralPubKey,
+                                normalizedCode = normExpected,
+                                serverCertSha256 = identity.sha256Fingerprint,
+                                challengeNonce = challenge.nonce
+                            )
+                            val expectedProof = CompanionCrypto.computePairingProofHmac(
+                                pairingKey = key,
+                                challengeId = req.challengeId,
+                                deviceId = deviceId,
+                                clientPublicKeyBase64 = req.clientEphemeralPubKey,
+                                serverPublicKeyBase64 = challenge.serverPubB64,
+                                serverCertSha256 = identity.sha256Fingerprint,
+                                challengeNonce = challenge.nonce
+                            )
+                            val ok = CompanionCrypto.constantTimeEquals(req.pairingProofHmac, expectedProof)
+                            if (ok) derivedWrappingKey = key else key.fill(0)
+                            ok
+                        }.getOrDefault(false)
+                    }
+                } else {
+                    val normProvided = CompanionCrypto.normalizePairingCode(req.code)
+                    CompanionCrypto.constantTimeEquals(normProvided, normExpected)
+                }
+
+                if (!verified) {
                     failedPairAttempts++
                     if (failedPairAttempts >= 5) {
                         pairLockoutUntilMs = now + 60_000L
@@ -461,10 +548,14 @@ class WindowsCompanionServer(
                 }
 
                 failedPairAttempts = 0
-                val deviceId = req.deviceId.trim().take(64).ifBlank {
-                    "android-" + CompanionCrypto.generateSecureTokenHex(8)
-                }
                 val bearerToken = CompanionCrypto.generateSecureTokenHex(32)
+                val wrappedToken = derivedWrappingKey?.let { key ->
+                    try {
+                        CompanionCrypto.wrapSecretWithKey(key, bearerToken)
+                    } finally {
+                        key.fill(0)
+                    }
+                }.orEmpty()
                 val remoteAddr = resolveRemoteIp(ex)
                 val deviceInfo = PairedDeviceInfo(
                     deviceId = deviceId,
@@ -485,7 +576,8 @@ class WindowsCompanionServer(
                 val okResp = PairExchangeResponse(
                     accepted = true,
                     deviceId = deviceId,
-                    deviceToken = bearerToken,
+                    deviceToken = if (wrappedToken.isNotBlank()) "" else bearerToken,
+                    encryptedDeviceToken = wrappedToken,
                     pcName = userStore.ensureCompanionDeviceIdentity().second,
                     serverCertSha256 = identity.sha256Fingerprint,
                     translationServerRunning = trSt?.isRunning == true,
@@ -551,6 +643,14 @@ class WindowsCompanionServer(
                 ?: userStore.getHistory().find { it.manga.id == mangaId }?.manga
             val localFile = downloadManager.resolveLocalCoverFile(mangaId, saved)
             if (localFile != null && localFile.exists()) {
+                val baseDir = runCatching { downloadManager.defaultDownloadsDir.canonicalFile.toPath().normalize() }.getOrNull()
+                val candPath = runCatching { localFile.canonicalFile.toPath().normalize() }.getOrNull()
+                if (baseDir == null || candPath == null || !candPath.startsWith(baseDir) ||
+                    java.nio.file.Files.isSymbolicLink(candPath)
+                ) {
+                    sendJson(ex, 403, """{"error":"Blocked cover file path outside downloads directory"}""")
+                    return@createContext
+                }
                 val contentType = when (localFile.extension.lowercase()) {
                     "png" -> "image/png"
                     "webp" -> "image/webp"
@@ -591,7 +691,7 @@ class WindowsCompanionServer(
         srv.createContext("/api/v1/cbz/prepare") { ex ->
             val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             runCatching {
-                val body = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val body = readBoundedBody(ex, 1 * 1024 * 1024) ?: return@createContext
                 val req = json.decodeFromString<CompanionPrepareRequest>(body)
                 val transferId = "pull_${req.mangaId}_${req.chapterId}_${System.currentTimeMillis()}"
                 val (cbzFile, manifest) = downloadManager.prepareChapterCbzForShare(
@@ -601,7 +701,7 @@ class WindowsCompanionServer(
                     shareCacheDir = shareCacheDir,
                     transferId = transferId
                 )
-                preparedShares[transferId] = PreparedShareEntry(transferId, cbzFile, manifest)
+                preparedShares[transferId] = PreparedShareEntry(transferId, cbzFile, manifest, dev.deviceId)
                 outgoingControlFlags[transferId] = "ACTIVE"
                 transfersById[transferId] = DesktopCompanionTransferItem(
                     transferId = transferId,
@@ -625,12 +725,16 @@ class WindowsCompanionServer(
 
         // 6. Streaming chunked CBZ download (Range & query offset/length supported)
         srv.createContext("/api/v1/cbz/download") { ex ->
-            requireAuthenticatedDevice(ex) ?: return@createContext
+            val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             runCatching {
                 val transferId = ex.requestURI.path.substringAfterLast('/')
                 val prepared = preparedShares[transferId]
                 if (prepared == null || !prepared.file.exists()) {
                     sendJson(ex, 404, """{"error":"Transfer archive not found"}""")
+                    return@createContext
+                }
+                if (prepared.targetDeviceId.isNotBlank() && prepared.targetDeviceId != dev.deviceId) {
+                    sendJson(ex, 403, """{"error":"Transfer archive belongs to another device"}""")
                     return@createContext
                 }
                 val ctrl = outgoingControlFlags[transferId]
@@ -704,9 +808,8 @@ class WindowsCompanionServer(
         srv.createContext("/api/v1/transfers/status") { ex ->
             val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             runCatching {
-                val report = json.decodeFromString<TransferStatusReportDto>(
-                    ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
-                )
+                val reportBody = readBoundedBody(ex, 1 * 1024 * 1024) ?: return@createContext
+                val report = json.decodeFromString<TransferStatusReportDto>(reportBody)
                 transfersById[report.transferId]?.let { existing ->
                     transfersById[report.transferId] = existing.copy(
                         transferredBytes = report.bytesTransferred.coerceAtLeast(0L),
@@ -740,6 +843,19 @@ class WindowsCompanionServer(
                 require(req.chunkSizeBytes in 4096..(16 * 1024 * 1024)) { "Invalid chunkSizeBytes" }
                 require(req.totalChunks in 1..200_000) { "Invalid totalChunks" }
                 require(req.fileSizeBytes in 1L..(2L * 1024L * 1024L * 1024L)) { "Invalid fileSizeBytes" }
+                val minLastOffset = (req.totalChunks.toLong() - 1L) * req.chunkSizeBytes.toLong()
+                val maxCapacity = req.totalChunks.toLong() * req.chunkSizeBytes.toLong()
+                require(minLastOffset < req.fileSizeBytes && maxCapacity >= req.fileSizeBytes) {
+                    "Inconsistent totalChunks/chunkSizeBytes for declared fileSizeBytes"
+                }
+
+                // Prune abandoned upload sessions idle > 2 hours so staging disk cannot fill unboundedly
+                val staleCutoff = System.currentTimeMillis() - 2L * 60L * 60L * 1000L
+                uploadSessions.entries.filter { it.value.lastUpdatedAt < staleCutoff }.forEach { (sid, sess) ->
+                    if (uploadSessions.remove(sid, sess)) {
+                        runCatching { sess.dir.deleteRecursively() }
+                    }
+                }
                 val freeBytes = downloadManager.defaultDownloadsDir.usableSpace
                 if (freeBytes < req.fileSizeBytes + 20L * 1024L * 1024L) {
                     val out = UploadInitResponse(
@@ -780,8 +896,14 @@ class WindowsCompanionServer(
                     return@createContext
                 }
 
-                val uploadId = req.transferId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank {
+                val uploadId = req.transferId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(80).ifBlank {
                     "up_${System.currentTimeMillis()}"
+                }
+                uploadSessions[uploadId]?.let { existingSess ->
+                    if (existingSess.deviceId != dev.deviceId) {
+                        sendJson(ex, 403, """{"status":"FORBIDDEN","message":"Upload ID belongs to another device."}""")
+                        return@createContext
+                    }
                 }
                 val sessDir = File(uploadStagingDir, uploadId).apply { mkdirs() }
                 val metaFile = File(sessDir, "chunks.idx")
@@ -832,7 +954,7 @@ class WindowsCompanionServer(
         }
 
         srv.createContext("/api/v1/cbz/upload/chunk") { ex ->
-            requireAuthenticatedDevice(ex) ?: return@createContext
+            val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             runCatching {
                 val segments = ex.requestURI.path.trimEnd('/').split('/')
                 if (segments.size < 2) {
@@ -846,9 +968,18 @@ class WindowsCompanionServer(
                     sendJson(ex, 404, """{"error":"Unknown upload session or chunk index"}""")
                     return@createContext
                 }
+                if (session.deviceId != dev.deviceId) {
+                    sendJson(ex, 403, """{"error":"Upload session belongs to another device"}""")
+                    return@createContext
+                }
 
                 val maxChunkRead = session.initReq.chunkSizeBytes.toLong() + 4096L
                 val offset = chunkIdx.toLong() * session.initReq.chunkSizeBytes.toLong()
+                if (offset >= session.initReq.fileSizeBytes) {
+                    sendJson(ex, 400, """{"error":"Chunk offset exceeds declared fileSizeBytes"}""")
+                    return@createContext
+                }
+                val remainingAllowed = session.initReq.fileSizeBytes - offset
                 var bytesWritten = 0L
                 synchronized(session.partFile) {
                     RandomAccessFile(session.partFile, "rw").use { raf ->
@@ -859,15 +990,16 @@ class WindowsCompanionServer(
                                 val n = input.read(buf)
                                 if (n <= 0) break
                                 bytesWritten += n
-                                if (bytesWritten > maxChunkRead) {
-                                    error("Chunk exceeds declared chunkSizeBytes")
+                                if (bytesWritten > maxChunkRead || bytesWritten > remainingAllowed) {
+                                    error("Chunk exceeds declared file or chunk size limits")
                                 }
                                 raf.write(buf, 0, n)
                             }
                         }
                     }
-                    session.receivedChunks.add(chunkIdx)
-                    File(session.dir, "chunks.idx").appendText("$chunkIdx\n")
+                    if (session.receivedChunks.add(chunkIdx)) {
+                        File(session.dir, "chunks.idx").appendText("$chunkIdx\n")
+                    }
                 }
 
                 val now = System.currentTimeMillis()
@@ -894,11 +1026,15 @@ class WindowsCompanionServer(
         }
 
         srv.createContext("/api/v1/cbz/upload/commit") { ex ->
-            requireAuthenticatedDevice(ex) ?: return@createContext
+            val dev = requireAuthenticatedDevice(ex) ?: return@createContext
             runCatching {
                 val uploadId = ex.requestURI.path.trimEnd('/').substringAfterLast('/')
                 val session = uploadSessions[uploadId]
                     ?: error("Upload session '$uploadId' not found")
+                if (session.deviceId != dev.deviceId) {
+                    sendJson(ex, 403, json.encodeToString(UploadCommitResponse(success = false, message = "Upload session belongs to another device")))
+                    return@createContext
+                }
                 val req = session.initReq
                 if (session.receivedChunks.size < req.totalChunks) {
                     val missing = (0 until req.totalChunks).filter { it !in session.receivedChunks }.take(10)
@@ -975,10 +1111,15 @@ class WindowsCompanionServer(
             val authHeader = ex.requestHeaders.getFirst("Authorization").orEmpty()
             val bearer = authHeader.removePrefix("Bearer ").trim()
             val customSecret = ex.requestHeaders.getFirst("X-Sync-Secret")?.trim().orEmpty()
-            val secret = customSecret.ifBlank { bearer.ifBlank { tlsIdentity?.sha256Fingerprint.orEmpty() } }
+            val secret = customSecret.ifBlank { bearer }
+            if (secret.isBlank()) {
+                sendJson(ex, 401, """{"error":"Missing sync encryption secret"}""")
+                return@createContext
+            }
+            val allowCloudShare = userStore.getSettings().encryptedCloudShareOnPair
             runCatching {
                 if (ex.requestMethod.equals("GET", ignoreCase = true)) {
-                    val bundle = userStore.exportEncryptedSyncBundle(secret)
+                    val bundle = userStore.exportEncryptedSyncBundle(secret, includeCloudAuth = allowCloudShare)
                     sendJson(ex, 200, json.encodeToString(CompanionEncryptedPullResponse(available = true, bundle = bundle)))
                 } else if (ex.requestMethod.equals("POST", ignoreCase = true)) {
                     val reqBody = readBoundedBody(ex, 24 * 1024 * 1024) ?: return@createContext
@@ -1250,7 +1391,7 @@ class WindowsCompanionServer(
                 return@createContext
             }
             runCatching {
-                val reqBody = ex.requestBody.bufferedReader(Charsets.UTF_8).readText()
+                val reqBody = readBoundedBody(ex, 2 * 1024 * 1024) ?: return@createContext
                 val root = json.parseToJsonElement(reqBody).jsonObject
                 val srcLang = root["sourceLanguage"]?.jsonPrimitive?.contentOrNull ?: "ja"
                 val tgtLang = root["targetLanguage"]?.jsonPrimitive?.contentOrNull ?: "en"

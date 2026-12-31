@@ -154,6 +154,28 @@ class LocalLanSyncServer(
     }
 
     private fun checkAuth(ex: HttpExchange, expectedToken: String): Boolean {
+        val origin = ex.requestHeaders.getFirst("Origin")?.trim().orEmpty()
+        if (origin.isNotEmpty() &&
+            !origin.startsWith("http://127.0.0.1", ignoreCase = true) &&
+            !origin.startsWith("http://localhost", ignoreCase = true)
+        ) {
+            sendJson(ex, 403, """{"error":"Forbidden cross-origin browser request"}""")
+            return false
+        }
+        val secFetchSite = ex.requestHeaders.getFirst("Sec-Fetch-Site")?.trim().orEmpty()
+        if (secFetchSite.equals("cross-site", ignoreCase = true) ||
+            secFetchSite.equals("same-site", ignoreCase = true)
+        ) {
+            sendJson(ex, 403, """{"error":"Forbidden cross-site browser request"}""")
+            return false
+        }
+        if (ex.requestMethod.equals("POST", ignoreCase = true)) {
+            val contentType = ex.requestHeaders.getFirst("Content-Type")?.trim().orEmpty()
+            if (contentType.isNotBlank() && !contentType.contains("application/json", ignoreCase = true)) {
+                sendJson(ex, 415, """{"error":"Content-Type must be application/json"}""")
+                return false
+            }
+        }
         val expected = expectedToken.trim()
         if (expected.isEmpty()) {
             sendJson(ex, 401, """{"error":"Unauthorized: pairing token not configured"}""")

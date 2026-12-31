@@ -102,7 +102,7 @@ class PcTranslationServer(
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val mediaJson = "application/json; charset=utf-8".toMediaType()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient = NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -267,6 +267,7 @@ class PcTranslationServer(
 
     private fun handleAiCapabilities(ex: HttpExchange) {
         recordRequest()
+        if (!checkOriginAndContentType(ex, requireJsonBody = false)) return
         if (!checkAuth(ex)) return
         if (!ex.requestMethod.equals("GET", ignoreCase = true)) {
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
@@ -287,6 +288,7 @@ class PcTranslationServer(
 
     private fun handleColorizePage(ex: HttpExchange) {
         recordRequest()
+        if (!checkOriginAndContentType(ex, requireJsonBody = true)) return
         if (!checkAuth(ex)) return
         if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
@@ -332,6 +334,7 @@ class PcTranslationServer(
 
     private fun handleCapabilities(ex: HttpExchange) {
         recordRequest()
+        if (!checkOriginAndContentType(ex, requireJsonBody = false)) return
         if (!checkAuth(ex)) return
         if (!ex.requestMethod.equals("GET", ignoreCase = true)) {
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
@@ -352,6 +355,7 @@ class PcTranslationServer(
 
     private fun handleTextBatch(ex: HttpExchange) {
         recordRequest()
+        if (!checkOriginAndContentType(ex, requireJsonBody = true)) return
         if (!checkAuth(ex)) return
         if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
@@ -417,6 +421,7 @@ class PcTranslationServer(
 
     private fun handlePage(ex: HttpExchange) {
         recordRequest()
+        if (!checkOriginAndContentType(ex, requireJsonBody = true)) return
         if (!checkAuth(ex)) return
         if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
@@ -509,6 +514,7 @@ class PcTranslationServer(
 
     private fun handleChapterStart(ex: HttpExchange) {
         recordRequest()
+        if (!checkOriginAndContentType(ex, requireJsonBody = true)) return
         if (!checkAuth(ex)) return
         if (!ex.requestMethod.equals("POST", ignoreCase = true)) {
             sendJson(ex, 405, """{"error":"Method not allowed"}""")
@@ -616,6 +622,7 @@ class PcTranslationServer(
 
     private fun handleJobRoute(ex: HttpExchange) {
         recordRequest()
+        if (!checkOriginAndContentType(ex, requireJsonBody = false)) return
         if (!checkAuth(ex)) return
         val path = ex.requestURI.path
         val jobId = path.removePrefix("/api/v1/translate/jobs/").trim().trim('/')
@@ -715,6 +722,32 @@ class PcTranslationServer(
             }
         }
         return out.toString(Charsets.UTF_8.name())
+    }
+
+    private fun checkOriginAndContentType(ex: HttpExchange, requireJsonBody: Boolean): Boolean {
+        val origin = ex.requestHeaders.getFirst("Origin")?.trim().orEmpty()
+        if (origin.isNotEmpty() &&
+            !origin.startsWith("http://127.0.0.1", ignoreCase = true) &&
+            !origin.startsWith("http://localhost", ignoreCase = true)
+        ) {
+            sendJson(ex, 403, """{"error":"Forbidden cross-origin browser request"}""")
+            return false
+        }
+        val secFetchSite = ex.requestHeaders.getFirst("Sec-Fetch-Site")?.trim().orEmpty()
+        if (secFetchSite.equals("cross-site", ignoreCase = true) ||
+            secFetchSite.equals("same-site", ignoreCase = true)
+        ) {
+            sendJson(ex, 403, """{"error":"Forbidden cross-site browser request"}""")
+            return false
+        }
+        if (requireJsonBody && ex.requestMethod.equals("POST", ignoreCase = true)) {
+            val contentType = ex.requestHeaders.getFirst("Content-Type")?.trim().orEmpty()
+            if (!contentType.contains("application/json", ignoreCase = true)) {
+                sendJson(ex, 415, """{"error":"Content-Type must be application/json"}""")
+                return false
+            }
+        }
+        return true
     }
 
     private fun checkAuth(ex: HttpExchange): Boolean {

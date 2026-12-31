@@ -1977,9 +1977,25 @@ class SharedLogicDesktopTest {
     @Test
     fun mangaServiceHttpClient_blocksSsrfAndBackupRedactsTokensAndRecordsReadingStats() = kotlinx.coroutines.runBlocking {
         val svc = MangaService()
-        kotlin.test.assertFailsWith<SecurityException> {
+        kotlin.test.assertFailsWith<com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException> {
             svc.httpClient.newCall(okhttp3.Request.Builder().url("http://127.0.0.1:8080/internal").build()).execute().close()
         }
+        val enqueueLatch = java.util.concurrent.CountDownLatch(1)
+        var asyncErr: java.io.IOException? = null
+        svc.httpClient.newCall(okhttp3.Request.Builder().url("http://127.0.0.1:8080/internal").build()).enqueue(
+            object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    asyncErr = e
+                    enqueueLatch.countDown()
+                }
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    response.close()
+                    enqueueLatch.countDown()
+                }
+            }
+        )
+        assertTrue(enqueueLatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(asyncErr is com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException)
 
         val dir = Files.createTempDirectory("desktop_sec_stats_test").toFile()
         try {
@@ -2168,6 +2184,239 @@ class SharedLogicDesktopTest {
             }
         } finally {
             companion.stop()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun companionServer_blocksFileUriCoverExfiltration_enforcesUploadOwnership_andSupportsChannelBoundPairing() {
+        val tempDir = Files.createTempDirectory("kotatsu_test_sec_regressions").toFile()
+        val secretFile = File(tempDir, "kotatsu_secret.txt").apply { writeText("TOP_SECRET_CREDENTIAL_DATA") }
+        val store = UserDataStore(appDir = tempDir)
+        // Store a sample API secret and verify DesktopSecretVault protects it inside SQLite
+        store.updateSettings(store.getSettings().copy(translationOnlineApiKey = "sk-desktop-vault-check-999"))
+        val rawSettingsJson = java.sql.DriverManager.getConnection("jdbc:sqlite:${File(tempDir, "kotatsu.db").absolutePath}").use { c ->
+            c.prepareStatement("SELECT json FROM app_settings WHERE id = 1").use { ps ->
+                ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else "" }
+            }
+        }
+        assertFalse(rawSettingsJson.contains("sk-desktop-vault-check-999"), "API key must not be persisted in plaintext in SQLite")
+        val reloadedStore = UserDataStore(appDir = tempDir)
+        assertEquals("sk-desktop-vault-check-999", reloadedStore.getSettings().translationOnlineApiKey)
+
+        val dm = ChapterDownloadManager(MangaService(), store)
+        val companion = WindowsCompanionServer(store, dm)
+        companion.start(0)
+        try {
+            val ui = companion.uiState.value
+            val sslCtx = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedSslContext(ui.certFingerprint)
+            val tm = com.kishore.kotatsu.companion.core.CompanionCrypto.buildPinnedTrustManager(ui.certFingerprint)
+            val client = okhttp3.OkHttpClient.Builder()
+                .sslSocketFactory(sslCtx.socketFactory, tm)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+            val base = "https://127.0.0.1:${ui.port}"
+            val jsonFmt = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; encodeDefaults = true }
+            val jsonMedia = okhttp3.MediaType.Companion.let { with(it) { "application/json; charset=utf-8".toMediaType() } }
+
+            // 1. Pair Device A using channel-bound ECDH+PBKDF2 challenge (no plaintext code sent!)
+            val chResp = client.newCall(okhttp3.Request.Builder().url("$base/api/v1/pair/challenge").get().build()).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PairChallengeResponse.serializer(), r.body.string())
+            }
+            val cliKp = com.kishore.kotatsu.companion.core.CompanionCrypto.generateEcdhP256KeyPair()
+            val cliPubB64 = java.util.Base64.getEncoder().encodeToString(cliKp.public.encoded)
+            val normCode = com.kishore.kotatsu.companion.core.CompanionCrypto.normalizePairingCode(ui.pairingCode)
+            val pairKey = com.kishore.kotatsu.companion.core.CompanionCrypto.deriveChannelBoundPairingKey(
+                cliKp.private, chResp.serverEphemeralPubKey, normCode, ui.certFingerprint, chResp.nonce
+            )
+            val proofHmac = com.kishore.kotatsu.companion.core.CompanionCrypto.computePairingProofHmac(
+                pairKey, chResp.challengeId, "dev-a", cliPubB64, chResp.serverEphemeralPubKey, ui.certFingerprint, chResp.nonce
+            )
+            val tokA = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair").post(
+                    okhttp3.RequestBody.create(
+                        jsonMedia,
+                        jsonFmt.encodeToString(
+                            com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(),
+                            com.kishore.kotatsu.companion.core.PairExchangeRequest(
+                                code = "",
+                                deviceId = "dev-a",
+                                deviceName = "Device A",
+                                challengeId = chResp.challengeId,
+                                clientEphemeralPubKey = cliPubB64,
+                                pairingProofHmac = proofHmac
+                            )
+                        )
+                    )
+                ).build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                val pr = jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PairExchangeResponse.serializer(), r.body.string())
+                assertTrue(pr.accepted)
+                assertEquals("", pr.deviceToken)
+                com.kishore.kotatsu.companion.core.CompanionCrypto.unwrapSecretWithKey(pairKey, pr.encryptedDeviceToken)
+            }
+
+            // Pair Device B
+            val codeB = companion.uiState.value.pairingCode
+            val tokB = client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/pair").post(
+                    okhttp3.RequestBody.create(
+                        jsonMedia,
+                        jsonFmt.encodeToString(
+                            com.kishore.kotatsu.companion.core.PairExchangeRequest.serializer(),
+                            com.kishore.kotatsu.companion.core.PairExchangeRequest(code = codeB, deviceId = "dev-b", deviceName = "Device B")
+                        )
+                    )
+                ).build()
+            ).execute().use { r ->
+                assertEquals(200, r.code)
+                jsonFmt.decodeFromString(com.kishore.kotatsu.companion.core.PairExchangeResponse.serializer(), r.body.string()).deviceToken
+            }
+
+            // 2. Sync injection with file:// coverUrl must NEVER allow /api/v1/library/cover to read arbitrary host files
+            val maliciousSync = com.kishore.kotatsu.companion.core.CompanionSyncRequest(
+                deviceId = "dev-a",
+                deviceName = "Device A",
+                records = listOf(
+                    com.kishore.kotatsu.companion.core.CompanionProgressRecord(
+                        syncKey = "evil:888888:1",
+                        seriesKey = "evil-series:888888",
+                        mangaId = 888888L,
+                        mangaTitle = "Exfil Test",
+                        sourceName = "MANGADEX",
+                        coverUrl = secretFile.toURI().toString(),
+                        chapterId = 1L,
+                        chapterNumber = 1f,
+                        pageIndex = 0,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            )
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/sync/progress")
+                    .header("Authorization", "Bearer $tokA")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.CompanionSyncRequest.serializer(), maliciousSync)))
+                    .build()
+            ).execute().use { assertEquals(200, it.code) }
+
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/library/cover/888888")
+                    .header("Authorization", "Bearer $tokA")
+                    .get().build()
+            ).execute().use { r ->
+                assertEquals(404, r.code, "file:// cover synced from peer must be blocked from streaming host files")
+            }
+
+            // 3. Upload session isolation + inconsistent sparse chunk math rejection
+            val sparseInit = com.kishore.kotatsu.companion.core.UploadInitRequest(
+                transferId = "up_sparse",
+                fileName = "sparse.cbz",
+                fileSizeBytes = 100L,
+                sha256 = "0".repeat(64),
+                chunkSizeBytes = 8192,
+                totalChunks = 500,
+                mangaMeta = com.kishore.kotatsu.companion.core.CompanionMangaMetaDto(1L, "Test"),
+                chapterMeta = com.kishore.kotatsu.companion.core.CompanionChapterMetaDto(1L, "Ch1")
+            )
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/init")
+                    .header("Authorization", "Bearer $tokA")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.UploadInitRequest.serializer(), sparseInit)))
+                    .build()
+            ).execute().use { assertEquals(400, it.code) }
+
+            val validInit = sparseInit.copy(transferId = "up_owned", fileSizeBytes = 5000L, chunkSizeBytes = 8192, totalChunks = 1)
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/init")
+                    .header("Authorization", "Bearer $tokA")
+                    .post(okhttp3.RequestBody.create(jsonMedia, jsonFmt.encodeToString(com.kishore.kotatsu.companion.core.UploadInitRequest.serializer(), validInit)))
+                    .build()
+            ).execute().use { assertEquals(200, it.code) }
+
+            // Device B cannot hijack Device A's upload session
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/chunk/up_owned/0")
+                    .header("Authorization", "Bearer $tokB")
+                    .post(okhttp3.RequestBody.create(null, ByteArray(10)))
+                    .build()
+            ).execute().use { assertEquals(403, it.code) }
+
+            client.newCall(
+                okhttp3.Request.Builder().url("$base/api/v1/cbz/upload/commit/up_owned")
+                    .header("Authorization", "Bearer $tokB")
+                    .post(okhttp3.RequestBody.create(jsonMedia, "{}"))
+                    .build()
+            ).execute().use { assertEquals(403, it.code) }
+        } finally {
+            companion.stop()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mangaService_imageHttpClient_blocksLocalPrivateAddresses() {
+        val strictService = MangaService(allowPrivateLanForTesting = false)
+        kotlin.test.assertFailsWith<com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException> {
+            strictService.imageHttpClient.newCall(
+                okhttp3.Request.Builder().url("http://127.0.0.1:8780/health").get().build()
+            ).execute()
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var err: java.io.IOException? = null
+        strictService.imageHttpClient.newCall(
+            okhttp3.Request.Builder().url("http://127.0.0.1:8780/health").get().build()
+        ).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                err = e
+                latch.countDown()
+            }
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                response.close()
+                latch.countDown()
+            }
+        })
+        assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue(err is com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException)
+    }
+
+    @Test
+    fun enforceAiCacheSizeLimit_protectsActiveFilesAndManifests() {
+        val tempDir = Files.createTempDirectory("kotatsu-ai-cache-guard-").toFile()
+        try {
+            val store = UserDataStore(appDir = tempDir)
+            val colorDir = File(tempDir, "colorization_cache/model_a").apply { mkdirs() }
+            val chaptersDir = File(tempDir, "colorization_cache/_chapters").apply { mkdirs() }
+            val trDir = File(tempDir, "cache/translation/page1").apply { mkdirs() }
+
+            val activeProtected = File(colorDir, "active_oldest_timestamp.png").apply {
+                writeBytes(ByteArray(700 * 1024) { 1 })
+                setLastModified(1_000L)
+            }
+            val expendableOlder = File(colorDir, "expendable_old.png").apply {
+                writeBytes(ByteArray(700 * 1024) { 2 })
+                setLastModified(2_000L)
+            }
+            val manifestTsv = File(chaptersDir, "12345.tsv").apply {
+                writeText("0\t${activeProtected.absolutePath}\n")
+                setLastModified(500L)
+            }
+            val metaJson = File(trDir, "meta.json").apply {
+                writeText("{\"pageKey\":\"page1\"}")
+                setLastModified(500L)
+            }
+
+            val freed = store.enforceAiCacheSizeLimit(
+                maxSizeMb = 1,
+                protectedFiles = setOf(activeProtected)
+            )
+            assertTrue(freed > 0L, "Expected expendable file to be evicted")
+            assertTrue(activeProtected.exists(), "Active protected file must never be evicted")
+            assertTrue(manifestTsv.exists(), "Chapter TSV manifest must never be evicted")
+            assertTrue(metaJson.exists(), "Translation meta.json must never be evicted")
+            assertTrue(!expendableOlder.exists(), "Older unprotected cache file should be evicted first")
+        } finally {
             tempDir.deleteRecursively()
         }
     }

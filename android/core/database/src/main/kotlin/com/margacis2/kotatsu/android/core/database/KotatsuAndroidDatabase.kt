@@ -14,9 +14,13 @@ import com.kishore.kotatsu.companion.core.CompanionSyncMerger
 import com.kishore.kotatsu.companion.core.CompanionSyncRequest
 import com.kishore.kotatsu.companion.core.ReadingActivityRecord
 import com.kishore.kotatsu.companion.core.SyncConflictRecord
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -66,7 +70,10 @@ data class AndroidTrackerLinkEntity(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
-class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
+class KotatsuAndroidDatabase(
+    context: Context,
+    private val deferInitialFlows: Boolean = false
+) : SQLiteOpenHelper(
     context.applicationContext,
     DB_NAME,
     null,
@@ -74,6 +81,9 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     val appFilesDir: File = context.applicationContext.filesDir
+    private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var initialFlowsLoaded: Boolean = false
 
     private val _settings = MutableStateFlow(AndroidSettings())
     val settings: StateFlow<AndroidSettings> = _settings.asStateFlow()
@@ -270,6 +280,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         createV2Tables(db)
         createV4Tables(db)
         createV5Tables(db)
+        createV6Indexes(db)
     }
 
     private fun createV2Tables(db: SQLiteDatabase) {
@@ -475,6 +486,33 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 5) {
             createV5Tables(db)
         }
+        if (oldVersion < 6) {
+            createV6Indexes(db)
+        }
+    }
+
+    private fun createV6Indexes(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_progress_manga ON reading_progress(manga_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_progress_pending ON reading_progress(pending_sync, updated_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_bookmarks_manga ON bookmarks(manga_id, created_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_history_updated ON history_entries(is_deleted, updated_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_dl_manga_state ON download_tasks(manga_id, chapter_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_transfers_updated ON transfers(updated_at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_conflicts_resolved ON sync_conflicts(resolved, detected_at)")
+    }
+
+    @Synchronized
+    private fun ensureFlowsLoadedLocked() {
+        if (initialFlowsLoaded) return
+        reloadAllFlowsLocked()
+        initialFlowsLoaded = true
+    }
+
+    fun awaitInitialLoad() {
+        if (initialFlowsLoaded) return
+        synchronized(this) {
+            ensureFlowsLoadedLocked()
+        }
     }
 
     @Synchronized
@@ -496,7 +534,13 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
             loadedSettings
         }
         _settings.value = withIdentity
-        reloadAllFlowsLocked()
+        if (deferInitialFlows) {
+            initScope.launch {
+                runCatching { awaitInitialLoad() }
+            }
+        } else {
+            ensureFlowsLoadedLocked()
+        }
     }
 
     @Synchronized
@@ -507,6 +551,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun upsertPairedPc(pc: PairedPcEntity) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("pc_id", pc.pcId)
             put("pc_name", pc.pcName)
@@ -526,12 +571,14 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun removePairedPc(pcId: String) {
+        ensureFlowsLoadedLocked()
         writableDatabase.delete("paired_pcs", "pc_id = ?", arrayOf(pcId))
         _pairedPcs.value = readPairedPcsLocked()
     }
 
     @Synchronized
     fun setPairedPcActive(pcId: String, active: Boolean) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("is_active", if (active) 1 else 0)
             if (active) put("last_seen_at", System.currentTimeMillis())
@@ -542,6 +589,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun upsertManga(manga: AndroidMangaEntity) {
+        ensureFlowsLoadedLocked()
         val existing = _mangaList.value.firstOrNull { it.mangaId == manga.mangaId }
         val merged = if (existing != null) {
             manga.copy(
@@ -560,6 +608,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun upsertMangaAndChapter(manga: AndroidMangaEntity, chapter: AndroidChapterEntity?) {
+        ensureFlowsLoadedLocked()
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -588,6 +637,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun saveOnlineChapters(manga: AndroidMangaEntity, chapters: List<AndroidChapterEntity>) {
+        ensureFlowsLoadedLocked()
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -626,7 +676,31 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     @Synchronized
+    fun updateMangaMetadata(
+        mangaId: Long,
+        title: String,
+        authors: List<String>,
+        stateName: String?,
+        tags: List<String>
+    ): Boolean {
+        ensureFlowsLoadedLocked()
+        val existing = _mangaList.value.firstOrNull { it.mangaId == mangaId } ?: return false
+        val cleanTitle = title.trim().ifBlank { existing.title }
+        val updated = existing.copy(
+            title = cleanTitle,
+            authors = authors.map { it.trim() }.filter { it.isNotBlank() },
+            stateName = stateName?.trim()?.takeIf { it.isNotBlank() },
+            tags = tags.map { it.trim() }.filter { it.isNotBlank() }.distinct(),
+            updatedAt = System.currentTimeMillis()
+        )
+        writeMangaRowLocked(updated)
+        _mangaList.value = readMangaListLocked()
+        return true
+    }
+
+    @Synchronized
     fun toggleFavorite(manga: AndroidMangaEntity): Boolean {
+        ensureFlowsLoadedLocked()
         val existing = _mangaList.value.firstOrNull { it.mangaId == manga.mangaId }
         val nextFav = !(existing?.isFavorite ?: manga.isFavorite)
         val target = (existing ?: manga).copy(isFavorite = nextFav, updatedAt = System.currentTimeMillis())
@@ -637,6 +711,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun setMangaCategories(mangaId: Long, categoryIds: List<String>) {
+        ensureFlowsLoadedLocked()
         val existing = _mangaList.value.firstOrNull { it.mangaId == mangaId } ?: return
         writeMangaRowLocked(existing.copy(categories = categoryIds.distinct(), updatedAt = System.currentTimeMillis()))
         _mangaList.value = readMangaListLocked()
@@ -644,6 +719,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun createCategory(name: String): FavoriteCategoryEntity? {
+        ensureFlowsLoadedLocked()
         val clean = name.trim()
         if (clean.isBlank()) return null
         val cat = FavoriteCategoryEntity(
@@ -699,6 +775,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun deleteCategory(categoryId: String) {
+        ensureFlowsLoadedLocked()
         writableDatabase.delete("categories", "id = ?", arrayOf(categoryId))
         _mangaList.value.filter { categoryId in it.categories }.forEach { m ->
             writeMangaRowLocked(m.copy(categories = m.categories - categoryId))
@@ -709,6 +786,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun deleteDownloadedChapter(mangaId: Long, chapterId: Long) {
+        ensureFlowsLoadedLocked()
         val ch = _chaptersByManga.value[mangaId]?.firstOrNull { it.chapterId == chapterId } ?: return
         if (ch.cbzPath.isNotBlank()) {
             runCatching {
@@ -722,6 +800,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun deleteManga(mangaId: Long) {
+        ensureFlowsLoadedLocked()
         val chs = _chaptersByManga.value[mangaId].orEmpty()
         chs.forEach { ch ->
             if (ch.cbzPath.isNotBlank()) {
@@ -741,6 +820,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun findChapterBySha256(sha256: String): AndroidChapterEntity? {
         if (sha256.isBlank()) return null
+        ensureFlowsLoadedLocked()
         return _chaptersByManga.value.values.flatten().firstOrNull {
             it.archiveSha256.equals(sha256, ignoreCase = true)
         }
@@ -756,6 +836,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         markChapterRead: Boolean = pageIndex >= (totalPages - 1).coerceAtLeast(0)
     ) {
         if (_settings.value.incognitoMode) return
+        ensureFlowsLoadedLocked()
         val now = System.currentTimeMillis()
         val s = _settings.value
         val existingManga = _mangaList.value.firstOrNull { it.mangaId == manga.mangaId }
@@ -816,6 +897,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun markChaptersReadStatus(mangaId: Long, chapterIds: Set<Long>, read: Boolean) {
         if (chapterIds.isEmpty()) return
+        ensureFlowsLoadedLocked()
         val manga = _mangaList.value.firstOrNull { it.mangaId == mangaId } ?: return
         val allChapters = _chaptersByManga.value[mangaId].orEmpty()
         val prevHist = _historyEntries.value.firstOrNull { it.mangaId == mangaId }
@@ -853,6 +935,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun deleteHistoryEntries(mangaIds: Set<Long>): List<HistoryEntryEntity> {
         if (mangaIds.isEmpty()) return emptyList()
+        ensureFlowsLoadedLocked()
         val removed = _historyEntries.value.filter { it.mangaId in mangaIds }
         val db = writableDatabase
         db.beginTransaction()
@@ -953,6 +1036,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun restoreHistoryEntries(entries: List<HistoryEntryEntity>) {
         if (entries.isEmpty()) return
+        ensureFlowsLoadedLocked()
         val db = writableDatabase
         val now = System.currentTimeMillis()
         db.beginTransaction()
@@ -1003,6 +1087,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun saveReadingProgress(record: CompanionProgressRecord, pendingSync: Boolean = true) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("series_key", record.seriesKey)
             put("manga_id", record.mangaId)
@@ -1020,6 +1105,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         remoteBookmarks: List<CompanionBookmarkDto>,
         remoteConflicts: List<SyncConflictRecord>
     ) {
+        ensureFlowsLoadedLocked()
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -1131,6 +1217,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun resolveConflict(conflictId: String, useRemote: Boolean) {
+        ensureFlowsLoadedLocked()
         val conflict = _conflicts.value.find { it.conflictId == conflictId } ?: return
         val chosen = (if (useRemote) conflict.remoteRecord else conflict.localRecord).copy(
             updatedAt = System.currentTimeMillis()
@@ -1158,6 +1245,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun toggleBookmark(bm: CompanionBookmarkDto): Boolean {
+        ensureFlowsLoadedLocked()
         val exists = _bookmarks.value.any { it.id == bm.id }
         if (exists) {
             writableDatabase.delete("bookmarks", "id = ?", arrayOf(bm.id))
@@ -1176,6 +1264,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun recordUpdateFeedItem(item: UpdateFeedItemEntity, mangaNewCount: Int, totalCount: Int) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("id", item.id)
             put("manga_id", item.mangaId)
@@ -1196,6 +1285,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun clearUpdatesFeed() {
+        ensureFlowsLoadedLocked()
         writableDatabase.delete("update_feed", null, null)
         writableDatabase.execSQL("UPDATE manga SET new_chapters_count = 0")
         _updatesFeed.value = emptyList()
@@ -1204,6 +1294,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun upsertDownloadTask(task: DownloadTaskEntity) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("task_id", task.taskId)
             put("manga_id", task.mangaId)
@@ -1218,6 +1309,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun upsertDownloadTasksBatch(tasks: List<DownloadTaskEntity>) {
         if (tasks.isEmpty()) return
+        ensureFlowsLoadedLocked()
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -1256,6 +1348,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
         errorMessage: String? = null
     ) {
         if (taskIds.isEmpty()) return
+        ensureFlowsLoadedLocked()
         val now = System.currentTimeMillis()
         val currentMap = _downloadTasks.value.associateBy { it.taskId }
         val db = writableDatabase
@@ -1288,6 +1381,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     @Synchronized
     fun removeDownloadTasks(taskIds: Set<String>) {
         if (taskIds.isEmpty()) return
+        ensureFlowsLoadedLocked()
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -1301,6 +1395,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun savePerMangaReaderPrefs(prefs: PerMangaReaderPrefs) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("manga_id", prefs.mangaId)
             put("payload_json", json.encodeToString(prefs))
@@ -1311,6 +1406,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun upsertTransfer(item: AndroidTransferEntity) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("transfer_id", item.transferId)
             put("payload_json", json.encodeToString(item))
@@ -1322,6 +1418,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun clearFinishedTransfers() {
+        ensureFlowsLoadedLocked()
         val active = _transfers.value.filter {
             it.state !in setOf("COMPLETED", "FAILED", "CANCELLED", "SKIPPED")
         }
@@ -1346,6 +1443,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun markChapterHasColorizedLayer(mangaId: Long, chapterId: Long, hasLayer: Boolean = true) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("has_colorized_layer", if (hasLayer) 1 else 0)
         }
@@ -1355,6 +1453,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun saveColorizedPageRecord(record: AndroidColorizedPageRecord) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("id", record.id)
             put("page_key", record.pageKey)
@@ -1379,6 +1478,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun saveTranslatedPageRecord(record: AndroidTranslatedPageRecord) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("id", record.id)
             put("page_key", record.pageKey)
@@ -1405,6 +1505,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun deleteTranslatedChapterRecords(chapterId: Long) {
+        ensureFlowsLoadedLocked()
         val matches = _translatedPages.value.values.filter { it.chapterId == chapterId }
         matches.forEach { rec ->
             if (rec.translatedPath.isNotBlank()) runCatching { File(rec.translatedPath).delete() }
@@ -1483,6 +1584,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun getProgressForManga(manga: AndroidMangaEntity): CompanionProgressRecord? {
+        awaitInitialLoad()
         val map = _progressBySeriesKey.value
         return map[manga.seriesKey]
             ?: map.values.firstOrNull { it.mangaId == manga.mangaId }
@@ -1491,6 +1593,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun exportBackupJson(): String {
+        ensureFlowsLoadedLocked()
         val archive = AndroidBackupArchive(
             settings = _settings.value,
             manga = _mangaList.value,
@@ -1513,6 +1616,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun importBackupRaw(bytes: ByteArray): Result<Int> = runCatching {
+        ensureFlowsLoadedLocked()
         val rawJson = if (bytes.size >= 2 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()) {
             var extracted: String? = null
             ZipInputStream(bytes.inputStream()).use { zis ->
@@ -1584,6 +1688,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun exportEncryptedSyncBundle(secret: String, includeCloudAuth: Boolean = true): CompanionEncryptedBundleDto {
+        ensureFlowsLoadedLocked()
         val s = _settings.value
         val syncReq = CompanionSyncRequest(
             deviceId = s.deviceId,
@@ -2109,6 +2214,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun upsertTrackerLink(link: AndroidTrackerLinkEntity) {
+        ensureFlowsLoadedLocked()
         val cv = ContentValues().apply {
             put("id", link.id)
             put("manga_id", link.mangaId)
@@ -2128,6 +2234,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     @Synchronized
     fun removeTrackerLink(mangaId: Long, trackerId: String) {
+        ensureFlowsLoadedLocked()
         writableDatabase.delete("tracker_links", "manga_id = ? AND tracker_id = ?", arrayOf(mangaId.toString(), trackerId))
         _trackerLinks.value = readTrackerLinksLocked()
     }
@@ -2167,7 +2274,7 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "kotatsu_companion.db"
-        const val DB_VERSION = 5
+        const val DB_VERSION = 6
 
         const val SECRET_ONLINE_API_KEY = "online_translate_api_key"
         const val SECRET_PC_SERVER_TOKEN = "pc_translate_auth_token"
@@ -2182,7 +2289,10 @@ class KotatsuAndroidDatabase(context: Context) : SQLiteOpenHelper(
 
         fun getInstance(context: Context): KotatsuAndroidDatabase =
             instance ?: synchronized(this) {
-                instance ?: KotatsuAndroidDatabase(context.applicationContext).also { instance = it }
+                instance ?: KotatsuAndroidDatabase(
+                    context = context.applicationContext,
+                    deferInitialFlows = true
+                ).also { instance = it }
             }
     }
 }

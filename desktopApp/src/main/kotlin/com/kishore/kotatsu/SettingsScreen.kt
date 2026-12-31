@@ -671,6 +671,7 @@ fun SettingsScreen(
                         }
 
                         val quickPresets = listOf(
+                            "Kotatsu Blue" to 0xFF0060F0,
                             "Sky Blue" to 0xFF82B1FF,
                             "Crimson" to 0xFFFF5A5F,
                             "Emerald" to 0xFF6BCB9A,
@@ -1998,7 +1999,7 @@ fun SettingsScreen(
                             text = {
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     OutlinedButton(
-                                        onClick = { openUrlCrossPlatform("anilist.co/api/v2/oauth/authorize?client_id=58848&response_type=token") },
+                                        onClick = { openUrlCrossPlatform("https://anilist.co/api/v2/oauth/authorize?client_id=58848&response_type=token") },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text("Get AniList Token in Browser")
@@ -4248,9 +4249,10 @@ private fun LivePcHardwareAndModelsCard(
         mutableStateOf(DesktopHardwareMonitor.sampleSnapshotBlocking(appSettings.colorizationPreferGpu))
     }
     LaunchedEffect(appSettings.colorizationPreferGpu) {
+        hw = DesktopHardwareMonitor.sampleSnapshot(appSettings.colorizationPreferGpu, forceRefresh = false)
         while (isActive) {
+            delay(1800)
             hw = DesktopHardwareMonitor.sampleSnapshot(appSettings.colorizationPreferGpu)
-            delay(1500)
         }
     }
 
@@ -4372,6 +4374,7 @@ private fun LivePcHardwareAndModelsCard(
 
     val allDownloaded = downloadedColor + downloadedTrans + downloadedPanels + downloadedEnhance
     val activeModels = allDownloaded.filter { it.first.third }
+    var modelsDropdownExpanded by remember { mutableStateOf(false) }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -4484,79 +4487,102 @@ private fun LivePcHardwareAndModelsCard(
             if (!compact) {
                 HorizontalDivider()
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { modelsDropdownExpanded = !modelsDropdownExpanded }
+                        .padding(vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Downloaded AI Models (${allDownloaded.size}) • Active in Use (${activeModels.size})",
+                        "Active AI Models (${activeModels.size}/${allDownloaded.size})",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        "Live",
+                        if (modelsDropdownExpanded) "Hide ▲" else "Manage ▾",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        fontWeight = FontWeight.Bold
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
-                if (allDownloaded.isEmpty()) {
+                if (activeModels.isEmpty() && !modelsDropdownExpanded) {
                     Text(
-                        "No local ONNX AI models downloaded yet. Download Colorization, Translation, Panel, or Upscale models in Reader AI Tools or below.",
+                        if (allDownloaded.isEmpty()) "No local ONNX AI models downloaded yet. Download models in Reader AI Tools or AI Studio."
+                        else "All downloaded models are paused — click Manage ▾ to activate.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                } else {
+                } else if (!modelsDropdownExpanded) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        allDownloaded.forEach { (info, onToggle) ->
-                            val (name, meta, isActiveModel) = info
+                        activeModels.forEach { (info, _) ->
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isActiveModel) {
-                                    MaterialTheme.colorScheme.primaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHigh
-                                },
-                                modifier = if (onSettingsChanged != null) {
-                                    Modifier.clip(RoundedCornerShape(10.dp)).clickable { onToggle() }
-                                } else Modifier
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                Text(
+                                    "${info.first} • ACTIVE",
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+                androidx.compose.animation.AnimatedVisibility(visible = modelsDropdownExpanded) {
+                    if (allDownloaded.isEmpty()) {
+                        Text(
+                            "No local ONNX AI models downloaded yet.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            allDownloaded.forEach { (info, onToggle) ->
+                                val (name, meta, isActiveModel) = info
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isActiveModel) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .then(if (onSettingsChanged != null) Modifier.clickable { onToggle() } else Modifier)
                                 ) {
                                     Row(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            name,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = if (isActiveModel) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                                        )
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = if (isActiveModel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-                                        ) {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
-                                                if (isActiveModel) "IN USE" else "OFF",
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                name,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isActiveModel) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                meta,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (isActiveModel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                fontWeight = FontWeight.Bold
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                         }
+                                        Text(
+                                            if (isActiveModel) "ACTIVE" else "OFF",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isActiveModel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                    Text(
-                                        if (onSettingsChanged != null) "$meta • Click to toggle" else meta,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isActiveModel) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
-                                        else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
                                 }
                             }
                         }

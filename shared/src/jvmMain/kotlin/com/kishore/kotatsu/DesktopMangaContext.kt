@@ -37,7 +37,7 @@ class DesktopMangaContext : MangaLoaderContext() {
     }
 
     // 2. Main OkHttpClient wired to NetworkConfig.smartDns (DoH), dynamicProxySelector, and optional FlareSolverr
-    override val httpClient: OkHttpClient = OkHttpClient.Builder()
+    override val httpClient: OkHttpClient = NetworkConfig.sharedBaseClient.newBuilder()
         .cookieJar(cookieJar)
         .dns(NetworkConfig.smartDns)
         .proxySelector(NetworkConfig.dynamicProxySelector)

@@ -1,6 +1,7 @@
 package com.kishore.kotatsu
 
 import androidx.compose.ui.window.Tray
+import kotlinx.coroutines.async
 import androidx.compose.ui.graphics.asComposeImageBitmap
 import org.koitharu.kotatsu.parsers.model.ContentRating
 import coil3.disk.DiskCache
@@ -112,8 +113,80 @@ import kotlin.math.pow
 import kotlin.time.Duration.Companion.milliseconds
 
 
+private fun resolveStartupLogFile(): java.io.File {
+    val homeDir = java.io.File(System.getProperty("user.home", "."), ".kotatsu-desktop.fork/logs")
+    val ready = runCatching { (homeDir.exists() || homeDir.mkdirs()) && homeDir.canWrite() }.getOrDefault(false)
+    return if (ready) {
+        java.io.File(homeDir, "startup.log")
+    } else {
+        java.io.File(System.getProperty("java.io.tmpdir", "."), "kotatsu-startup.log")
+    }
+}
+
+private fun appendStartupLog(message: String, error: Throwable? = null): java.io.File {
+    val logFile = resolveStartupLogFile()
+    runCatching {
+        if (logFile.exists() && logFile.length() > 512L * 1024L) {
+            logFile.writeText("")
+        }
+        val ts = java.time.LocalDateTime.now().toString()
+        val sb = StringBuilder()
+        sb.append("[$ts] ").appendLine(message)
+        if (error != null) {
+            val sw = java.io.StringWriter()
+            error.printStackTrace(java.io.PrintWriter(sw))
+            sb.appendLine(sw.toString())
+        }
+        logFile.appendText(sb.toString())
+    }
+    return logFile
+}
+
+private fun showStartupErrorDialog(title: String, error: Throwable, logFile: java.io.File) {
+    runCatching {
+        val detail = "${error::class.java.simpleName}: ${error.message ?: "No details"}"
+        val msg = "Kotatsu-Redo (Fork) failed to start.\n\n$detail\n\n" +
+            "Java: ${System.getProperty("java.version")} (${System.getProperty("os.arch")})\n" +
+            "Runtime: ${System.getProperty("java.home")}\n" +
+            "Diagnostic log saved to:\n${logFile.absolutePath}"
+        javax.swing.JOptionPane.showMessageDialog(null, msg, title, javax.swing.JOptionPane.ERROR_MESSAGE)
+    }
+}
+
+private fun installStartupDiagnostics() {
+    val info = buildString {
+        append("Startup v").append(AppUpdateChecker.CURRENT_VERSION)
+        append(" | java=").append(System.getProperty("java.version"))
+        append(" (").append(System.getProperty("java.vendor")).append(")")
+        append(" | os=").append(System.getProperty("os.name"))
+        append(" ").append(System.getProperty("os.arch"))
+        append(" | java.home=").append(System.getProperty("java.home"))
+        append(" | skiko=").append(System.getProperty("skiko.library.path", ""))
+        append(" | dir=").append(System.getProperty("user.dir"))
+    }
+    appendStartupLog(info)
+    Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+        val logFile = appendStartupLog("Uncaught exception on thread '${thread.name}'", throwable)
+        if (thread.name.equals("main", ignoreCase = true) || thread.name.contains("AWT-EventQueue", ignoreCase = true)) {
+            showStartupErrorDialog("Kotatsu-Redo (Fork) Error", throwable, logFile)
+        }
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
-fun main(args: Array<String>) = application {
+fun main(args: Array<String>) {
+    installStartupDiagnostics()
+    try {
+        launchKotatsuApplication(args)
+    } catch (t: Throwable) {
+        val logFile = appendStartupLog("Fatal startup failure", t)
+        showStartupErrorDialog("Kotatsu-Redo (Fork) Startup Failed", t, logFile)
+        throw t
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun launchKotatsuApplication(args: Array<String>) = application {
     val startMinimized = remember { args.any { it.equals("--minimized", ignoreCase = true) } }
     val splashAnimThread = remember { if (startMinimized) null else startNativeSplashAnimation() }
     var userStore by remember { mutableStateOf<UserDataStore?>(null) }
@@ -147,70 +220,73 @@ fun main(args: Array<String>) = application {
 
     LaunchedEffect(Unit) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val loadedStore = UserDataStore()
-            val loadedSettings = loadedStore.getSettings()
-            userStore = loadedStore
-            appSettings = loadedSettings
-            val inSeason = isChristmasSeason()
-            val normalizedSettings = when {
-                // Auto-revert once Christmas season ends (after Jan 5)
-                loadedSettings.appThemeMode == AppThemeMode.CHRISTMAS.name && !inSeason -> {
-                    loadedSettings.copy(appThemeMode = loadedSettings.previousThemeMode.ifBlank { AppThemeMode.DARK.name })
+            kotlinx.coroutines.coroutineScope {
+                val storeDeferred = async { UserDataStore() }
+                val serviceDeferred = async { MangaService() }
+                val loadedStore = storeDeferred.await()
+                val loadedSettings = loadedStore.getSettings()
+                userStore = loadedStore
+                appSettings = loadedSettings
+                val inSeason = isChristmasSeason()
+                val normalizedSettings = when {
+                    // Auto-revert once Christmas season ends (after Jan 5)
+                    loadedSettings.appThemeMode == AppThemeMode.CHRISTMAS.name && !inSeason -> {
+                        loadedSettings.copy(appThemeMode = loadedSettings.previousThemeMode.ifBlank { AppThemeMode.DARK.name })
+                    }
+                    // Auto-enable Christmas theme once in December (user can switch back anytime)
+                    inSeason && !loadedSettings.christmasAutoOffered2026 -> {
+                        loadedSettings.copy(
+                            previousThemeMode = loadedSettings.appThemeMode,
+                            appThemeMode = AppThemeMode.CHRISTMAS.name,
+                            christmasAutoOffered2026 = true
+                        )
+                    }
+                    else -> loadedSettings
                 }
-                // Auto-enable Christmas theme once in December (user can switch back anytime)
-                inSeason && !loadedSettings.christmasAutoOffered2026 -> {
-                    loadedSettings.copy(
-                        previousThemeMode = loadedSettings.appThemeMode,
-                        appThemeMode = AppThemeMode.CHRISTMAS.name,
-                        christmasAutoOffered2026 = true
+                if (normalizedSettings != loadedSettings) {
+                    loadedStore.updateSettings(normalizedSettings)
+                }
+                appSettings = normalizedSettings
+                // Restore saved window geometry
+                val w = normalizedSettings.windowWidth.coerceIn(420, 3840)
+                val h = normalizedSettings.windowHeight.coerceIn(420, 2160)
+                windowState.size = androidx.compose.ui.unit.DpSize(w.dp, h.dp)
+                if (normalizedSettings.windowX >= 0 && normalizedSettings.windowY >= 0) {
+                    windowState.position = androidx.compose.ui.window.WindowPosition(
+                        normalizedSettings.windowX.dp,
+                        normalizedSettings.windowY.dp
                     )
                 }
-                else -> loadedSettings
-            }
-            if (normalizedSettings != loadedSettings) {
-                loadedStore.updateSettings(normalizedSettings)
-            }
-            appSettings = normalizedSettings
-            // Restore saved window geometry
-            val w = normalizedSettings.windowWidth.coerceIn(420, 3840)
-            val h = normalizedSettings.windowHeight.coerceIn(420, 2160)
-            windowState.size = androidx.compose.ui.unit.DpSize(w.dp, h.dp)
-            if (normalizedSettings.windowX >= 0 && normalizedSettings.windowY >= 0) {
-                windowState.position = androidx.compose.ui.window.WindowPosition(
-                    normalizedSettings.windowX.dp,
-                    normalizedSettings.windowY.dp
-                )
-            }
 
-            startupStatus = "Initializing manga sources..."
-            val loadedService = MangaService().apply {
-                applyNetworkSettings(loadedSettings)
-            }
-            preloadedService = loadedService
-            // Initialize Coil ImageLoader ONCE at startup instead of on every recomposition
-            SingletonImageLoader.setSafe { context ->
-                val cacheDir = File(System.getProperty("user.home"), ".kotatsu-desktop.fork/image_cache").apply { mkdirs() }
-                val cacheBytes = normalizedSettings.imageCacheSizeMb.coerceIn(128, 4096).toLong() * 1024L * 1024L
-                ImageLoader.Builder(context)
-                    .maxBitmapSize(Size.ORIGINAL)
-                    .components {
-                        add(OkHttpNetworkFetcherFactory(callFactory = { loadedService.imageHttpClient }))
-                    }
-                    .memoryCache {
-                        MemoryCache.Builder()
-                            .maxSizePercent(context, 0.25)
-                            .build()
-                    }
-                    .diskCache {
-                        DiskCache.Builder()
-                            .directory(cacheDir.toOkioPath())
-                            .maxSizeBytes(cacheBytes)
-                            .build()
-                    }
-                    .build()
+                startupStatus = "Initializing manga sources..."
+                val loadedService = serviceDeferred.await().apply {
+                    applyNetworkSettings(normalizedSettings)
+                }
+                preloadedService = loadedService
+                // Initialize Coil ImageLoader ONCE at startup instead of on every recomposition
+                SingletonImageLoader.setSafe { context ->
+                    val cacheDir = File(System.getProperty("user.home"), ".kotatsu-desktop.fork/image_cache").apply { mkdirs() }
+                    val cacheBytes = normalizedSettings.imageCacheSizeMb.coerceIn(128, 4096).toLong() * 1024L * 1024L
+                    ImageLoader.Builder(context)
+                        .maxBitmapSize(Size.ORIGINAL)
+                        .components {
+                            add(OkHttpNetworkFetcherFactory(callFactory = { loadedService.imageHttpClient }))
+                        }
+                        .memoryCache {
+                            MemoryCache.Builder()
+                                .maxSizePercent(context, 0.25)
+                                .build()
+                        }
+                        .diskCache {
+                            DiskCache.Builder()
+                                .directory(cacheDir.toOkioPath())
+                                .maxSizeBytes(cacheBytes)
+                                .build()
+                        }
+                        .build()
+                }
             }
         }
-        delay(250L.milliseconds) // Brief smooth transition so the splash doesn't flash abruptly
     }
 
 

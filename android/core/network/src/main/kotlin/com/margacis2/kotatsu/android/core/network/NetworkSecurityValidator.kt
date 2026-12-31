@@ -24,6 +24,11 @@ object NetworkSecurityValidator {
         return url
     }
 
+    fun validateRemoteHttpUrlOrThrowIo(url: HttpUrl, allowPrivateLan: Boolean = false): HttpUrl {
+        RemoteUrlSecurityValidator.validateUriOrThrowIo(url.toUri(), allowPrivateLan)
+        return url
+    }
+
     fun isDisallowedLocalHost(host: String): Boolean =
         RemoteUrlSecurityValidator.isDisallowedLocalHost(host)
 

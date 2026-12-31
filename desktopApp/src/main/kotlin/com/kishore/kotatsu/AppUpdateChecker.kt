@@ -37,7 +37,7 @@ data class AppReleaseInfo(
 )
 
 object AppUpdateChecker {
-    const val CURRENT_VERSION = "1.0.3"
+    const val CURRENT_VERSION = "1.0.4"
 
     /**
      * Optional Base64-encoded X.509 SubjectPublicKeyInfo (ECDSA SHA256withECDSA) for verifying
@@ -59,7 +59,7 @@ object AppUpdateChecker {
         "github-releases.githubusercontent.com"
     )
 
-    private val client = OkHttpClient.Builder()
+    private val client = NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
@@ -398,20 +398,29 @@ object AppUpdateChecker {
                 val exePath = exeCandidates.firstOrNull { File(it).exists() }
                     ?: "$programFiles\\KotatsuRedoFork\\KotatsuDesktop.exe"
 
-                val safeMsiPath = targetFile.absolutePath.replace("\"", "")
-                val safeExePath = exePath.replace("\"", "")
-                val scriptFile = File(tempDir, "apply_update.bat")
-                scriptFile.writeText(
-                    """
-                    @echo off
-                    timeout /t 2 /nobreak > nul
-                    taskkill /F /IM KotatsuDesktop.exe > nul 2>&1
-                    timeout /t 1 /nobreak > nul
-                    msiexec /i "$safeMsiPath" /passive /norestart
-                    if exist "$safeExePath" start "" "$safeExePath"
-                    """.trimIndent()
-                )
-                ProcessBuilder("cmd.exe", "/c", "start", "/min", "", scriptFile.absolutePath).start()
+                // Launch directly via environment-variable arguments and EncodedCommand (no temporary .bat string interpolation)
+                val currentPid = runCatching { ProcessHandle.current().pid().toString() }.getOrDefault("")
+                val psScript = """
+                    Start-Sleep -Seconds 2
+                    if (${'$'}env:KOTATSU_APP_PID) { Stop-Process -Id ([int]${'$'}env:KOTATSU_APP_PID) -Force -ErrorAction SilentlyContinue }
+                    Start-Sleep -Milliseconds 600
+                    ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ${'$'}env:KOTATSU_MSI_PATH, '/passive', '/norestart') -Wait -PassThru
+                    if (${'$'}p.ExitCode -eq 0 -and (Test-Path -LiteralPath ${'$'}env:KOTATSU_EXE_PATH)) { Start-Process -FilePath ${'$'}env:KOTATSU_EXE_PATH }
+                """.trimIndent().lines().joinToString("; ")
+                val encodedPs = Base64.getEncoder().encodeToString(psScript.toByteArray(Charsets.UTF_16LE))
+                ProcessBuilder(
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-EncodedCommand",
+                    encodedPs
+                ).apply {
+                    environment()["KOTATSU_MSI_PATH"] = targetFile.absolutePath
+                    environment()["KOTATSU_EXE_PATH"] = exePath
+                    environment()["KOTATSU_APP_PID"] = currentPid
+                }.start()
             }
             true
         }

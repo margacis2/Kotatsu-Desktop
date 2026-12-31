@@ -38,15 +38,27 @@ object SecureTokenVault {
 
     fun encrypt(plainText: String): String {
         if (plainText.isBlank()) return ""
-        return runCatching {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val iv = cipher.iv
-            val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
-            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
-            val dataB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
-            "v1:$ivB64:$dataB64"
-        }.getOrElse { plainText }
+        val firstAttempt = runCatching { encryptInternal(plainText) }
+        if (firstAttempt.isSuccess) return firstAttempt.getOrThrow()
+
+        // If Keystore entry was invalidated (e.g. lockscreen reset), recreate alias once cleanly
+        runCatching {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
+            encryptInternal(plainText)
+        }.onSuccess { return it }
+
+        throw SecurityException("AndroidKeyStore encryption failed; refusing to store plaintext secret.", firstAttempt.exceptionOrNull())
+    }
+
+    private fun encryptInternal(plainText: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val cipherBytes = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+        val dataB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
+        return "v1:$ivB64:$dataB64"
     }
 
     fun decrypt(stored: String): String {

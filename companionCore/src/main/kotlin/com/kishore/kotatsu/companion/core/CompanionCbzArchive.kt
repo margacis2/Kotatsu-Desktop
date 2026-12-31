@@ -4,12 +4,16 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -26,6 +30,43 @@ object CompanionCbzArchive {
     const val KOTATSU_META_ENTRY = ".kotatsu-meta.json"
     const val COMIC_INFO_ENTRY = "ComicInfo.xml"
     const val KOTATSU_COLOR_PREFIX = ".kotatsu_color/"
+    const val MAX_ARCHIVE_ENTRY_BYTES = 64L * 1024L * 1024L
+    const val MAX_ARCHIVE_TOTAL_BYTES = 512L * 1024L * 1024L
+    const val MAX_COVER_ENTRY_BYTES = 16L * 1024L * 1024L
+    const val MAX_META_ENTRY_BYTES = 1L * 1024L * 1024L
+
+    fun copyBounded(
+        input: InputStream,
+        output: OutputStream,
+        entryLimitBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
+        cumulativeExtractedBytes: AtomicLong? = null,
+        totalLimitBytes: Long = MAX_ARCHIVE_TOTAL_BYTES
+    ): Long {
+        val buf = ByteArray(64 * 1024)
+        var entryRead = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            entryRead += n
+            if (entryRead > entryLimitBytes) {
+                throw SecurityException("Archive entry exceeds ${entryLimitBytes / (1024 * 1024)} MB safety limit.")
+            }
+            if (cumulativeExtractedBytes != null) {
+                val total = cumulativeExtractedBytes.addAndGet(n.toLong())
+                if (total > totalLimitBytes) {
+                    throw SecurityException("Archive uncompressed total exceeds ${totalLimitBytes / (1024 * 1024)} MB safety limit.")
+                }
+            }
+            output.write(buf, 0, n)
+        }
+        return entryRead
+    }
+
+    fun readBoundedBytes(input: InputStream, maxBytes: Long): ByteArray {
+        val baos = ByteArrayOutputStream()
+        copyBounded(input, baos, entryLimitBytes = maxBytes, cumulativeExtractedBytes = null, totalLimitBytes = maxBytes)
+        return baos.toByteArray()
+    }
 
     fun computeFileSha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -97,9 +138,9 @@ object CompanionCbzArchive {
                 if (entry.isDirectory) continue
                 val name = entry.name
                 require(isSafeArchiveEntryName(name)) { "Unsafe zip entry path blocked: $name" }
-                if (name.equals(KOTATSU_META_ENTRY, ignoreCase = true) && entry.size in 1L..1_048_576L) {
-                    val text = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).readText()
-                    meta = runCatching { json.decodeFromString<CbzPackageMeta>(text) }.getOrNull()
+                if (name.equals(KOTATSU_META_ENTRY, ignoreCase = true)) {
+                    val metaBytes = readBoundedBytes(zip.getInputStream(entry), MAX_META_ENTRY_BYTES)
+                    meta = runCatching { json.decodeFromString<CbzPackageMeta>(metaBytes.toString(Charsets.UTF_8)) }.getOrNull()
                 } else if (isImageEntryName(name)) {
                     imageCount++
                 }
@@ -242,11 +283,12 @@ object CompanionCbzArchive {
     ): Map<Int, File> {
         if (!cbzFile.exists() || !cbzFile.isFile) return emptyMap()
         val extracted = LinkedHashMap<Int, File>()
-        val buf = ByteArray(64 * 1024)
+        val totalBytes = AtomicLong(0L)
         ZipFile(cbzFile).use { zip ->
             val entries = zip.entries().asSequence()
                 .filter { !it.isDirectory && isColorizedLayerEntryName(it.name) }
                 .sortedBy { naturalSortKey(it.name) }
+                .take(5000)
                 .toList()
             if (entries.isEmpty()) return emptyMap()
             destDir.mkdirs()
@@ -259,11 +301,7 @@ object CompanionCbzArchive {
                 val outFile = resolveSafeDestFile(destDir, String.format(Locale.US, "p_%04d.%s", pageIdx, safeExt))
                 zip.getInputStream(entry).use { input ->
                     BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { out ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                        }
+                        copyBounded(input, out, cumulativeExtractedBytes = totalBytes)
                     }
                 }
                 if (outFile.length() > 128L) {
@@ -283,7 +321,7 @@ object CompanionCbzArchive {
         maxImages: Int = 5000
     ): List<File> {
         destDir.mkdirs()
-        val buf = ByteArray(64 * 1024)
+        val totalBytes = AtomicLong(0L)
         val outFiles = mutableListOf<File>()
         ZipFile(cbzFile).use { zip ->
             val imgEntries = zip.entries().asSequence()
@@ -303,11 +341,7 @@ object CompanionCbzArchive {
                 val outFile = resolveSafeDestFile(destDir, String.format(Locale.US, "%04d.%s", idx + 1, safeExt))
                 zip.getInputStream(entry).use { input ->
                     BufferedOutputStream(FileOutputStream(outFile), 64 * 1024).use { output ->
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                        }
+                        copyBounded(input, output, cumulativeExtractedBytes = totalBytes)
                     }
                 }
                 outFiles.add(outFile)
@@ -317,17 +351,19 @@ object CompanionCbzArchive {
     }
 
     fun extractCoverIfPresent(cbzFile: File, targetCoverFile: File): File? {
+        val parent = targetCoverFile.parentFile ?: error("Cover target must have a parent directory")
+        parent.mkdirs()
+        val safeTarget = resolveSafeDestFile(parent, targetCoverFile.name)
         ZipInputStream(BufferedInputStream(FileInputStream(cbzFile), 32 * 1024)).use { zis ->
             var fallbackEntryName: String? = null
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && isSafeArchiveEntryName(entry.name)) {
                     if (entry.name.startsWith(".kotatsu_cover.")) {
-                        targetCoverFile.parentFile?.mkdirs()
-                        BufferedOutputStream(FileOutputStream(targetCoverFile), 32 * 1024).use { out ->
-                            zis.copyTo(out)
+                        BufferedOutputStream(FileOutputStream(safeTarget), 32 * 1024).use { out ->
+                            copyBounded(zis, out, entryLimitBytes = MAX_COVER_ENTRY_BYTES, totalLimitBytes = MAX_COVER_ENTRY_BYTES)
                         }
-                        return targetCoverFile
+                        return safeTarget
                     }
                     if (fallbackEntryName == null && isImageEntryName(entry.name)) {
                         fallbackEntryName = entry.name
@@ -342,13 +378,12 @@ object CompanionCbzArchive {
                         .filter { !it.isDirectory && isSafeArchiveEntryName(it.name) && isImageEntryName(it.name) }
                         .minWithOrNull(compareBy({ naturalSortKey(it.name) }, { it.name }))
                         ?: return null
-                    targetCoverFile.parentFile?.mkdirs()
                     zip.getInputStream(firstImg).use { input ->
-                        BufferedOutputStream(FileOutputStream(targetCoverFile), 32 * 1024).use { out ->
-                            input.copyTo(out)
+                        BufferedOutputStream(FileOutputStream(safeTarget), 32 * 1024).use { out ->
+                            copyBounded(input, out, entryLimitBytes = MAX_COVER_ENTRY_BYTES, totalLimitBytes = MAX_COVER_ENTRY_BYTES)
                         }
                     }
-                    return targetCoverFile
+                    return safeTarget
                 }
             }
         }

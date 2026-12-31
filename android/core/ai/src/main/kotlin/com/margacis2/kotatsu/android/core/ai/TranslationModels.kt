@@ -284,6 +284,22 @@ interface TypesetterEngine {
 }
 
 internal object OrtTranslationSupport {
+    /**
+     * Transformer seq2seq models (`opus_mt_*`, `manga_ocr_*`) and dynamic-shape OCR/DBNet
+     * models (`ppocr_*`) can trigger native XNNPACK ARM64 crashes (`SEGV_ACCERR` inside
+     * `xnn_f32_rmax_ukernel__neon` / Softmax reduction) in ONNX Runtime 1.32. Use pure CPU MLAS
+     * execution for those models while keeping XNNPACK enabled for fixed-shape vision CNNs.
+     */
+    internal fun shouldAllowXnnpack(modelId: String): Boolean {
+        val low = modelId.lowercase()
+        return !(
+            low.contains("opus_mt") ||
+                low.contains("marian") ||
+                low.contains("manga_ocr") ||
+                low.contains("ppocr")
+            )
+    }
+
     fun createCpuSessionOptions(threads: Int, preferXnnpack: Boolean = true): OrtSession.SessionOptions {
         val eff = threads.coerceIn(1, 4)
         return OrtSession.SessionOptions().apply {
@@ -298,16 +314,23 @@ internal object OrtTranslationSupport {
         }
     }
 
+    internal fun shouldAttemptXnnpack(
+        modelId: String,
+        allowXnnpack: Boolean = shouldAllowXnnpack(modelId)
+    ): Boolean =
+        allowXnnpack && !com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
+            modelId,
+            com.kishore.kotatsu.companion.core.AiBackendType.XNNPACK
+        )
+
     fun createSessionWithFallback(
         env: OrtEnvironment,
         modelPath: String,
         modelId: String,
-        threads: Int
+        threads: Int,
+        allowXnnpack: Boolean = shouldAllowXnnpack(modelId)
     ): OrtSession {
-        val useXnn = !com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
-            modelId,
-            com.kishore.kotatsu.companion.core.AiBackendType.XNNPACK
-        )
+        val useXnn = shouldAttemptXnnpack(modelId, allowXnnpack)
         if (useXnn) {
             val opts = createCpuSessionOptions(threads, preferXnnpack = true)
             try {

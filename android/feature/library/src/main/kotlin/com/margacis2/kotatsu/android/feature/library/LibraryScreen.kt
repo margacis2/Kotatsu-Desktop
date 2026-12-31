@@ -140,6 +140,7 @@ fun LibraryScreen(
 
         Column(modifier = Modifier.fillMaxSize()) {
             TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 title = {
                     Column {
                         Text(
@@ -182,8 +183,18 @@ fun LibraryScreen(
                         }) { Text("Remove") }
                         IconButton(onClick = { selectedIds = emptySet() }) { Icon(AppIcons.Close, "Clear Selection") }
                     } else {
-                        TextButton(onClick = { showTrackersSheet = true }) {
-                            Text("Trackers (${trackerLinks.size})", maxLines = 1)
+                        if (isLandscapePane) {
+                            TextButton(onClick = { showTrackersSheet = true }) {
+                                Text("Trackers (${trackerLinks.size})", maxLines = 1)
+                            }
+                        } else {
+                            IconButton(onClick = { showTrackersSheet = true }) {
+                                BadgedBox(badge = {
+                                    if (trackerLinks.isNotEmpty()) Badge { Text("${trackerLinks.size}") }
+                                }) {
+                                    Icon(AppIcons.Sync, contentDescription = "Trackers (${trackerLinks.size})")
+                                }
+                            }
                         }
                         IconButton(onClick = onOpenDownloads) {
                             val activeDlCount = downloadTasks.count { it.state in setOf("QUEUED", "DOWNLOADING") }
@@ -209,16 +220,54 @@ fun LibraryScreen(
                                 tint = if (activePc != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        IconButton(onClick = { archivePicker.launch(arrayOf("*/*")) }) {
-                            Icon(AppIcons.Folder, contentDescription = "Import Archive")
-                        }
-                        IconButton(onClick = {
-                            db.updateSettings(settings.copy(libraryListView = !settings.libraryListView))
-                        }) {
-                            Icon(if (settings.libraryListView) AppIcons.Grid else AppIcons.ListView, "Toggle View")
-                        }
-                        IconButton(onClick = onManageCategories) {
-                            Icon(AppIcons.Category, "Categories")
+                        if (isLandscapePane) {
+                            IconButton(onClick = { archivePicker.launch(arrayOf("*/*")) }) {
+                                Icon(AppIcons.Folder, contentDescription = "Import Archive")
+                            }
+                            IconButton(onClick = {
+                                db.updateSettings(settings.copy(libraryListView = !settings.libraryListView))
+                            }) {
+                                Icon(if (settings.libraryListView) AppIcons.Grid else AppIcons.ListView, "Toggle View")
+                            }
+                            IconButton(onClick = onManageCategories) {
+                                Icon(AppIcons.Category, "Categories")
+                            }
+                        } else {
+                            var showLibMenu by remember { mutableStateOf(false) }
+                            Box {
+                                IconButton(onClick = { showLibMenu = true }) {
+                                    Icon(AppIcons.MoreVert, contentDescription = "More library actions")
+                                }
+                                DropdownMenu(
+                                    expanded = showLibMenu,
+                                    onDismissRequest = { showLibMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Import Archive (CBZ/PDF)") },
+                                        leadingIcon = { Icon(AppIcons.Folder, null) },
+                                        onClick = {
+                                            showLibMenu = false
+                                            archivePicker.launch(arrayOf("*/*"))
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(if (settings.libraryListView) "Switch to Grid View" else "Switch to List View") },
+                                        leadingIcon = { Icon(if (settings.libraryListView) AppIcons.Grid else AppIcons.ListView, null) },
+                                        onClick = {
+                                            showLibMenu = false
+                                            db.updateSettings(settings.copy(libraryListView = !settings.libraryListView))
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Manage Categories") },
+                                        leadingIcon = { Icon(AppIcons.Category, null) },
+                                        onClick = {
+                                            showLibMenu = false
+                                            onManageCategories()
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }

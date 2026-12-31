@@ -40,7 +40,7 @@ data class AndroidCloudSyncSummary(
 class AndroidCloudSyncClient(
     private val db: KotatsuAndroidDatabase
 ) {
-    private val client = OkHttpClient.Builder()
+    private val client = com.margacis2.kotatsu.android.core.network.AndroidNetworkStack.sharedPoolClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .build()

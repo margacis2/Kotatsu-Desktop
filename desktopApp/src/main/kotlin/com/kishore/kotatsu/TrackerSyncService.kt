@@ -64,7 +64,7 @@ object TrackerSyncService {
     private const val MANGAUPDATES_API_BASE = "https://api.mangaupdates.com/v1"
     private const val MU_USER_AGENT = "Kotatsu-Redo-Fork/${FeedbackHelper.APP_VERSION} (+https://github.com/margacis2/Kotatsu-Desktop)"
 
-    private val client = OkHttpClient.Builder()
+    private val client = NetworkConfig.sharedBaseClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
@@ -108,12 +108,14 @@ object TrackerSyncService {
     ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
         runCatching {
             val tokenDeferred = kotlinx.coroutines.CompletableDeferred<String>()
+            val nonceBytes = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+            val callbackNonce = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(nonceBytes)
             val server = com.sun.net.httpserver.HttpServer.create(
-                java.net.InetSocketAddress("127.0.0.1", 43822),
+                java.net.InetSocketAddress(java.net.InetAddress.getByName("127.0.0.1"), 43822),
                 0
             )
 
-            // 1. Browser hits /callback#access_token=... -> JS extracts hash and sends to /token
+            // 1. Browser hits /callback#access_token=... -> JS extracts hash and POSTs with per-session SOP nonce
             server.createContext("/callback") { exchange ->
                 val html = """
                     <!DOCTYPE html>
@@ -123,11 +125,23 @@ object TrackerSyncService {
                         <script>
                             const p = new URLSearchParams(window.location.hash.substring(1));
                             const t = p.get('access_token');
+                            const nonce = '$callbackNonce';
                             if (t) {
-                                fetch('/token?access_token=' + encodeURIComponent(t))
-                                    .then(() => document.getElementById('msg').innerText = 'Connected to Kotatsu-Redo (Fork)! You can close this tab.');
+                                fetch('/token', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ access_token: t, nonce: nonce })
+                                }).then(r => {
+                                    document.getElementById('msg').innerText = r.ok
+                                        ? 'Connected to Kotatsu-Redo (Fork)! You can close this tab.'
+                                        : 'AniList login verification failed.';
+                                });
                             } else {
-                                fetch('/token?error=missing_token');
+                                fetch('/token', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ error: 'missing_token', nonce: nonce })
+                                });
                                 document.getElementById('msg').innerText = 'AniList login canceled or failed.';
                             }
                         </script>
@@ -139,14 +153,40 @@ object TrackerSyncService {
                 exchange.responseBody.use { it.write(html) }
             }
 
-            // 2. Receive access_token from the page's fetch() call
+            // 2. Receive access_token only via same-origin POST carrying the embedded nonce
             server.createContext("/token") { exchange ->
-                val rawQuery = exchange.requestURI.rawQuery.orEmpty()
-                val token = rawQuery.split("&")
-                    .firstOrNull { it.startsWith("access_token=") }
-                    ?.substringAfter("access_token=")
-                    ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
+                val origin = exchange.requestHeaders.getFirst("Origin").orEmpty().trim()
+                val sameOrigin = origin.isEmpty() ||
+                    origin.equals("http://127.0.0.1:43822", ignoreCase = true) ||
+                    origin.equals("http://localhost:43822", ignoreCase = true)
+                val secFetch = exchange.requestHeaders.getFirst("Sec-Fetch-Site").orEmpty()
+                if (!exchange.requestMethod.equals("POST", ignoreCase = true) ||
+                    !sameOrigin ||
+                    secFetch.equals("cross-site", ignoreCase = true)
+                ) {
+                    val rej = "Forbidden".toByteArray(Charsets.UTF_8)
+                    exchange.sendResponseHeaders(403, rej.size.toLong())
+                    exchange.responseBody.use { it.write(rej) }
+                    return@createContext
+                }
 
+                val bodyBytes = exchange.requestBody.readNBytes(16 * 1024)
+                val bodyObj = runCatching {
+                    json.parseToJsonElement(bodyBytes.toString(Charsets.UTF_8)).jsonObject
+                }.getOrNull()
+                val reqNonce = bodyObj?.get("nonce")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val nonceOk = reqNonce.isNotBlank() && java.security.MessageDigest.isEqual(
+                    reqNonce.toByteArray(Charsets.UTF_8),
+                    callbackNonce.toByteArray(Charsets.UTF_8)
+                )
+                if (!nonceOk) {
+                    val rej = "Invalid OAuth nonce".toByteArray(Charsets.UTF_8)
+                    exchange.sendResponseHeaders(403, rej.size.toLong())
+                    exchange.responseBody.use { it.write(rej) }
+                    return@createContext
+                }
+
+                val token = bodyObj?.get("access_token")?.jsonPrimitive?.contentOrNull
                 val ok = "OK".toByteArray(Charsets.UTF_8)
                 exchange.sendResponseHeaders(200, ok.size.toLong())
                 exchange.responseBody.use { it.write(ok) }
@@ -201,7 +241,7 @@ object TrackerSyncService {
         openBrowser: (String) -> Unit
     ): Result<MangaBakaTokenBundle> = withContext(Dispatchers.IO) {
         runCatching {
-            val serverSocket = java.net.ServerSocket(8765)
+            val serverSocket = java.net.ServerSocket(8765, 8, java.net.InetAddress.getByName("127.0.0.1"))
             serverSocket.soTimeout = 120_000
             val redirectUri = "http://" + "127.0.0.1" + ":8765/callback"
 
@@ -234,10 +274,16 @@ object TrackerSyncService {
                     socket.getOutputStream().flush()
 
                     val returnedState = Regex("[?&]state=([^&\\s]+)").find(requestLine)?.groupValues?.get(1)
-                    if (returnedState != null && returnedState != expectedState) {
-                        error("OAuth state mismatch")
+                        ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+                    val stateOk = !returnedState.isNullOrBlank() && java.security.MessageDigest.isEqual(
+                        returnedState.toByteArray(Charsets.UTF_8),
+                        expectedState.toByteArray(Charsets.UTF_8)
+                    )
+                    if (!stateOk) {
+                        error("OAuth state validation failed")
                     }
                     Regex("[?&]code=([^&\\s]+)").find(requestLine)?.groupValues?.get(1)
+                        ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
                         ?: error("Authorization canceled or missing code")
                 }
             }
@@ -358,7 +404,7 @@ object TrackerSyncService {
             val stateBytes = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
             val expectedState = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(stateBytes)
 
-            val serverSocket = java.net.ServerSocket(43824)
+            val serverSocket = java.net.ServerSocket(43824, 8, java.net.InetAddress.getByName("127.0.0.1"))
             serverSocket.soTimeout = 150_000
             val redirectUri = "http://127.0.0.1:43824/callback"
             val authUrl = "$MAL_AUTH_BASE/v1/oauth2/authorize" +
@@ -379,8 +425,14 @@ object TrackerSyncService {
                     sock.getOutputStream().write(html.toByteArray())
                     sock.getOutputStream().flush()
                     val returnedState = Regex("[?&]state=([^&\\s]+)").find(line)?.groupValues?.get(1)
-                    if (returnedState != null && returnedState != expectedState) error("MAL OAuth state mismatch")
+                        ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+                    val stateOk = !returnedState.isNullOrBlank() && java.security.MessageDigest.isEqual(
+                        returnedState.toByteArray(Charsets.UTF_8),
+                        expectedState.toByteArray(Charsets.UTF_8)
+                    )
+                    if (!stateOk) error("MAL OAuth state validation failed")
                     Regex("[?&]code=([^&\\s]+)").find(line)?.groupValues?.get(1)
+                        ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
                         ?: error("MAL authorization canceled or missing code")
                 }
             }

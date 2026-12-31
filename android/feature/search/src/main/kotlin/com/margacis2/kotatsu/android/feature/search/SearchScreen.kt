@@ -29,6 +29,8 @@ fun SearchScreen(
     db: KotatsuAndroidDatabase,
     mangaRepo: AndroidMangaRepository,
     onOpenMangaDetails: (AndroidMangaEntity) -> Unit,
+    onOpenSourceCatalog: (String) -> Unit = {},
+    onRequestNsfwAccess: ((() -> Unit) -> Unit)? = null,
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -42,10 +44,18 @@ fun SearchScreen(
     var resultsBySource by remember { mutableStateOf<List<SourceSearchResult>>(emptyList()) }
     var popularFeed by remember { mutableStateOf(com.margacis2.kotatsu.android.core.parser.DiscoverFeedState()) }
 
-    LaunchedEffect(settings.hideNsfw, settings.selectedBrowseLanguages, settings.disabledSourceNames) {
+    LaunchedEffect(
+        settings.hideNsfw,
+        settings.selectedBrowseLanguages,
+        settings.disabledSourceNames,
+        settings.defaultCatalogSortName,
+        contentFilter
+    ) {
         mangaRepo.observeDiscoverFeed(
             selectedLanguages = settings.selectedBrowseLanguages,
             hideNsfw = settings.hideNsfw,
+            contentTypeFilter = contentFilter,
+            preferredSort = mangaRepo.resolvePreferredSortOrder(settings.defaultCatalogSortName),
             forceRefresh = false
         ).collect { feed ->
             popularFeed = feed
@@ -95,6 +105,7 @@ fun SearchScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
+            windowInsets = WindowInsets(0, 0, 0, 0),
             title = {
                 OutlinedTextField(
                     value = query,
@@ -217,12 +228,27 @@ fun SearchScreen(
                     }
                     items(popularShelves, key = { "pop_${it.source.name}" }) { shelf ->
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                shelf.source.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    shelf.source.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { onOpenSourceCatalog(shelf.source.name) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("See more", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 items(shelf.items, key = { "pop_${shelf.source.name}_${it.id}" }) { m ->
                                     Column(
@@ -241,6 +267,7 @@ fun SearchScreen(
                                             remoteCoverUrl = m.largeCoverUrl ?: m.coverUrl,
                                             title = m.title,
                                             refererUrl = m.publicUrl,
+                                            blurNsfw = settings.blurNsfwThumbnails && (mangaRepo.isNsfwSource(shelf.source) || mangaRepo.isNsfwManga(m)),
                                             modifier = Modifier.fillMaxWidth().height(160.dp)
                                         )
                                         Text(
@@ -259,11 +286,26 @@ fun SearchScreen(
 
             items(hitsOnly, key = { it.source.name }) { bucket ->
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "${bucket.source.title} (${bucket.results.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "${bucket.source.title} (${bucket.results.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = { onOpenSourceCatalog(bucket.source.name) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("See more", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                     val safeResults = remember(bucket.results) { bucket.results.distinctBy { it.id } }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(safeResults, key = { "${bucket.source.name}_${it.id}" }) { m ->
@@ -283,6 +325,7 @@ fun SearchScreen(
                                     remoteCoverUrl = m.largeCoverUrl ?: m.coverUrl,
                                     title = m.title,
                                     refererUrl = m.publicUrl,
+                                    blurNsfw = settings.blurNsfwThumbnails && (mangaRepo.isNsfwSource(bucket.source) || mangaRepo.isNsfwManga(m)),
                                     modifier = Modifier.fillMaxWidth().height(160.dp)
                                 )
                                 Text(
@@ -351,9 +394,13 @@ fun SearchScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    db.updateSettings(settings.copy(hideNsfw = false))
-                    contentFilter = ContentType.HENTAI
                     showNsfwUnlockDialog = false
+                    val unlockAction = {
+                        db.updateSettings(db.settings.value.copy(hideNsfw = false))
+                        contentFilter = ContentType.HENTAI
+                    }
+                    if (onRequestNsfwAccess != null) onRequestNsfwAccess(unlockAction)
+                    else unlockAction()
                 }) { Text("Show NSFW Sources") }
             },
             dismissButton = {
