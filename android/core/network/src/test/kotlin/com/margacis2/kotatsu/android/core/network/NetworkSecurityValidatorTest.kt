@@ -61,7 +61,7 @@ class NetworkSecurityValidatorTest {
 
     @Test
     fun blockedException_extendsIoExceptionForOkHttpDispatcherSafety() {
-        val ex = com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException(
+        val ex = com.margacis2.kotatsu.companion.core.RemoteUrlSecurityValidator.NetworkSecurityBlockedException(
             "Blocked excessive HTTP redirects.",
             SecurityException("inner")
         )

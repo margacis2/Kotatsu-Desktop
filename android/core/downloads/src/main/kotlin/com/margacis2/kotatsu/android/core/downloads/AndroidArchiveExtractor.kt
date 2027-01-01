@@ -11,11 +11,11 @@ import android.provider.OpenableColumns
 import com.github.junrar.Archive
 import com.margacis2.kotatsu.android.core.common.AndroidChapterEntity
 import com.margacis2.kotatsu.android.core.common.AndroidMangaEntity
-import com.kishore.kotatsu.companion.core.CbzPackageMeta
-import com.kishore.kotatsu.companion.core.CompanionCbzArchive
-import com.kishore.kotatsu.companion.core.CompanionChapterMetaDto
-import com.kishore.kotatsu.companion.core.CompanionMangaMetaDto
-import com.kishore.kotatsu.companion.core.CompanionSyncMerger
+import com.margacis2.kotatsu.companion.core.CbzPackageMeta
+import com.margacis2.kotatsu.companion.core.CompanionCbzArchive
+import com.margacis2.kotatsu.companion.core.CompanionChapterMetaDto
+import com.margacis2.kotatsu.companion.core.CompanionMangaMetaDto
+import com.margacis2.kotatsu.companion.core.CompanionSyncMerger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.sevenz.SevenZFile

@@ -23,8 +23,8 @@ import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.design.AppIcons
 import com.margacis2.kotatsu.android.core.design.EditorialCard
 import com.margacis2.kotatsu.android.core.reader.ReaderPageSource
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.launch
 
 @Composable

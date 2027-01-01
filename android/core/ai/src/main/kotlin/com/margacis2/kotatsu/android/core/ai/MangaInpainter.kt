@@ -4,8 +4,8 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.graphics.Bitmap
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationCatalog
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -33,6 +33,20 @@ class MangaInpainter(
     private val mutex = Mutex()
     private var activeKey: String = ""
     private var activeSession: OrtSession? = null
+    private var activeEp: String = "CPUExecutionProvider"
+
+    @Volatile
+    internal var lastStageProfile: OrtStageProfileSnapshot = OrtStageProfileSnapshot()
+        private set
+
+    private var inpInitNs: Long = 0L
+    private var inpPreNs: Long = 0L
+    private var inpInferNs: Long = 0L
+    private var inpPostNs: Long = 0L
+    private var inpScratchModelSize: Int = 0
+    private var inpPatchFloats: FloatArray? = null
+    private var inpPatchBuf: java.nio.FloatBuffer? = null
+    private var inpGenPixels: IntArray? = null
 
     init {
         modelManager.registerUnloadHook { id ->
@@ -92,6 +106,7 @@ class MangaInpainter(
 
         val w = originalBitmap.width
         val h = originalBitmap.height
+        val preT0 = System.nanoTime()
         val pagePixels = IntArray(w * h)
         originalBitmap.getPixels(pagePixels, 0, w, 0, 0, w, h)
 
@@ -103,15 +118,35 @@ class MangaInpainter(
 
         return@withContext try {
             val outPixels = pagePixels.copyOf()
+            inpInitNs = 0L
+            inpPreNs = System.nanoTime() - preT0
+            inpInferNs = 0L
+            inpPostNs = 0L
             mutex.withLock {
+                val initT0 = System.nanoTime()
+                val hadCached = activeSession != null && activeKey == "${spec.id}|${threads.coerceIn(1, 4)}"
                 val sess = getOrCreateSession(spec, onnxFile, threads)
+                if (!hadCached) inpInitNs = System.nanoTime() - initT0
                 for (win in patchWindows) {
                     currentCoroutineContext().ensureActive()
                     inpaintWindowInto(sess, pagePixels, mask, outPixels, w, h, win, spec.inputSize)
                 }
             }
+            val postT0 = System.nanoTime()
             val resultBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             resultBmp.setPixels(outPixels, 0, w, 0, 0, w, h)
+            inpPostNs += (System.nanoTime() - postT0)
+            lastStageProfile = OrtStageProfileSnapshot(
+                modelId = spec.id,
+                modelVersion = spec.expectedSizeBytes.toString(),
+                executionProvider = activeEp,
+                inputDimensions = "${w}x${h}->${spec.inputSize}",
+                initMs = inpInitNs / 1_000_000.0,
+                preprocessMs = inpPreNs / 1_000_000.0,
+                inferMs = inpInferNs / 1_000_000.0,
+                postprocessMs = inpPostNs / 1_000_000.0,
+                count = patchWindows.size
+            )
             Result.success(
                 InpaintOutcome(
                     bitmap = resultBmp,
@@ -146,6 +181,10 @@ class MangaInpainter(
         runCatching { activeSession?.close() }
         activeSession = null
         activeKey = ""
+        inpScratchModelSize = 0
+        inpPatchFloats = null
+        inpPatchBuf = null
+        inpGenPixels = null
     }
 
     private fun getOrCreateSession(
@@ -154,14 +193,24 @@ class MangaInpainter(
         threads: Int
     ): OrtSession {
         val eff = threads.coerceIn(1, 4)
-        val key = "${spec.id}|$eff"
+        val useArena = file.length() <= 40L * 1024L * 1024L && !spec.id.contains("fp16", ignoreCase = true)
+        val key = "${spec.id}|$eff|$useArena"
         val cur = activeSession
         if (cur != null && activeKey == key) return cur
         closeSessionsLocked()
         val env = OrtEnvironment.getEnvironment()
-        val s = OrtTranslationSupport.createSessionWithFallback(env, file.absolutePath, spec.id, eff)
+        val allowXnn = !spec.id.contains("fp16", ignoreCase = true) && OrtTranslationSupport.shouldAllowXnnpack(spec.id)
+        val (s, ep) = OrtTranslationSupport.createSessionWithProvider(
+            env = env,
+            modelPath = file.absolutePath,
+            modelId = spec.id,
+            threads = eff,
+            allowXnnpack = allowXnn,
+            useArena = useArena
+        )
         activeSession = s
         activeKey = key
+        activeEp = ep
         return s
     }
 
@@ -175,6 +224,7 @@ class MangaInpainter(
         win: PatchWindow,
         modelSize: Int
     ) {
+        val preT0 = System.nanoTime()
         val cw = win.width.coerceAtLeast(8)
         val ch = win.height.coerceAtLeast(8)
         val patchBmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
@@ -191,36 +241,52 @@ class MangaInpainter(
         scaledPatch.recycle()
 
         val plane = modelSize * modelSize
-        val buf = ByteBuffer.allocateDirect(4 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        if (inpScratchModelSize != modelSize || inpPatchFloats == null || inpGenPixels == null) {
+            inpScratchModelSize = modelSize
+            inpPatchFloats = FloatArray(4 * plane)
+            inpGenPixels = IntArray(plane)
+        }
+        val floats = inpPatchFloats!!
+        val plane2 = plane shl 1
+        val plane3 = plane * 3
+        val scale = 1f / 255f
         for (my in 0 until modelSize) {
             val py = (win.top + (my * ch / modelSize)).coerceIn(0, pageH - 1)
+            val maskRow = py * pageW
+            val outRow = my * modelSize
             for (mx in 0 until modelSize) {
                 val px = (win.left + (mx * cw / modelSize)).coerceIn(0, pageW - 1)
-                val m = if (mask[py * pageW + px] != 0.toByte()) 1.0f else 0.0f
+                val m = if (mask[maskRow + px] != 0.toByte()) 1.0f else 0.0f
                 val keep = 1.0f - m
-                val pos = my * modelSize + mx
+                val pos = outRow + mx
                 val rgb = scaledPixels[pos]
-                val r = ((rgb ushr 16) and 0xFF) / 255f
-                val g = ((rgb ushr 8) and 0xFF) / 255f
-                val b = (rgb and 0xFF) / 255f
-                buf.put(pos, r * keep)
-                buf.put(plane + pos, g * keep)
-                buf.put(2 * plane + pos, b * keep)
-                buf.put(3 * plane + pos, m)
+                val factor = keep * scale
+                floats[pos] = ((rgb ushr 16) and 0xFF) * factor
+                floats[plane + pos] = ((rgb ushr 8) and 0xFF) * factor
+                floats[plane2 + pos] = (rgb and 0xFF) * factor
+                floats[plane3 + pos] = m
             }
         }
-        buf.rewind()
+        val buf = OrtTranslationSupport.obtainReusableFloatBuffer(inpPatchBuf, 4 * plane).also {
+            inpPatchBuf = it
+            it.put(floats, 0, 4 * plane)
+            it.rewind()
+        }
+        inpPreNs += (System.nanoTime() - preT0)
 
         val env = OrtEnvironment.getEnvironment()
         val inName = session.inputNames.firstOrNull { it.contains("in", ignoreCase = true) } ?: session.inputNames.first()
         var outPlanes: FloatArray
         OnnxTensor.createTensor(env, buf, longArrayOf(1L, 4L, modelSize.toLong(), modelSize.toLong())).use { tIn ->
+            val infT0 = System.nanoTime()
             session.run(mapOf(inName to tIn)).use { res ->
+                inpInferNs += (System.nanoTime() - infT0)
                 val outT = res[0] as OnnxTensor
                 val fb = outT.floatBuffer
                 outPlanes = FloatArray(fb.remaining()).also { fb.get(it) }
             }
         }
+        val postT0 = System.nanoTime()
 
         // Handle model output in either [0, 1] or [0, 255] safely
         var maxSample = 0f
@@ -232,7 +298,7 @@ class MangaInpainter(
         }
         val scaleOut = if (maxSample > 2.5f) 1f else 255f
 
-        val genPatch = IntArray(plane)
+        val genPatch = inpGenPixels!!
         for (i in 0 until plane) {
             val r = (outPlanes[i] * scaleOut).roundToInt().coerceIn(0, 255)
             val g = (outPlanes[plane + i] * scaleOut).roundToInt().coerceIn(0, 255)
@@ -260,6 +326,7 @@ class MangaInpainter(
                 outPixels[py * pageW + px] = if (alpha >= 0.99f) newPx else blendArgb(origPx, newPx, alpha)
             }
         }
+        inpPostNs += (System.nanoTime() - postT0)
     }
 
     companion object {

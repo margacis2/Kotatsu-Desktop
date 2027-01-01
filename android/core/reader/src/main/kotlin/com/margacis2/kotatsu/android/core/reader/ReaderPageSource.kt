@@ -10,7 +10,7 @@ import android.util.LruCache
 import com.margacis2.kotatsu.android.core.common.AndroidChapterEntity
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import com.margacis2.kotatsu.android.core.parser.AndroidMangaRepository
-import com.kishore.kotatsu.companion.core.CompanionCbzArchive
+import com.margacis2.kotatsu.companion.core.CompanionCbzArchive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,7 +60,7 @@ class ReaderPageSource private constructor(
     @Volatile
     private var lastPlanAtMs: Long = 0L
     @Volatile
-    private var cachedPlan: com.kishore.kotatsu.companion.core.AdaptiveExecutionPlan? = null
+    private var cachedPlan: com.margacis2.kotatsu.companion.core.AdaptiveExecutionPlan? = null
 
     private val memoryCache: LruCache<String, Bitmap> = run {
         val plan = adaptiveDecodePlan()
@@ -71,13 +71,13 @@ class ReaderPageSource private constructor(
         }
     }
 
-    private fun adaptiveDecodePlan(): com.kishore.kotatsu.companion.core.AdaptiveExecutionPlan {
+    private fun adaptiveDecodePlan(): com.margacis2.kotatsu.companion.core.AdaptiveExecutionPlan {
         val now = System.currentTimeMillis()
         cachedPlan?.let { existing ->
             if (now - lastPlanAtMs < 2000L) return existing
         }
         val caps = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.inspect(context)
-        return com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(caps).also {
+        return com.margacis2.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(caps).also {
             cachedPlan = it
             lastPlanAtMs = now
         }

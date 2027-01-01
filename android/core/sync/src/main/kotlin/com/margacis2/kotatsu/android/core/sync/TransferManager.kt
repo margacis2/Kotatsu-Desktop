@@ -22,7 +22,7 @@ import com.margacis2.kotatsu.android.core.common.AndroidTransferEntity
 import com.margacis2.kotatsu.android.core.common.PairedPcEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
-import com.kishore.kotatsu.companion.core.*
+import com.margacis2.kotatsu.companion.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString

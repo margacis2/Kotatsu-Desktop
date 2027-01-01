@@ -5,11 +5,11 @@
 -dontoptimize
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,Exceptions
 -dontwarn ai.onnxruntime.**
--keep class com.kishore.kotatsu.OnnxRuntimeEngineImpl { *; }
--keep class com.kishore.kotatsu.OnnxRuntimeEngineImpl$* { *; }
+-keep class com.margacis2.kotatsu.OnnxRuntimeEngineImpl { *; }
+-keep class com.margacis2.kotatsu.OnnxRuntimeEngineImpl$* { *; }
 
 # 1. Keep App Entry Point (main.kt compiles to MainKt)
--keep public class com.kishore.kotatsu.MainKt {
+-keep public class com.margacis2.kotatsu.MainKt {
     public static void main(java.lang.String[]);
 }
 
@@ -28,11 +28,11 @@
 
 # 4. Keep Kotlinx Serialization models & serializers across split files (AppModels.kt, shared, etc.)
 -keep class kotlinx.serialization.** { *; }
--keep,includedescriptorclasses class com.kishore.kotatsu.**$$serializer { *; }
--keepclassmembers class com.kishore.kotatsu.** {
+-keep,includedescriptorclasses class com.margacis2.kotatsu.**$$serializer { *; }
+-keepclassmembers class com.margacis2.kotatsu.** {
     *** Companion;
 }
--keepclasseswithmembers class com.kishore.kotatsu.** {
+-keepclasseswithmembers class com.margacis2.kotatsu.** {
     *** serializer(...);
 }
 
@@ -64,7 +64,7 @@
 -keep class org.apache.pdfbox.** { *; }
 -keep class org.apache.fontbox.** { *; }
 -keep class org.sejda.imageio.** { *; }
--keep class com.kishore.kotatsu.ai.colorization.OnnxColorizationEngineImpl { *; }
--keep class com.kishore.kotatsu.ai.colorization.OnnxColorizationEngineImpl$* { *; }
--keep class com.kishore.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl { *; }
--keep class com.kishore.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl$* { *; }
+-keep class com.margacis2.kotatsu.ai.colorization.OnnxColorizationEngineImpl { *; }
+-keep class com.margacis2.kotatsu.ai.colorization.OnnxColorizationEngineImpl$* { *; }
+-keep class com.margacis2.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl { *; }
+-keep class com.margacis2.kotatsu.ai.enhancement.OnnxEnhancementEngineImpl$* { *; }

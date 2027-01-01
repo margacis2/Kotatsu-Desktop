@@ -389,7 +389,7 @@ class TranslationPipelineUnitTest {
             assertTrue(textRes.isSuccess)
             assertEquals("Look out!", textRes.getOrThrow().translatedByIndex[0])
 
-            val req = com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest(
+            val req = com.margacis2.kotatsu.companion.core.translation.PcTranslatePageRequest(
                 mangaId = 1L, chapterId = 2L, pageIndex = 0, pageSha256 = "abc",
                 imageBase64 = "AA", imageWidth = 800, imageHeight = 1200
             )
@@ -518,7 +518,7 @@ class TranslationPipelineUnitTest {
             )
             val client = PcServerTranslationClient { "" }
             val started = client.startChapterJob(
-                com.kishore.kotatsu.companion.core.translation.PcTranslateChapterRequest(1L, 2L, pageCount = 5), s
+                com.margacis2.kotatsu.companion.core.translation.PcTranslateChapterRequest(1L, 2L, pageCount = 5), s
             )
             assertTrue(started.isSuccess)
             assertEquals("j-42", started.getOrThrow().jobId)

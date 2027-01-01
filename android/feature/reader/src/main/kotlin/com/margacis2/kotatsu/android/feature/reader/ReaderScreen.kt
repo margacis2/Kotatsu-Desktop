@@ -80,10 +80,10 @@ import com.margacis2.kotatsu.android.core.parser.AndroidComicFormatDetector
 import com.margacis2.kotatsu.android.core.parser.AndroidMangaRepository
 import com.margacis2.kotatsu.android.core.reader.AndroidReaderGeometry
 import com.margacis2.kotatsu.android.core.reader.ReaderPageSource
-import com.kishore.kotatsu.companion.core.CompanionBookmarkDto
-import com.kishore.kotatsu.companion.core.colorization.SharedColorStyle
-import com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog
-import com.kishore.kotatsu.companion.core.colorization.SharedContentPreset
+import com.margacis2.kotatsu.companion.core.CompanionBookmarkDto
+import com.margacis2.kotatsu.companion.core.colorization.SharedColorStyle
+import com.margacis2.kotatsu.companion.core.colorization.SharedColorizationCatalog
+import com.margacis2.kotatsu.companion.core.colorization.SharedContentPreset
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -441,7 +441,7 @@ fun ReaderScreen(
                                 ?: return@runCatching
                             val localAll = colorManager.listLocalProcessedArtifacts(src.chapter.chapterId) +
                                 resolvedTranslationManager.listLocalTranslatedArtifacts(src.chapter.chapterId)
-                            val planSync = com.kishore.kotatsu.companion.core.ProcessedArtifactSyncPlanner.planSync(
+                            val planSync = com.margacis2.kotatsu.companion.core.ProcessedArtifactSyncPlanner.planSync(
                                 localArtifacts = localAll,
                                 remoteArtifacts = remoteManifest.artifacts
                             )
@@ -451,11 +451,11 @@ fun ReaderScreen(
                                 val bytes = api.downloadRemoteArtifactBytes(activePc, desc).getOrNull() ?: continue
                                 val baseKey = src.pageStableKey(desc.pageIndex)
                                 when (desc.variant) {
-                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.ORIGINAL_COLOR -> {
+                                    com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.ORIGINAL_COLOR -> {
                                         colorManager.installSyncedColorizedArtifact(desc, bytes, baseKey)
                                         pulledAny = true
                                     }
-                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR -> {
+                                    com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR -> {
                                         colorManager.installSyncedColorizedArtifact(
                                             desc,
                                             bytes,
@@ -463,7 +463,7 @@ fun ReaderScreen(
                                         )
                                         pulledAny = true
                                     }
-                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED -> {
+                                    com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED -> {
                                         resolvedTranslationManager.installSyncedTranslatedArtifact(desc, bytes, baseKey)
                                         pulledAny = true
                                     }
@@ -472,12 +472,12 @@ fun ReaderScreen(
                             for (desc in planSync.pushToRemote) {
                                 val baseKey = src.pageStableKey(desc.pageIndex)
                                 val fileToSend = when (desc.variant) {
-                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.ORIGINAL_COLOR ->
+                                    com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.ORIGINAL_COLOR ->
                                         colorManager.resolveBestColorizedFile(src.chapter, desc.pageIndex, baseKey, fallbackToAnyModel = true)
-                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR ->
+                                    com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED_COLOR ->
                                         db.colorizedPages.value["$baseKey|${ColorizationTaskIdentity.SOURCE_TRANSLATED}"]
                                             ?.maxByOrNull { it.createdAt }?.outputPath?.let { p -> java.io.File(p) }
-                                    com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED ->
+                                    com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED ->
                                         resolvedTranslationManager.resolveBestTranslatedFile(baseKey)
                                 } ?: continue
                                 if (fileToSend.exists() && fileToSend.length() > 128L) {
@@ -763,7 +763,7 @@ fun ReaderScreen(
     var isAppForeground by remember { mutableStateOf(true) }
     val sessionStartedMs = remember(mangaId, currentChapter?.chapterId) { System.currentTimeMillis() }
     val sessionDayKey = remember(mangaId, currentChapter?.chapterId) {
-        com.kishore.kotatsu.companion.core.ReadingStatsCalculator.toDayKey(java.time.LocalDate.now())
+        com.margacis2.kotatsu.companion.core.ReadingStatsCalculator.toDayKey(java.time.LocalDate.now())
     }
     val sessionId = remember(mangaId, currentChapter?.chapterId) {
         "${mangaId}_${currentChapter?.chapterId ?: 0L}_$sessionStartedMs"
@@ -780,7 +780,7 @@ fun ReaderScreen(
         if (pageCount > 0 && currentPage >= pageCount - 1) chapterMarkedCompleted = true
         val isLastMangaCh = chapterIdx >= chapters.lastIndex
         db.upsertReadingActivity(
-            com.kishore.kotatsu.companion.core.ReadingActivityRecord(
+            com.margacis2.kotatsu.companion.core.ReadingActivityRecord(
                 sessionId = sessionId,
                 mangaId = m.mangaId,
                 mangaTitle = m.title,
@@ -863,7 +863,7 @@ fun ReaderScreen(
     ) {
         if (!autoScrollActive || autoPlayPaused || isOpeningChapter || pageCount <= 0) return@LaunchedEffect
         if (readerMode != AndroidReaderMode.SINGLE_PAGE && readerMode != AndroidReaderMode.TWO_PAGE) return@LaunchedEffect
-        val helper = com.kishore.kotatsu.companion.core.ReaderAutomationHelper
+        val helper = com.margacis2.kotatsu.companion.core.ReaderAutomationHelper
         while (autoScrollActive && !autoPlayPaused) {
             delay(helper.clampIntervalMillis(settings.autoSwipeIntervalSec))
             if (!autoScrollActive || autoPlayPaused) break
@@ -873,10 +873,10 @@ fun ReaderScreen(
                 currentPage < pageCount - 1
             }
             when (helper.resolveEndOfChapter(nextInside, settings.autoAdvanceNextChapter, chapterIdx in 0 until chapters.lastIndex)) {
-                com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.CONTINUE_SAME_CHAPTER -> {
+                com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.CONTINUE_SAME_CHAPTER -> {
                     stepPage(1)
                 }
-                com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
                     delay(helper.clampBoundaryDelayMillis(settings.autoBoundaryDelaySec))
                     if (autoScrollActive && !autoPlayPaused && chapterIdx in 0 until chapters.lastIndex) {
                         persistProgress()
@@ -884,7 +884,7 @@ fun ReaderScreen(
                     }
                     break
                 }
-                com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.STOP_AT_END -> {
+                com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.STOP_AT_END -> {
                     autoScrollActive = false
                     autoPlayPaused = false
                     showTransientStatus("Auto-swipe reached end of chapter")
@@ -1029,7 +1029,7 @@ fun ReaderScreen(
                         val webtoonDragged by listState.interactionSource.collectIsDraggedAsState()
                         LaunchedEffect(autoScrollActive, autoPlayPaused, webtoonDragged, settings.autoScrollSpeed, settings.autoBoundaryDelaySec, settings.autoAdvanceNextChapter, currentChapter?.chapterId, pageCount) {
                             if (!autoScrollActive || autoPlayPaused) return@LaunchedEffect
-                            val helper = com.kishore.kotatsu.companion.core.ReaderAutomationHelper
+                            val helper = com.margacis2.kotatsu.companion.core.ReaderAutomationHelper
                             var lastFrameMs = withFrameMillis { it }
                             while (autoScrollActive && !autoPlayPaused) {
                                 val nowMs = withFrameMillis { it }
@@ -1045,7 +1045,7 @@ fun ReaderScreen(
                                     if (delta > 0f) listState.scrollBy(delta)
                                 } else {
                                     when (helper.resolveEndOfChapter(false, settings.autoAdvanceNextChapter, chapterIdx in 0 until chapters.lastIndex)) {
-                                        com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                                        com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
                                             delay(helper.clampBoundaryDelayMillis(settings.autoBoundaryDelaySec))
                                             if (autoScrollActive && !autoPlayPaused && chapterIdx in 0 until chapters.lastIndex) {
                                                 persistProgress()
@@ -1283,7 +1283,7 @@ fun ReaderScreen(
                         val stripDragged by rowState.interactionSource.collectIsDraggedAsState()
                         LaunchedEffect(autoScrollActive, autoPlayPaused, stripDragged, settings.autoScrollSpeed, settings.autoBoundaryDelaySec, settings.autoAdvanceNextChapter, currentChapter?.chapterId, pageCount) {
                             if (!autoScrollActive || autoPlayPaused) return@LaunchedEffect
-                            val helper = com.kishore.kotatsu.companion.core.ReaderAutomationHelper
+                            val helper = com.margacis2.kotatsu.companion.core.ReaderAutomationHelper
                             var lastFrameMs = withFrameMillis { it }
                             while (autoScrollActive && !autoPlayPaused) {
                                 val nowMs = withFrameMillis { it }
@@ -1299,7 +1299,7 @@ fun ReaderScreen(
                                     if (delta > 0f) rowState.scrollBy(delta)
                                 } else {
                                     when (helper.resolveEndOfChapter(false, settings.autoAdvanceNextChapter, chapterIdx in 0 until chapters.lastIndex)) {
-                                        com.kishore.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
+                                        com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.BoundaryOutcome.ADVANCE_NEXT_CHAPTER -> {
                                             delay(helper.clampBoundaryDelayMillis(settings.autoBoundaryDelaySec))
                                             if (autoScrollActive && !autoPlayPaused && chapterIdx in 0 until chapters.lastIndex) {
                                                 persistProgress()
@@ -1575,7 +1575,7 @@ fun ReaderScreen(
                         Text("-", style = MaterialTheme.typography.labelMedium, color = Color.White)
                     }
                     Text(
-                        text = if (isContinuous) com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed)
+                        text = if (isContinuous) com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed)
                         else "${settings.autoSwipeIntervalSec.toInt()}s",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
@@ -2629,7 +2629,7 @@ fun ReaderScreen(
                         Text(
                             when {
                                 autoScrollActive && autoPlayPaused -> "Paused"
-                                autoScrollActive -> "Running (${if (isContinuousAutomation) com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed) else "${settings.autoSwipeIntervalSec.toInt()}s"})"
+                                autoScrollActive -> "Running (${if (isContinuousAutomation) com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed) else "${settings.autoSwipeIntervalSec.toInt()}s"})"
                                 else -> "Off"
                             },
                             style = MaterialTheme.typography.labelSmall,
@@ -2640,7 +2640,7 @@ fun ReaderScreen(
                 }
                 if (isContinuousAutomation) {
                     Text(
-                        "Scroll Speed (${com.kishore.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed)})",
+                        "Scroll Speed (${com.margacis2.kotatsu.companion.core.ReaderAutomationHelper.formatSpeedMultiplier(settings.autoScrollSpeed)})",
                         style = MaterialTheme.typography.labelMedium
                     )
                     Slider(

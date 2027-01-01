@@ -9,8 +9,8 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import com.margacis2.kotatsu.android.core.common.AndroidSettings
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.database.StoredCookieRecord
-import com.kishore.kotatsu.companion.core.CompanionCrypto
-import com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator
+import com.margacis2.kotatsu.companion.core.CompanionCrypto
+import com.margacis2.kotatsu.companion.core.RemoteUrlSecurityValidator
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject

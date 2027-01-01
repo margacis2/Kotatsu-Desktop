@@ -12,8 +12,8 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import com.kishore.kotatsu.companion.core.CompanionReleaseLinks
-import com.kishore.kotatsu.companion.core.ReleaseDownloadLinks
+import com.margacis2.kotatsu.companion.core.CompanionReleaseLinks
+import com.margacis2.kotatsu.companion.core.ReleaseDownloadLinks
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow

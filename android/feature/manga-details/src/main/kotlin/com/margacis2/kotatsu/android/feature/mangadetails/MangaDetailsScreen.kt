@@ -1379,7 +1379,7 @@ fun MangaDetailsScreen(
     if (showTrackerSheet) {
         var activeTrackerTab by remember { mutableStateOf("ANILIST") }
         var trackerSearchQuery by remember(manga.title) { mutableStateOf(manga.title) }
-        var trackerSearchHits by remember { mutableStateOf<List<com.kishore.kotatsu.companion.core.SharedTrackerSearchHit>>(emptyList()) }
+        var trackerSearchHits by remember { mutableStateOf<List<com.margacis2.kotatsu.companion.core.SharedTrackerSearchHit>>(emptyList()) }
         var trackerBusy by remember { mutableStateOf(false) }
         var trackerMessage by remember { mutableStateOf<String?>(null) }
         var conflictPrompt by remember { mutableStateOf<com.margacis2.kotatsu.android.core.sync.TrackerConflictInfo?>(null) }
@@ -1401,7 +1401,7 @@ fun MangaDetailsScreen(
 
                 if (mangaTrackerLinks.isNotEmpty()) {
                     mangaTrackerLinks.forEach { link ->
-                        val label = com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(link.trackerId)
+                        val label = com.margacis2.kotatsu.companion.core.SharedTrackersClient.trackerLabel(link.trackerId)
                         EditorialCard {
                             Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1462,7 +1462,7 @@ fun MangaDetailsScreen(
                                 activeTrackerTab = tid
                                 trackerSearchHits = emptyList()
                             },
-                            label = { Text(com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(tid)) }
+                            label = { Text(com.margacis2.kotatsu.companion.core.SharedTrackersClient.trackerLabel(tid)) }
                         )
                     }
                 }
@@ -1493,7 +1493,7 @@ fun MangaDetailsScreen(
                     items(trackerSearchHits, key = { "${it.trackerId}_${it.remoteSeriesId}" }) { hit ->
                         EditorialCard(onClick = {
                             trackerRepo.linkSeries(manga.mangaId, hit, localCh)
-                            trackerMessage = "Linked ${hit.title} on ${com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(hit.trackerId)}"
+                            trackerMessage = "Linked ${hit.title} on ${com.margacis2.kotatsu.companion.core.SharedTrackersClient.trackerLabel(hit.trackerId)}"
                         }) {
                             Row(Modifier.fillMaxWidth().padding(10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
@@ -1519,7 +1519,7 @@ fun MangaDetailsScreen(
                 title = { Text("Tracker Progress Conflict") },
                 text = {
                     Text(
-                        "${com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(conf.link.trackerId)} has Ch.${conf.remoteChapter}, " +
+                        "${com.margacis2.kotatsu.companion.core.SharedTrackersClient.trackerLabel(conf.link.trackerId)} has Ch.${conf.remoteChapter}, " +
                             "while this device is at Ch.${conf.localChapter}."
                     )
                 },

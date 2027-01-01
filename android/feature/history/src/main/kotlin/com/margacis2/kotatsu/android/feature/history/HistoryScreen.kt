@@ -34,8 +34,8 @@ import com.margacis2.kotatsu.android.core.database.HistoryEntryEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.design.*
 import com.margacis2.kotatsu.android.core.sync.TransferManager
-import com.kishore.kotatsu.companion.core.ReadingStatsCalculator
-import com.kishore.kotatsu.companion.core.StatsTimePeriod
+import com.margacis2.kotatsu.companion.core.ReadingStatsCalculator
+import com.margacis2.kotatsu.companion.core.StatsTimePeriod
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -169,13 +169,13 @@ fun HistoryScreen(
     ) { padding ->
         if (showStatsView) {
             val comparison = remember(readingActivity, selectedPeriod) {
-                com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.computePeriodComparison(
+                com.margacis2.kotatsu.companion.core.ReadingStatsBentoHelper.computePeriodComparison(
                     records = readingActivity,
                     period = selectedPeriod
                 )
             }
             val sevenDayBars = remember(readingActivity) {
-                com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.computeLastSevenDaysBars(
+                com.margacis2.kotatsu.companion.core.ReadingStatsBentoHelper.computeLastSevenDaysBars(
                     records = readingActivity
                 )
             }
@@ -255,7 +255,7 @@ fun HistoryScreen(
                                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text("Pages Read", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text(
-                                        com.kishore.kotatsu.companion.core.ReadingStatsBentoHelper.formatCompactNumber(animatedPages),
+                                        com.margacis2.kotatsu.companion.core.ReadingStatsBentoHelper.formatCompactNumber(animatedPages),
                                         style = tabularStyle
                                     )
                                     Text(

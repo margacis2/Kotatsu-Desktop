@@ -36,7 +36,7 @@ An unofficial community-developed desktop fork of [Kotatsu-Redo](https://github.
 
 ---
 
-## 📱 Android Companion App Screenshots (`v1.0.3`)
+## 📱 Android Companion App Screenshots (`v1.0.5`)
 
 | Home Dashboard | Source Discovery | Manga Details | Simplified Reader |
 | :---: | :---: | :---: | :---: |
@@ -79,7 +79,7 @@ Runs **100% locally on Windows** (CPU baseline with optional DirectML GPU accele
 - **Library & History Management:** Custom categories, right-click context menus with high-res cover preview, reading progress tracking, incognito mode, single/multi-select/clear-all history deletion with undo, and restart persistence.
 - **Offline Downloads Manager:** Queue single chapters or batches with pause/resume/retry, speed & storage reporting, `.cbz`/`.zip` archive import, `.cbz` export, and corrupted download verification.
 - **Trackers & Android Companion Sync:**
-  - Native **Android App** (`android/`, package `com.margacis2.kotatsuredofork.companion`, `v1.0.3`) with standalone multi-source discovery, QR & manual pairing over cert-pinned TLS (`kotatsu-pair://v1` with Mobile Hotspot & Wi-Fi support), **bidirectional chunked CBZ sharing** (Windows ↔ Android with HTTP `Range`/chunk resume, SHA-256 verification, and non-destructive `.kotatsu_color/` layer bundling so PC-colorized chapters open colored by default on mobile while preserving B&W originals), **exact chapter + page reading progress sync** with target prompt, auto-sync, and encrypted cloud/file handoff, a simplified fullscreen multi-mode mobile reader, and **on-device / PC-offloaded ONNX AI colorization & Hybrid AI Manga Translation** (with Free Online OCR Translator, AI & Features animated tutorials, and real-time hardware/model telemetry).
+  - Native **Android App** (`android/`, package `com.margacis2.kotatsuredofork.companion`, `v1.0.5`) with standalone multi-source discovery, dedicated Trending-by-Genre screen, Search back-stack & filter memory, QR & manual pairing over cert-pinned TLS (`kotatsu-pair://v1` with Mobile Hotspot & Wi-Fi support), **bidirectional chunked CBZ sharing** (Windows ↔ Android with HTTP `Range`/chunk resume, SHA-256 verification, and non-destructive `.kotatsu_color/` layer bundling so PC-colorized chapters open colored by default on mobile while preserving B&W originals), **exact chapter + page reading progress sync** with target prompt, auto-sync, and encrypted cloud/file handoff, a simplified fullscreen multi-mode mobile reader, **professional AI benchmark & device telemetry report** with searchable manga picker and atomic history persistence, **in-app Review & Bug Report** with optional screenshot upload and Google Sheet integration, and **on-device / PC-offloaded ONNX AI colorization & Hybrid AI Manga Translation**.
   - Two-way tracker integration (**AniList**, **MangaBaka**), **Kotatsu Sync Server** (`kotatsuredo.app` / self-hosted `kotatsu-syncserver`), legacy LAN HTTP bridge ([docs/ANDROID_SYNC_COMPATIBILITY.md](docs/ANDROID_SYNC_COMPATIBILITY.md)), JSON backup/export, and Android Kotatsu `.bk.zip` import.
 
 ---
@@ -92,25 +92,20 @@ Runs **100% locally on Windows** (CPU baseline with optional DirectML GPU accele
 
 ---
 
-## 🚀 Installation (v1.0.3)
+## 🚀 Installation (v1.0.5)
 
-Download **`v1.0.3`** from the [**Releases Page**](https://github.com/margacis2/Kotatsu-Desktop/releases/latest):
+Download **`v1.0.5`** from the [**Releases Page**](https://github.com/margacis2/Kotatsu-Desktop/releases/latest):
 
 ### Windows 10 / 11
 
 #### Option 1: Windows Installer (`.msi` or `.exe`) — *Recommended*
-1. Download **`Kotatsu-Redo-Fork-1.0.3-Windows-x64.msi`** (or **`Kotatsu-Redo-Fork-1.0.3-Windows-x64.exe`**).
+1. Download **`Kotatsu-Redo-Fork-1.0.5-Windows-x64.msi`** (or **`Kotatsu-Redo-Fork-1.0.5-Windows-x64.exe`**).
 2. Double-click the installer *(if SmartScreen prompts, click **More info → Run anyway**)*.
-   - **Upgrading or uninstalling:** Run the `1.0.3` installer directly—Windows Installer closes any background tray instances automatically, upgrades seamlessly without reboot prompts, and preserves all your data.
+   - **Upgrading or uninstalling:** Run the `1.0.5` installer directly—Windows Installer closes any background tray instances automatically, upgrades seamlessly without reboot prompts, and preserves all your data.
 3. Launch **Kotatsu-Redo (Fork)** from your Desktop or Start Menu shortcut.
 
-#### Option 2: Portable Version (`.zip`) — *No Installation Required*
-1. Download **`Kotatsu-Redo-Fork-1.0.3-Windows-x64-Portable.zip`**.
-2. Extract the entire archive to a folder (do not run from inside Windows Explorer's ZIP preview).
-3. Open the extracted `KotatsuDesktop` folder and double-click **`KotatsuDesktop.exe`**.
-
-### Android 8.0+ (`.apk`) — `v1.0.3`
-1. Download **`Kotatsu-Redo-Fork-1.0.3-Android-arm64-v8a.apk`** *(recommended for modern 64-bit phones/tablets)*, `Kotatsu-Redo-Fork-1.0.3-Android-armeabi-v7a.apk`, or `Kotatsu-Redo-Fork-1.0.3-Android-universal.apk` from the [`v1.0.3` release](https://github.com/margacis2/Kotatsu-Desktop/releases/tag/v1.0.3).
+### Android 8.0+ (`.apk`) — `v1.0.5`
+1. Download **`Kotatsu-Redo-Fork-1.0.5-Android-arm64-v8a.apk`** *(recommended for modern 64-bit phones/tablets)* from the [`v1.0.5` release](https://github.com/margacis2/Kotatsu-Desktop/releases/tag/v1.0.5).
 2. Install on your Android device (package ID: `com.margacis2.kotatsuredofork.companion`).
 3. Use standalone or pair with **Kotatsu-Redo (Fork)** on Windows over Wi-Fi / hotspot via QR code or pairing code.
 
@@ -210,3 +205,15 @@ Licensed under the **GNU General Public License v3.0 ([LICENSE](LICENSE))**.
 All mandatory upstream copyright and license notices are preserved in full.
 
 This project is an unofficial community fork and is not affiliated with or endorsed by the original Kotatsu or Kotatsu-Redo developers. It does not host or distribute any manga content; all online content is retrieved directly by the user from third-party sources.
+
+### Content and Copyright Disclaimer
+
+Kotatsu Desktop is an open-source manga reading application that accesses publicly available content through third-party source parsers.
+
+The application does not host, upload, store, or distribute copyrighted manga content on its own servers. Content is retrieved directly from third-party websites and sources accessible through the internet.
+
+Kotatsu Desktop provides reading, offline library management, AI-assisted translation, image colourization, and cross-device synchronization features.
+
+We are not affiliated with, endorsed by, or responsible for third-party content providers. All copyrights and intellectual property rights belong to their respective owners.
+
+Users are responsible for ensuring that their access to and use of third-party content complies with applicable laws and the terms of the respective websites.

@@ -39,6 +39,7 @@ fun HomeScreen(
     onOpenReader: (AndroidMangaEntity, AndroidChapterEntity, Int) -> Unit,
     onOpenSearch: () -> Unit,
     onOpenDiscover: () -> Unit,
+    onOpenTrending: () -> Unit = onOpenDiscover,
     onOpenDevices: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenHistory: () -> Unit,
@@ -516,7 +517,7 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         TextButton(
-                            onClick = onOpenDiscover,
+                            onClick = onOpenTrending,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             Text("View More", style = MaterialTheme.typography.labelMedium)

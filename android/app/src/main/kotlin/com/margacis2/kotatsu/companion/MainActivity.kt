@@ -56,6 +56,7 @@ import com.margacis2.kotatsu.android.feature.categories.CategoriesScreen
 import com.margacis2.kotatsu.android.feature.devices.DevicesScreen
 import com.margacis2.kotatsu.android.feature.devices.QrScannerScreen
 import com.margacis2.kotatsu.android.feature.discovery.DiscoveryScreen
+import com.margacis2.kotatsu.android.feature.discovery.TrendingScreen
 import com.margacis2.kotatsu.android.feature.downloads.DownloadsScreen
 import com.margacis2.kotatsu.android.feature.history.HistoryScreen
 import com.margacis2.kotatsu.android.feature.home.HomeScreen
@@ -64,6 +65,9 @@ import com.margacis2.kotatsu.android.feature.mangadetails.MangaDetailsScreen
 import com.margacis2.kotatsu.android.feature.reader.ReaderScreen
 import com.margacis2.kotatsu.android.feature.search.SearchScreen
 import com.margacis2.kotatsu.android.feature.settings.AboutScreen
+import com.margacis2.kotatsu.android.feature.settings.FeedbackAndBugReportDialog
+import com.margacis2.kotatsu.android.feature.settings.FeedbackMode
+import com.margacis2.kotatsu.android.feature.settings.FeedbackReopenPromptDialog
 import com.margacis2.kotatsu.android.feature.settings.SettingsScreen
 import kotlinx.coroutines.launch
 
@@ -71,6 +75,8 @@ sealed interface AppRoute {
     data object Home : AppRoute
     data object Browse : AppRoute
     data object Discover : AppRoute
+    data object Trending : AppRoute
+    data class SourceCatalog(val sourceName: String, val tagFilter: String? = null) : AppRoute
     data object Library : AppRoute
     data object History : AppRoute
     data object Settings : AppRoute
@@ -181,6 +187,32 @@ private fun KotatsuAndroidRoot(
     var nsfwSessionUnlocked by remember { mutableStateOf(false) }
     var pendingNsfwAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showNsfwSetupFlow by remember { mutableStateOf(false) }
+    var launchCountRecorded by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var showFeedbackPrompt by remember { mutableStateOf(false) }
+    var showFeedbackDialog by remember { mutableStateOf(false) }
+    var feedbackDialogMode by remember { mutableStateOf(FeedbackMode.APP_REVIEW) }
+    var feedbackDialogRating by remember { mutableIntStateOf(5) }
+
+    LaunchedEffect(dbReady) {
+        if (dbReady && !launchCountRecorded) {
+            launchCountRecorded = true
+            val cur = app.database.settings.value
+            val nextCount = cur.appLaunchCount + 1
+            val shouldPrompt = nextCount == 2 &&
+                cur.feedbackPromptEnabled &&
+                !cur.feedbackPromptShown &&
+                !cur.feedbackSubmitted
+            app.database.updateSettings(
+                cur.copy(
+                    appLaunchCount = nextCount,
+                    feedbackPromptShown = if (shouldPrompt) true else cur.feedbackPromptShown
+                )
+            )
+            if (shouldPrompt) {
+                showFeedbackPrompt = true
+            }
+        }
+    }
 
     LaunchedEffect(settings.autoSyncEnabled, settings.syncTargetModeName, settings.cloudSyncEnabled) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -545,6 +577,7 @@ private fun KotatsuAndroidRoot(
                                     discoverTabNonce++
                                     navigateTo(AppRoute.Discover, asRootTab = true)
                                 },
+                                onOpenTrending = { navigateTo(AppRoute.Trending) },
                                 onOpenDevices = { navigateTo(AppRoute.Devices) },
                                 onOpenDownloads = { navigateTo(AppRoute.Downloads) },
                                 onOpenHistory = { navigateTo(AppRoute.History, asRootTab = true) },
@@ -579,6 +612,29 @@ private fun KotatsuAndroidRoot(
                                 onRequestNsfwAccess = requestNsfwAccess
                             )
 
+                            AppRoute.Trending -> TrendingScreen(
+                                db = app.database,
+                                mangaRepo = app.mangaRepo,
+                                onOpenMangaDetails = openDetails,
+                                onOpenGlobalSearch = { navigateTo(AppRoute.Search()) },
+                                onBack = ::popBack
+                            )
+
+                            is AppRoute.SourceCatalog -> DiscoveryScreen(
+                                db = app.database,
+                                mangaRepo = app.mangaRepo,
+                                initialTab = 0,
+                                tabSelectionNonce = 0,
+                                initialSourceName = route.sourceName,
+                                initialTagFilter = route.tagFilter,
+                                sourceNavNonce = route.hashCode(),
+                                onOpenDownloads = { navigateTo(AppRoute.Downloads) },
+                                onOpenMangaDetails = openDetails,
+                                onOpenGlobalSearch = { navigateTo(AppRoute.Search()) },
+                                onRequestNsfwAccess = requestNsfwAccess,
+                                onBack = ::popBack
+                            )
+
                             AppRoute.Library -> LibraryScreen(
                                 db = app.database,
                                 downloadRepo = app.downloadRepo,
@@ -605,12 +661,7 @@ private fun KotatsuAndroidRoot(
                                 mangaRepo = app.mangaRepo,
                                 onOpenMangaDetails = openDetails,
                                 onOpenSourceCatalog = { sourceName ->
-                                    discoverSourceOverride = sourceName
-                                    discoverTagOverride = null
-                                    discoverSourceNonce++
-                                    discoverTabOverride = 0
-                                    discoverTabNonce++
-                                    navigateTo(AppRoute.Browse, asRootTab = true)
+                                    navigateTo(AppRoute.SourceCatalog(sourceName = sourceName))
                                 },
                                 onRequestNsfwAccess = requestNsfwAccess,
                                 onBack = ::popBack
@@ -629,12 +680,7 @@ private fun KotatsuAndroidRoot(
                                 onOpenRelatedManga = openDetails,
                                 onOpenSourceMigrationSearch = { title -> navigateTo(AppRoute.Search(title)) },
                                 onOpenSourceCatalog = { sourceName ->
-                                    discoverSourceOverride = sourceName
-                                    discoverTagOverride = null
-                                    discoverSourceNonce++
-                                    discoverTabOverride = 0
-                                    discoverTabNonce++
-                                    navigateTo(AppRoute.Browse, asRootTab = true)
+                                    navigateTo(AppRoute.SourceCatalog(sourceName = sourceName))
                                 },
                                 onOpenAuthorSearch = { author -> navigateTo(AppRoute.Search(author)) },
                                 onOpenTagCatalog = { sourceName, tag ->
@@ -727,6 +773,7 @@ private fun KotatsuAndroidRoot(
                                     }
                                 },
                                 latestUpdateTag = settings.lastCheckedAppVersionTag,
+                                builtInFeedbackEndpoint = BuildConfig.FEEDBACK_ENDPOINT,
                                 onOpenAbout = { navigateTo(AppRoute.About) },
                                 onRequestNsfwAccess = requestNsfwAccess
                             )
@@ -925,6 +972,44 @@ private fun KotatsuAndroidRoot(
                     }
                 }
             }
+
+    if (showFeedbackPrompt) {
+        FeedbackReopenPromptDialog(
+            onDismissLater = {
+                showFeedbackPrompt = false
+            },
+            onTurnOffForever = {
+                showFeedbackPrompt = false
+                app.database.updateSettings(
+                    app.database.settings.value.copy(
+                        feedbackPromptEnabled = false,
+                        feedbackPromptShown = true
+                    )
+                )
+            },
+            onStartReview = { pickedRating ->
+                showFeedbackPrompt = false
+                feedbackDialogRating = pickedRating
+                feedbackDialogMode = FeedbackMode.APP_REVIEW
+                showFeedbackDialog = true
+            },
+            onReportBug = {
+                showFeedbackPrompt = false
+                feedbackDialogMode = FeedbackMode.BUG_REPORT
+                showFeedbackDialog = true
+            }
+        )
+    }
+
+    if (showFeedbackDialog) {
+        FeedbackAndBugReportDialog(
+            db = app.database,
+            initialMode = feedbackDialogMode,
+            initialRating = feedbackDialogRating,
+            defaultEndpoint = BuildConfig.FEEDBACK_ENDPOINT,
+            onDismiss = { showFeedbackDialog = false }
+        )
+    }
 
             activeBrowserRequest?.let { req ->
                 var latestUrl by remember(req.id) { mutableStateOf(req.url) }

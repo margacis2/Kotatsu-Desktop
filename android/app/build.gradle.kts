@@ -1,4 +1,15 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val feedbackEndpoint = (localProps.getProperty("feedback.endpoint")
+    ?: System.getenv("KOTATSU_FEEDBACK_ENDPOINT")
+    ?: "").trim()
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 plugins {
     alias(libs.plugins.androidApplication)
@@ -18,8 +29,9 @@ android {
         applicationId = "com.margacis2.kotatsuredofork.companion"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.0.4"
+        versionCode = 10
+        versionName = "1.0.5"
+        buildConfigField("String", "FEEDBACK_ENDPOINT", "\"$feedbackEndpoint\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

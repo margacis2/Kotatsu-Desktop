@@ -1,13 +1,21 @@
 package com.margacis2.kotatsu.android.feature.ai
 
-import android.graphics.Bitmap
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import android.os.StatFs
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -24,10 +32,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -39,8 +45,8 @@ import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.design.*
 import com.margacis2.kotatsu.android.core.reader.ReaderPageSource
 import com.margacis2.kotatsu.android.core.sync.TransferManager
-import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
-import com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog
+import com.margacis2.kotatsu.companion.core.PcAiCapabilitiesDto
+import com.margacis2.kotatsu.companion.core.colorization.SharedColorizationCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,6 +56,9 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Serializable
 private data class BenchmarkHistoryRecord(
@@ -66,17 +75,145 @@ private data class BenchmarkHistoryRecord(
 )
 
 private val benchmarkJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+private val benchmarkHistoryLock = Any()
+private const val BENCHMARK_HISTORY_FILE = "ai_benchmark_history.json"
+private const val BENCHMARK_HISTORY_BAK = "ai_benchmark_history.json.bak"
+private const val BENCHMARK_HISTORY_MAX = 500
 
-private fun loadBenchmarkHistory(filesDir: File): List<BenchmarkHistoryRecord> = runCatching {
-    val f = File(filesDir, "ai_benchmark_history.json")
-    if (!f.exists()) return emptyList()
-    benchmarkJson.decodeFromString<List<BenchmarkHistoryRecord>>(f.readText(Charsets.UTF_8))
-}.getOrDefault(emptyList())
+private data class DeviceBenchmarkSnapshot(
+    val deviceModel: String,
+    val osVersion: String,
+    val abiInfo: String,
+    val cpuCores: Int,
+    val cpuFreqMhz: String,
+    val ramSummary: String,
+    val heapSummary: String,
+    val displaySummary: String,
+    val storageSummary: String,
+    val batterySummary: String,
+    val thermalSummary: String,
+    val accelSummary: String
+)
 
-private fun saveBenchmarkHistory(filesDir: File, list: List<BenchmarkHistoryRecord>) {
+private fun readDeviceBenchmarkSnapshot(context: Context): DeviceBenchmarkSnapshot {
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+    val memInfo = ActivityManager.MemoryInfo()
+    runCatching { am?.getMemoryInfo(memInfo) }
+    val totalRamMb = memInfo.totalMem / (1024L * 1024L)
+    val availRamMb = memInfo.availMem / (1024L * 1024L)
+    val lowMemFlag = if (memInfo.lowMemory) " • LOW MEM" else ""
+    val rt = Runtime.getRuntime()
+    val heapUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+    val heapMaxMb = rt.maxMemory() / (1024L * 1024L)
+
+    val cpuCores = rt.availableProcessors()
+    val curFreq = runCatching {
+        File("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").readText().trim().toLong() / 1000L
+    }.getOrNull()
+    val maxFreq = runCatching {
+        File("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").readText().trim().toLong() / 1000L
+    }.getOrNull()
+    val freqLabel = when {
+        curFreq != null && maxFreq != null -> "${curFreq} / ${maxFreq} MHz"
+        maxFreq != null -> "Max ${maxFreq} MHz"
+        curFreq != null -> "${curFreq} MHz"
+        else -> "N/A"
+    }
+
+    val dm = context.resources.displayMetrics
+    @Suppress("DEPRECATION")
+    val refreshHz = runCatching {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        wm?.defaultDisplay?.refreshRate ?: 60f
+    }.getOrDefault(60f)
+
+    val stat = runCatching { StatFs(context.filesDir.absolutePath) }.getOrNull()
+    val freeGb = stat?.let { it.availableBytes / (1024.0 * 1024.0 * 1024.0) } ?: 0.0
+    val totalGb = stat?.let { it.totalBytes / (1024.0 * 1024.0 * 1024.0) } ?: 0.0
+
+    val batIntent = runCatching {
+        context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    }.getOrNull()
+    val level = batIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+    val scale = batIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+    val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+    val status = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+    val tempC = (batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0) / 10.0
+
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val powerSave = pm?.isPowerSaveMode == true
+    val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pm != null) {
+        when (pm.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> "Nominal"
+            PowerManager.THERMAL_STATUS_LIGHT -> "Light"
+            PowerManager.THERMAL_STATUS_MODERATE -> "Moderate"
+            PowerManager.THERMAL_STATUS_SEVERE -> "Severe (Throttling)"
+            PowerManager.THERMAL_STATUS_CRITICAL -> "Critical"
+            PowerManager.THERMAL_STATUS_EMERGENCY -> "Emergency"
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "Shutdown"
+            else -> "Unknown"
+        }
+    } else "N/A (< API 29)"
+
+    val hasVulkan = context.packageManager.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL)
+    val glVer = am?.deviceConfigurationInfo?.glEsVersion ?: "N/A"
+    val hasNnapi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
+
+    return DeviceBenchmarkSnapshot(
+        deviceModel = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
+        osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+        abiInfo = Build.SUPPORTED_ABIS.joinToString(", "),
+        cpuCores = cpuCores,
+        cpuFreqMhz = freqLabel,
+        ramSummary = "${availRamMb} MB free / ${totalRamMb} MB total$lowMemFlag",
+        heapSummary = "${heapUsedMb} MB / ${heapMaxMb} MB JVM heap",
+        displaySummary = "${dm.widthPixels}x${dm.heightPixels} @ ${dm.densityDpi}dpi • ${"%.0f".format(refreshHz)} Hz",
+        storageSummary = "${"%.1f".format(freeGb)} GB free / ${"%.1f".format(totalGb)} GB total",
+        batterySummary = (if (pct >= 0) "$pct%" else "N/A") +
+            (if (charging) " (Charging)" else " (Battery)") +
+            " • ${"%.1f".format(tempC)}°C" +
+            (if (powerSave) " • Power Save" else ""),
+        thermalSummary = thermal,
+        accelSummary = "Vulkan: ${if (hasVulkan) "Yes" else "No"} • GL ES $glVer • NNAPI: ${if (hasNnapi) "Available" else "No"}"
+    )
+}
+
+private fun formatBenchmarkTimestamp(ms: Long): String = runCatching {
+    SimpleDateFormat("MMM d, HH:mm:ss", Locale.getDefault()).format(Date(ms))
+}.getOrDefault(ms.toString())
+
+private fun loadBenchmarkHistory(filesDir: File): List<BenchmarkHistoryRecord> = synchronized(benchmarkHistoryLock) {
+    val primary = File(filesDir, BENCHMARK_HISTORY_FILE)
+    val backup = File(filesDir, BENCHMARK_HISTORY_BAK)
+    val tryDecode: (File) -> List<BenchmarkHistoryRecord>? = { file ->
+        runCatching {
+            if (!file.exists() || file.length() == 0L) return@runCatching null
+            benchmarkJson.decodeFromString<List<BenchmarkHistoryRecord>>(file.readText(Charsets.UTF_8))
+        }.getOrNull()
+    }
+    tryDecode(primary) ?: tryDecode(backup) ?: emptyList()
+}
+
+private fun saveBenchmarkHistory(filesDir: File, list: List<BenchmarkHistoryRecord>) = synchronized(benchmarkHistoryLock) {
     runCatching {
-        val f = File(filesDir, "ai_benchmark_history.json")
-        f.writeText(benchmarkJson.encodeToString(list.take(100)), Charsets.UTF_8)
+        val trimmed = list.take(BENCHMARK_HISTORY_MAX)
+        val jsonText = benchmarkJson.encodeToString(trimmed)
+        val primary = File(filesDir, BENCHMARK_HISTORY_FILE)
+        val backup = File(filesDir, BENCHMARK_HISTORY_BAK)
+        val tmp = File(filesDir, "$BENCHMARK_HISTORY_FILE.tmp")
+        tmp.writeText(jsonText, Charsets.UTF_8)
+        if (primary.exists() && primary.length() > 0L && trimmed.isNotEmpty()) {
+            runCatching { primary.copyTo(backup, overwrite = true) }
+        }
+        if (primary.exists()) primary.delete()
+        if (!tmp.renameTo(primary)) {
+            primary.writeText(jsonText, Charsets.UTF_8)
+            tmp.delete()
+        }
+        if (trimmed.isEmpty() && backup.exists()) {
+            backup.delete()
+        }
     }
 }
 
@@ -129,7 +266,9 @@ internal fun AiBenchmarkTab(
     var isRunning by remember { mutableStateOf(false) }
     var benchJob by remember { mutableStateOf<Job?>(null) }
     var statusText by remember { mutableStateOf<String?>(null) }
-    var pageThumb by remember { mutableStateOf<Bitmap?>(null) }
+    var mangaSearchQuery by remember { mutableStateOf("") }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
+    var deviceSnapshot by remember { mutableStateOf(readDeviceBenchmarkSnapshot(context)) }
     var results by remember { mutableStateOf<List<FairAiBenchmarkSample>>(emptyList()) }
     var skippedNotes by remember { mutableStateOf<List<String>>(emptyList()) }
     var selectedSampleKey by remember { mutableStateOf<String?>(null) }
@@ -138,13 +277,7 @@ internal fun AiBenchmarkTab(
 
     LaunchedEffect(Unit) {
         historyRecords = withContext(Dispatchers.IO) { loadBenchmarkHistory(context.filesDir) }
-    }
-
-    LaunchedEffect(activePageSource, pageIndex) {
-        val src = activePageSource
-        pageThumb = if (src != null && pageIndex in 0 until src.pageCount) {
-            src.loadPageBitmap(pageIndex, maxDimension = 360)
-        } else null
+        deviceSnapshot = withContext(Dispatchers.IO) { readDeviceBenchmarkSnapshot(context) }
     }
 
     fun startFairBenchmark() {
@@ -463,9 +596,15 @@ internal fun AiBenchmarkTab(
                             totalWallMs = s.totalWallMs
                         )
                     }
-                    val merged = (newEntries + historyRecords).take(100)
+                    val merged = (newEntries + historyRecords)
+                        .distinctBy { it.id }
+                        .sortedByDescending { it.timestampMs }
+                        .take(BENCHMARK_HISTORY_MAX)
                     historyRecords = merged
-                    withContext(Dispatchers.IO) { saveBenchmarkHistory(context.filesDir, merged) }
+                    deviceSnapshot = withContext(Dispatchers.IO) {
+                        saveBenchmarkHistory(context.filesDir, merged)
+                        readDeviceBenchmarkSnapshot(context)
+                    }
                 }
             } catch (t: Throwable) {
                 if (t !is CancellationException) {
@@ -497,44 +636,68 @@ internal fun AiBenchmarkTab(
         val setupCard: @Composable () -> Unit = {
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        pageThumb?.let { bmp ->
-                            Image(
-                                bmp.asImageBitmap(),
-                                contentDescription = "Benchmark Page",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(width = 56.dp, height = 78.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                            )
-                        }
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("AI Performance Benchmark", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(
-                                selectedPair?.let { "${it.first.title} • Page ${pageIndex + 1}/$pageCount" }
-                                    ?: "Select or download a chapter first",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2
-                            )
-                            Text(
-                                "Installed Phone AI: $installedPhoneCount • PC: ${activePc?.pcName ?: "Not Connected"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (activePc != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("AI Performance Benchmark", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(
+                            selectedPair?.let { "${it.first.title} • ${it.second.title} • Page ${pageIndex + 1}/$pageCount" }
+                                ?: "Search and select a manga chapter below to benchmark",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2
+                        )
+                        Text(
+                            "Installed Phone AI: $installedPhoneCount • PC: ${activePc?.pcName ?: "Not Connected"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (activePc != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
 
-                    if (sampleChapters.size > 1 && onSelectChapter != null) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(sampleChapters, key = { it.chapterId }) { ch ->
-                                val mName = mangaList.firstOrNull { it.mangaId == ch.mangaId }?.title.orEmpty()
-                                val label = if (mName.isNotBlank()) "${mName.take(12)} • ${ch.title.take(10)}" else ch.title.take(18)
-                                FilterChip(
-                                    selected = ch.chapterId == selectedPair?.second?.chapterId,
-                                    onClick = { if (!isRunning) onSelectChapter(ch.chapterId) },
-                                    label = { Text(label, maxLines = 1) }
-                                )
+                    if (sampleChapters.isNotEmpty() && onSelectChapter != null) {
+                        OutlinedTextField(
+                            value = mangaSearchQuery,
+                            onValueChange = { mangaSearchQuery = it },
+                            placeholder = { Text("Search manga or chapter to benchmark...") },
+                            leadingIcon = { Icon(AppIcons.Search, null, Modifier.size(18.dp)) },
+                            trailingIcon = {
+                                if (mangaSearchQuery.isNotBlank()) {
+                                    IconButton(onClick = { mangaSearchQuery = "" }, modifier = Modifier.size(28.dp)) {
+                                        Icon(AppIcons.Close, "Clear search", Modifier.size(16.dp))
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        val matchingChapters = remember(sampleChapters, mangaList, mangaSearchQuery) {
+                            val q = mangaSearchQuery.trim()
+                            if (q.isBlank()) {
+                                sampleChapters.take(20)
+                            } else {
+                                sampleChapters.filter { ch ->
+                                    val manga = mangaList.firstOrNull { it.mangaId == ch.mangaId }
+                                    (manga?.title?.contains(q, ignoreCase = true) == true) ||
+                                        (manga?.sourceName?.contains(q, ignoreCase = true) == true) ||
+                                        ch.title.contains(q, ignoreCase = true)
+                                }.take(30)
+                            }
+                        }
+                        if (matchingChapters.isEmpty()) {
+                            Text(
+                                "No manga chapters match \"$mangaSearchQuery\".",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(matchingChapters, key = { it.chapterId }) { ch ->
+                                    val mName = mangaList.firstOrNull { it.mangaId == ch.mangaId }?.title.orEmpty()
+                                    val label = if (mName.isNotBlank()) "${mName.take(18)} • ${ch.title.take(12)}" else ch.title.take(24)
+                                    FilterChip(
+                                        selected = ch.chapterId == selectedPair?.second?.chapterId,
+                                        onClick = { if (!isRunning) onSelectChapter(ch.chapterId) },
+                                        label = { Text(label, maxLines = 1) }
+                                    )
+                                }
                             }
                         }
                     }
@@ -886,6 +1049,62 @@ internal fun AiBenchmarkTab(
                     }
                 }
 
+                EditorialCard {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Device Parameters & Runtime Report",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        deviceSnapshot = withContext(Dispatchers.IO) { readDeviceBenchmarkSnapshot(context) }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) { Text("Refresh", style = MaterialTheme.typography.labelSmall) }
+                        }
+                        @Composable
+                        fun specRow(label: String, value: String) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.width(88.dp)
+                                )
+                                Text(
+                                    value,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        specRow("Device", deviceSnapshot.deviceModel)
+                        specRow("OS / API", deviceSnapshot.osVersion)
+                        specRow("ABIs", deviceSnapshot.abiInfo)
+                        specRow("CPU", "${deviceSnapshot.cpuCores} cores • ${deviceSnapshot.cpuFreqMhz}")
+                        specRow("RAM", deviceSnapshot.ramSummary)
+                        specRow("JVM Heap", deviceSnapshot.heapSummary)
+                        specRow("Display", deviceSnapshot.displaySummary)
+                        specRow("Storage", deviceSnapshot.storageSummary)
+                        specRow("Battery", deviceSnapshot.batterySummary)
+                        specRow("Thermal", deviceSnapshot.thermalSummary)
+                        specRow("Accelerators", deviceSnapshot.accelSummary)
+                    }
+                }
+
                 if (historyRecords.isNotEmpty()) {
                     EditorialCard {
                         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -895,23 +1114,18 @@ internal fun AiBenchmarkTab(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    "Benchmark History (${historyRecords.size})",
+                                    "Saved Benchmark History (${historyRecords.size})",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold
                                 )
                                 TextButton(
-                                    onClick = {
-                                        historyRecords = emptyList()
-                                        scope.launch(Dispatchers.IO) {
-                                            saveBenchmarkHistory(context.filesDir, emptyList())
-                                        }
-                                    },
+                                    onClick = { showClearHistoryDialog = true },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                                 ) {
                                     Text("Clear All", color = MaterialTheme.colorScheme.error)
                                 }
                             }
-                            historyRecords.take(30).forEach { rec ->
+                            historyRecords.take(50).forEach { rec ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -926,7 +1140,14 @@ internal fun AiBenchmarkTab(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            "${rec.mangaTitle} • ${rec.pageLabel} • ${rec.usageCategory} • Total ${FormatUtils.formatDurationShortMs(rec.totalWallMs)} (Compute ${FormatUtils.formatDurationShortMs(rec.inferenceMs)})",
+                                            "${formatBenchmarkTimestamp(rec.timestampMs)} • ${rec.usageCategory} • ${rec.executionProvider}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${rec.mangaTitle} • ${rec.pageLabel} • Total ${FormatUtils.formatDurationShortMs(rec.totalWallMs)} (Compute ${FormatUtils.formatDurationShortMs(rec.inferenceMs)})",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 2,
@@ -982,6 +1203,29 @@ internal fun AiBenchmarkTab(
                 item { graphAndInspectorCard() }
             }
         }
+    }
+
+    if (showClearHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryDialog = false },
+            title = { Text("Clear Benchmark History?") },
+            text = { Text("This will permanently remove all ${historyRecords.size} saved benchmark runs.") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showClearHistoryDialog = false
+                        historyRecords = emptyList()
+                        scope.launch(Dispatchers.IO) {
+                            saveBenchmarkHistory(context.filesDir, emptyList())
+                        }
+                    }
+                ) { Text("Clear All") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 

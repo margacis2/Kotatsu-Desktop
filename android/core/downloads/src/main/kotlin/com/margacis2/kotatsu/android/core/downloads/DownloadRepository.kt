@@ -24,11 +24,11 @@ import com.margacis2.kotatsu.android.core.common.DownloadTaskEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import com.margacis2.kotatsu.android.core.parser.AndroidMangaRepository
-import com.kishore.kotatsu.companion.core.CbzPackageMeta
-import com.kishore.kotatsu.companion.core.CompanionCbzArchive
-import com.kishore.kotatsu.companion.core.CompanionChapterMetaDto
-import com.kishore.kotatsu.companion.core.CompanionMangaMetaDto
-import com.kishore.kotatsu.companion.core.CompanionSyncMerger
+import com.margacis2.kotatsu.companion.core.CbzPackageMeta
+import com.margacis2.kotatsu.companion.core.CompanionCbzArchive
+import com.margacis2.kotatsu.companion.core.CompanionChapterMetaDto
+import com.margacis2.kotatsu.companion.core.CompanionMangaMetaDto
+import com.margacis2.kotatsu.companion.core.CompanionSyncMerger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext

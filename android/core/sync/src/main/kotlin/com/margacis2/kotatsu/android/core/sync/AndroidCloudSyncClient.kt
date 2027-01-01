@@ -3,8 +3,8 @@ package com.margacis2.kotatsu.android.core.sync
 import com.margacis2.kotatsu.android.core.common.AndroidMangaEntity
 import com.margacis2.kotatsu.android.core.common.FavoriteCategoryEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
-import com.kishore.kotatsu.companion.core.CompanionProgressRecord
-import com.kishore.kotatsu.companion.core.CompanionSyncMerger
+import com.margacis2.kotatsu.companion.core.CompanionProgressRecord
+import com.margacis2.kotatsu.companion.core.CompanionSyncMerger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json

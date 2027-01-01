@@ -1,9 +1,9 @@
 package com.margacis2.kotatsu.android.core.downloads
 
-import com.kishore.kotatsu.companion.core.CbzPackageMeta
-import com.kishore.kotatsu.companion.core.CompanionCbzArchive
-import com.kishore.kotatsu.companion.core.CompanionChapterMetaDto
-import com.kishore.kotatsu.companion.core.CompanionMangaMetaDto
+import com.margacis2.kotatsu.companion.core.CbzPackageMeta
+import com.margacis2.kotatsu.companion.core.CompanionCbzArchive
+import com.margacis2.kotatsu.companion.core.CompanionChapterMetaDto
+import com.margacis2.kotatsu.companion.core.CompanionMangaMetaDto
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File

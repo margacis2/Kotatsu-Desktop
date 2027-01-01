@@ -33,8 +33,8 @@ import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.design.*
 import com.margacis2.kotatsu.android.core.downloads.DownloadRepository
 import com.margacis2.kotatsu.android.core.sync.TransferManager
-import com.kishore.kotatsu.companion.core.CompanionCatalogMangaDto
-import com.kishore.kotatsu.companion.core.SharedTrackersClient
+import com.margacis2.kotatsu.companion.core.CompanionCatalogMangaDto
+import com.margacis2.kotatsu.companion.core.SharedTrackersClient
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)

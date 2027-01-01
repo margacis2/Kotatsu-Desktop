@@ -11,9 +11,9 @@ import android.graphics.Rect
 import android.graphics.RectF
 import com.margacis2.kotatsu.android.core.common.AndroidAiPerformanceProfile
 import com.margacis2.kotatsu.android.core.common.AndroidReadingDirection
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationAdapterType
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationAdapterType
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationCatalog
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -40,6 +40,22 @@ class OnnxTextDetector(
     private val mutex = Mutex()
     private var activeSession: OrtSession? = null
     private var activeKey: String = ""
+    private var activeEp: String = "CPUExecutionProvider"
+    private var rtDetrScratchSize: Int = 0
+    private var rtDetrBmp: Bitmap? = null
+    private var rtDetrPixels: IntArray? = null
+    private var rtDetrFloats: FloatArray? = null
+    private var rtDetrBuf: java.nio.FloatBuffer? = null
+    private var rtDetrSzBuf: java.nio.LongBuffer? = null
+    private val scalePaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
+
+    @Volatile
+    internal var lastStageProfile: OrtStageProfileSnapshot = OrtStageProfileSnapshot()
+        private set
+
+    private var runPreNs: Long = 0L
+    private var runInferNs: Long = 0L
+    private var runPostNs: Long = 0L
 
     init {
         modelManager.registerUnloadHook { modelId ->
@@ -65,7 +81,13 @@ class OnnxTextDetector(
                 ?: error("Detector ONNX missing for ${spec.name}")
 
             mutex.withLock {
+                runPreNs = 0L
+                runInferNs = 0L
+                runPostNs = 0L
+                val initT0 = System.nanoTime()
+                val hadCached = activeSession != null && activeKey == "${spec.id}|${file.absolutePath}|${threads.coerceIn(1, 4)}"
                 val session = getOrCreateSession(spec, file, threads)
+                val initMs = if (hadCached) 0.0 else (System.nanoTime() - initT0) / 1_000_000.0
                 val rawRegions = when (spec.adapterType) {
                     SharedTranslationAdapterType.RTDETR_COMIC_BUBBLE ->
                         detectRtDetrPagedOrSliced(bitmap, session, spec.inputSize, profile)
@@ -73,7 +95,21 @@ class OnnxTextDetector(
                         detectDbNetRegions(bitmap, session, profile)
                     else -> error("Unsupported detector adapter: ${spec.adapterType}")
                 }
-                sortRegionsInReadingOrder(rawRegions, readingDirection)
+                val sortT0 = System.nanoTime()
+                val sorted = sortRegionsInReadingOrder(rawRegions, readingDirection)
+                runPostNs += (System.nanoTime() - sortT0)
+                lastStageProfile = OrtStageProfileSnapshot(
+                    modelId = spec.id,
+                    modelVersion = spec.expectedSizeBytes.toString(),
+                    executionProvider = activeEp,
+                    inputDimensions = "${bitmap.width}x${bitmap.height}->${spec.inputSize}",
+                    initMs = initMs,
+                    preprocessMs = runPreNs / 1_000_000.0,
+                    inferMs = runInferNs / 1_000_000.0,
+                    postprocessMs = runPostNs / 1_000_000.0,
+                    count = sorted.size
+                )
+                sorted
             }
         }
     }
@@ -118,6 +154,12 @@ class OnnxTextDetector(
         runCatching { activeSession?.close() }
         activeSession = null
         activeKey = ""
+        runCatching { rtDetrBmp?.let { if (!it.isRecycled) it.recycle() } }
+        rtDetrBmp = null
+        rtDetrScratchSize = 0
+        rtDetrPixels = null
+        rtDetrFloats = null
+        rtDetrBuf = null
     }
 
     private fun getOrCreateSession(
@@ -131,7 +173,7 @@ class OnnxTextDetector(
         if (cur != null && activeKey == key) return cur
         closeSessionsLocked()
         val env = OrtEnvironment.getEnvironment()
-        val sess = OrtTranslationSupport.createSessionWithFallback(
+        val (sess, epUsed) = OrtTranslationSupport.createSessionWithProvider(
             env = env,
             modelPath = modelFile.absolutePath,
             modelId = spec.id,
@@ -140,6 +182,7 @@ class OnnxTextDetector(
         )
         activeSession = sess
         activeKey = key
+        activeEp = epUsed
         return sess
     }
 
@@ -232,36 +275,73 @@ class OnnxTextDetector(
         session: OrtSession,
         inputSize: Int
     ): List<RawDet> {
-        val scaled = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
-        val pixels = IntArray(inputSize * inputSize)
-        scaled.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
-        if (scaled !== bitmap) scaled.recycle()
-
+        val preT0 = System.nanoTime()
         val plane = inputSize * inputSize
-        val imgBuf = ByteBuffer.allocateDirect(3 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        if (rtDetrScratchSize != inputSize || rtDetrBmp == null || rtDetrBmp?.isRecycled == true) {
+            runCatching { rtDetrBmp?.let { if (!it.isRecycled) it.recycle() } }
+            rtDetrScratchSize = inputSize
+            rtDetrBmp = Bitmap.createBitmap(inputSize, inputSize, Bitmap.Config.ARGB_8888)
+            rtDetrPixels = IntArray(plane)
+            rtDetrFloats = FloatArray(3 * plane)
+        }
+        val dstBmp = rtDetrBmp!!
+        val canvas = android.graphics.Canvas(dstBmp)
+        canvas.drawBitmap(
+            bitmap,
+            android.graphics.Rect(0, 0, bitmap.width, bitmap.height),
+            android.graphics.Rect(0, 0, inputSize, inputSize),
+            scalePaint
+        )
+        val pixels = rtDetrPixels!!
+        dstBmp.getPixels(pixels, 0, inputSize, 0, 0, inputSize, inputSize)
+
+        val floats = rtDetrFloats!!
+        val plane2 = plane shl 1
         for (i in 0 until plane) {
             val px = pixels[i]
-            imgBuf.put(i, ((px ushr 16) and 0xFF) / 255f)
-            imgBuf.put(plane + i, ((px ushr 8) and 0xFF) / 255f)
-            imgBuf.put(2 * plane + i, (px and 0xFF) / 255f)
+            floats[i] = ((px ushr 16) and 0xFF) * (1f / 255f)
+            floats[plane + i] = ((px ushr 8) and 0xFF) * (1f / 255f)
+            floats[plane2 + i] = (px and 0xFF) * (1f / 255f)
         }
-        imgBuf.rewind()
+        val imgBuf = OrtTranslationSupport.obtainReusableFloatBuffer(rtDetrBuf, 3 * plane).also {
+            rtDetrBuf = it
+            it.put(floats, 0, 3 * plane)
+            it.rewind()
+        }
 
         // Feeding [1000, 1000] yields 0..1000 normalized coords invariant to [W, H] vs [H, W] axis ordering
-        val origSz = longArrayOf(1000L, 1000L)
+        val szBuf = OrtTranslationSupport.obtainReusableLongBuffer(rtDetrSzBuf, 2).also {
+            rtDetrSzBuf = it
+            it.put(1000L)
+            it.put(1000L)
+            it.rewind()
+        }
         val env = OrtEnvironment.getEnvironment()
         val imgName = session.inputNames.firstOrNull { it.contains("image") } ?: "images"
         val szName = session.inputNames.firstOrNull { it.contains("size") } ?: "orig_target_sizes"
+        runPreNs += (System.nanoTime() - preT0)
 
         return OnnxTensor.createTensor(env, imgBuf, longArrayOf(1L, 3L, inputSize.toLong(), inputSize.toLong())).use { tImg ->
-            OnnxTensor.createTensor(env, OrtTranslationSupport.directLongBuffer(origSz), longArrayOf(1L, 2L)).use { tSz ->
+            OnnxTensor.createTensor(env, szBuf, longArrayOf(1L, 2L)).use { tSz ->
+                val infT0 = System.nanoTime()
                 session.run(mapOf(imgName to tImg, szName to tSz)).use { res ->
+                    runInferNs += (System.nanoTime() - infT0)
+                    val postT0 = System.nanoTime()
                     val labelsArr = ((res.get("labels").orElse(res.get(0)).value) as? Array<*>)?.firstOrNull() as? LongArray
-                        ?: return@use emptyList()
+                        ?: run {
+                            runPostNs += (System.nanoTime() - postT0)
+                            return@use emptyList()
+                        }
                     val boxesArr = ((res.get("boxes").orElse(res.get(1)).value) as? Array<*>)?.firstOrNull() as? Array<*>
-                        ?: return@use emptyList()
+                        ?: run {
+                            runPostNs += (System.nanoTime() - postT0)
+                            return@use emptyList()
+                        }
                     val scoresArr = ((res.get("scores").orElse(res.get(2)).value) as? Array<*>)?.firstOrNull() as? FloatArray
-                        ?: return@use emptyList()
+                        ?: run {
+                            runPostNs += (System.nanoTime() - postT0)
+                            return@use emptyList()
+                        }
 
                     val out = ArrayList<RawDet>()
                     for (i in scoresArr.indices) {
@@ -280,6 +360,7 @@ class OnnxTextDetector(
                             out.add(RawDet(lbl, score, NormalizedBox(l, t, r, b)))
                         }
                     }
+                    runPostNs += (System.nanoTime() - postT0)
                     out
                 }
             }

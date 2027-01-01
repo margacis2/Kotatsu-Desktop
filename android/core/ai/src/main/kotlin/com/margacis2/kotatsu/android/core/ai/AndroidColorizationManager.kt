@@ -35,8 +35,8 @@ import com.margacis2.kotatsu.android.core.common.FormatUtils
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import com.margacis2.kotatsu.android.core.sync.CompanionApiClient
-import com.kishore.kotatsu.companion.core.*
-import com.kishore.kotatsu.companion.core.colorization.*
+import com.margacis2.kotatsu.companion.core.*
+import com.margacis2.kotatsu.companion.core.colorization.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1271,13 +1271,17 @@ class AndroidColorizationManager(
                 File(File(cacheDir, "${spec.id}_${s.colorPresetName}_${s.colorStyleName}"), "${sha256Short("$pageKey|$contentSha")}.png")
             }
 
+            val totalT0Ns = System.nanoTime()
+            val decodeT0Ns = System.nanoTime()
             val sourceBitmap = decodeBoundedBitmap(imageBytes, maxSide = (budget.longSide * 3).coerceIn(1024, 1600))
                 ?: error("Unable to decode manga page image.")
+            val decodeMs = (System.nanoTime() - decodeT0Ns) / 1_000_000.0
 
             try {
                 currentCoroutineContext().ensureActive()
                 val origW = sourceBitmap.width
                 val origH = sourceBitmap.height
+                val preReadT0Ns = System.nanoTime()
                 val rawOrigPixels = IntArray(origW * origH)
                 sourceBitmap.getPixels(rawOrigPixels, 0, origW, 0, 0, origW, origH)
                 val modelInputPixels = if (s.descreenBeforeColorize) {
@@ -1286,6 +1290,7 @@ class AndroidColorizationManager(
                     rawOrigPixels
                 }
                 val pageAnalysis = ColorizationPixelCore.analyzeSourcePage(rawOrigPixels, origW, origH)
+                val preAnalysisMs = (System.nanoTime() - preReadT0Ns) / 1_000_000.0
 
                 if (!forceReprocess && isValidColorImageFile(outFile)) {
                     val cachedBmp = BitmapFactory.decodeFile(outFile.absolutePath)
@@ -1511,6 +1516,7 @@ class AndroidColorizationManager(
                     error("${spec.name} is not downloaded on phone$pcHint.")
                 }
 
+                val prepT0Ns = System.nanoTime()
                 val prepared = ColorizationPixelCore.prepareInputs(
                     argbPixels = modelInputPixels,
                     origW = origW,
@@ -1522,9 +1528,12 @@ class AndroidColorizationManager(
                     referenceColors = emptyList(),
                     preset = resolvedPreset
                 )
+                val prepMs = preAnalysisMs + (System.nanoTime() - prepT0Ns) / 1_000_000.0
 
                 inferenceMutex.withLock {
                     currentCoroutineContext().ensureActive()
+                    lastColorInitNs = 0L
+                    lastColorPureInferNs = 0L
                     val t0 = System.currentTimeMillis()
                     val (outFloats, outShape) = runOnnxInferenceWithFallback(
                         spec = spec,
@@ -1542,6 +1551,7 @@ class AndroidColorizationManager(
                     val infMs = System.currentTimeMillis() - t0
                     currentCoroutineContext().ensureActive()
 
+                    val postT0Ns = System.nanoTime()
                     val coloredPixels = ColorizationPixelCore.decodeAndRestoreInk(
                         output = outFloats,
                         prepared = prepared,
@@ -1570,6 +1580,7 @@ class AndroidColorizationManager(
                         outputShape = outShape,
                         inferenceMs = infMs
                     )
+                    val postMs = (System.nanoTime() - postT0Ns) / 1_000_000.0
                     _lastDiagnostics.value = diag
 
                     if (!pageAnalysis.isAlreadyColored && diag.changedPixelPercent < 0.05f && diag.coloredPixelPercent < 0.05f) {
@@ -1578,6 +1589,7 @@ class AndroidColorizationManager(
 
                     currentCoroutineContext().ensureActive()
                     val finalPixels = if (pageAnalysis.isAlreadyColored && diag.changedPixelPercent < 1.0f) rawOrigPixels else coloredPixels
+                    val encT0Ns = System.nanoTime()
                     val outBmp = Bitmap.createBitmap(origW, origH, Bitmap.Config.ARGB_8888)
                     outBmp.setPixels(finalPixels, 0, origW, 0, 0, origW, origH)
                     try {
@@ -1587,7 +1599,9 @@ class AndroidColorizationManager(
                     } finally {
                         outBmp.recycle()
                     }
+                    val encodeMs = (System.nanoTime() - encT0Ns) / 1_000_000.0
 
+                    val cacheT0Ns = System.nanoTime()
                     val recordKey = if (identity != null && identity.sourceVariant != ColorizationTaskIdentity.SOURCE_ORIGINAL) {
                         "$pageKey|${identity.sourceVariant}"
                     } else {
@@ -1604,6 +1618,30 @@ class AndroidColorizationManager(
                             createdAt = System.currentTimeMillis()
                         )
                     )
+                    val cacheOpsMs = (System.nanoTime() - cacheT0Ns) / 1_000_000.0
+                    val stageProfile = com.margacis2.kotatsu.companion.core.AiPipelineStageProfile(
+                        kind = "COLORIZE",
+                        platform = "ANDROID",
+                        modelId = spec.id,
+                        modelVersion = spec.expectedSizeBytes.toString(),
+                        executionProvider = activeProviderLabel,
+                        inputDimensions = "${origW}x${origH}->${prepared.paddedW}x${prepared.paddedH}",
+                        batchSize = 1,
+                        cpuThreads = budget.threads,
+                        modelInitMs = lastColorInitNs / 1_000_000.0,
+                        decodeMs = decodeMs,
+                        preprocessMs = prepMs,
+                        colorInferMs = lastColorPureInferNs / 1_000_000.0,
+                        colorPostMs = postMs,
+                        encodingMs = encodeMs,
+                        cacheOpsMs = cacheOpsMs,
+                        inferenceTotalMs = lastColorPureInferNs / 1_000_000.0,
+                        totalMs = (System.nanoTime() - totalT0Ns) / 1_000_000.0,
+                        heapUsedMb = com.margacis2.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb(),
+                        nativeHeapMb = android.os.Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)
+                    )
+                    lastColorizationProfile.value = stageProfile
+                    android.util.Log.i("KotatsuAiProfile", stageProfile.formatStructuredLog())
                     _completionEpoch.value = cacheEpochCounter.incrementAndGet()
                     outFile
                 }
@@ -2457,8 +2495,9 @@ class AndroidColorizationManager(
         disableMemArena: Boolean
     ): Pair<OrtSession.SessionOptions, String> {
         var label = "CPU"
+        val effThreads = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.effectiveInferenceThreads(threads).coerceIn(1, 6)
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(threads.coerceIn(1, 8))
+            setIntraOpNumThreads(effThreads)
             setInterOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             if (disableMemArena) {
@@ -2473,12 +2512,14 @@ class AndroidColorizationManager(
                     }
                 }
                 AndroidExecutionPreference.XNNPACK -> {
-                    if (runCatching { addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }.isSuccess) {
+                    runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
+                    if (runCatching { addXnnpack(mapOf("intra_op_num_threads" to effThreads.toString())) }.isSuccess) {
                         label = "XNNPACK"
                     }
                 }
                 AndroidExecutionPreference.AUTO -> {
-                    if (runCatching { addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }.isSuccess) {
+                    runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
+                    if (runCatching { addXnnpack(mapOf("intra_op_num_threads" to effThreads.toString())) }.isSuccess) {
                         label = "XNNPACK"
                     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && runCatching { addNnapi() }.isSuccess) {
                         label = "NNAPI"
@@ -2541,6 +2582,8 @@ class AndroidColorizationManager(
         }
 
         var lastErr: Throwable? = null
+        val availRamMb = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.liveAvailableRamMb(context)
+        val useArena = forceSafeCpu.not() && (spec.expectedSizeBytes <= 200L * 1024 * 1024 || availRamMb >= 1800L)
         for (mode in tryOrder) {
             val backendType = when (mode) {
                 AndroidExecutionPreference.NNAPI -> AiBackendType.NNAPI
@@ -2548,9 +2591,11 @@ class AndroidColorizationManager(
                 else -> AiBackendType.CPU
             }
             if (!forceSafeCpu && BackendFailureTracker.isMarkedUnsafe(spec.id, backendType)) continue
-            val (opts, label) = buildSessionOptionsFor(mode, threads, disableMemArena = heavyModel || forceSafeCpu)
+            val (opts, label) = buildSessionOptionsFor(mode, threads, disableMemArena = !useArena)
             try {
+                val initT0Ns = System.nanoTime()
                 val created = env.createSession(targetFile.absolutePath, opts)
+                lastColorInitNs += (System.nanoTime() - initT0Ns)
                 activeProviderLabel = label
                 ortSession = created
                 ortSessionKey = key
@@ -2708,7 +2753,9 @@ class AndroidColorizationManager(
                 feed["wd14_embedding"] = createTypedTensor(env, session, "wd14_embedding", FloatArray(1024), longArrayOf(1L, 1024L), tensors)
             }
 
+            val infT0Ns = System.nanoTime()
             session.run(feed).use { res ->
+                lastColorPureInferNs += (System.nanoTime() - infT0Ns)
                 val outVal = if (session.outputNames.contains(spec.outputName)) res.get(spec.outputName).get() else res.get(0)
                 val outTensor = outVal as OnnxTensor
                 return extractFloatArray(outTensor) to outTensor.info.shape
@@ -3061,6 +3108,14 @@ class AndroidColorizationManager(
 
     private fun sha256Short(text: String): String =
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
+
+    @Volatile
+    private var lastColorInitNs: Long = 0L
+
+    @Volatile
+    private var lastColorPureInferNs: Long = 0L
+
+    val lastColorizationProfile = MutableStateFlow<com.margacis2.kotatsu.companion.core.AiPipelineStageProfile?>(null)
 
     companion object {
         @Volatile

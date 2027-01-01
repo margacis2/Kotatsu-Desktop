@@ -12,14 +12,16 @@ import com.margacis2.kotatsu.android.core.common.PairedPcEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.downloads.AndroidArchiveExtractor
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
-import com.kishore.kotatsu.companion.core.*
-import com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest
-import com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse
+import com.margacis2.kotatsu.companion.core.*
+import com.margacis2.kotatsu.companion.core.translation.PcTranslatePageRequest
+import com.margacis2.kotatsu.companion.core.translation.PcTranslatePageResponse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,10 +30,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import java.io.File
 import java.io.IOException
 import java.net.ConnectException
@@ -981,10 +988,10 @@ class CompanionApiClient(
         category: String,
         modelId: String,
         active: Boolean
-    ): Result<com.kishore.kotatsu.companion.core.PcModelToggleResponse> = withContext(Dispatchers.IO) {
+    ): Result<com.margacis2.kotatsu.companion.core.PcModelToggleResponse> = withContext(Dispatchers.IO) {
         runCatching {
             val (base, client) = resolveBaseUrl(pc)
-            val payload = com.kishore.kotatsu.companion.core.PcModelToggleRequest(
+            val payload = com.margacis2.kotatsu.companion.core.PcModelToggleRequest(
                 category = category,
                 modelId = modelId,
                 active = active
@@ -997,7 +1004,7 @@ class CompanionApiClient(
             client.newCall(req).execute().use { resp ->
                 val txt = resp.body.string()
                 val res = runCatching {
-                    json.decodeFromString<com.kishore.kotatsu.companion.core.PcModelToggleResponse>(txt)
+                    json.decodeFromString<com.margacis2.kotatsu.companion.core.PcModelToggleResponse>(txt)
                 }.getOrNull()
                 if (!resp.isSuccessful) error(res?.message ?: "PC model toggle failed: HTTP ${resp.code}")
                 res ?: error("Invalid PC model toggle response")
@@ -1035,51 +1042,85 @@ class CompanionApiClient(
         }
     }
 
-    suspend fun remoteColorizePage(pc: PairedPcEntity, reqDto: PcColorizePageRequest): Result<PcColorizePageResponse> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val (base, baseClient) = resolveBaseUrl(pc)
-                val aiClient = aiClientFor(pc.certFingerprint, baseClient)
-                val req = Request.Builder()
-                    .url("$base/api/v1/ai/colorize/page")
-                    .header("Authorization", "Bearer ${pc.bearerToken}")
-                    .post(json.encodeToString(reqDto).toRequestBody(jsonMedia))
-                    .build()
-                aiClient.newCall(req).execute().use { resp ->
-                    val bodyStr = resp.body.string()
-                    val parsed = runCatching { json.decodeFromString<PcColorizePageResponse>(bodyStr) }.getOrNull()
-                    if (!resp.isSuccessful) {
-                        error(parsed?.errorMessage ?: "PC colorization failed: HTTP ${resp.code}")
-                    }
-                    parsed ?: error("Invalid PC colorization response")
+    private suspend fun executeCancellableCall(call: Call): Response =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
                 }
-            }.onFailure { err ->
-                if (err is IOException) invalidateResolvedHost(pc.pcId)
-            }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
         }
 
-    suspend fun remoteTranslatePage(pc: PairedPcEntity, reqDto: PcTranslatePageRequest): Result<PcTranslatePageResponse> =
-        withContext(Dispatchers.IO) {
-            runCatching {
+    private suspend inline fun <reified Req, reified Resp> postRemoteAiWithBackoff(
+        pc: PairedPcEntity,
+        endpointPath: String,
+        reqDto: Req,
+        crossinline extractError: (Resp?) -> String?,
+        fallbackLabel: String
+    ): Result<Resp> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payloadJson = json.encodeToString(reqDto)
+            var lastErr: Throwable? = null
+            for (attempt in 0..1) {
                 val (base, baseClient) = resolveBaseUrl(pc)
                 val aiClient = aiClientFor(pc.certFingerprint, baseClient)
                 val req = Request.Builder()
-                    .url("$base/api/v1/translate/page")
+                    .url("$base$endpointPath")
                     .header("Authorization", "Bearer ${pc.bearerToken}")
-                    .post(json.encodeToString(reqDto).toRequestBody(jsonMedia))
+                    .post(payloadJson.toRequestBody(jsonMedia))
                     .build()
-                aiClient.newCall(req).execute().use { resp ->
+                var retryDelayMs = 0L
+                executeCancellableCall(aiClient.newCall(req)).use { resp ->
                     val bodyStr = resp.body.string()
-                    val parsed = runCatching { json.decodeFromString<PcTranslatePageResponse>(bodyStr) }.getOrNull()
-                    if (!resp.isSuccessful) {
-                        error(parsed?.errorMessage ?: "PC translation failed: HTTP ${resp.code}")
+                    val parsed = runCatching { json.decodeFromString<Resp>(bodyStr) }.getOrNull()
+                    if (resp.code == 429 && attempt == 0) {
+                        val retrySec = resp.header("Retry-After")?.trim()?.toLongOrNull()?.coerceIn(1L, 4L) ?: 2L
+                        val jitter = java.util.concurrent.ThreadLocalRandom.current().nextLong(120L, 420L)
+                        retryDelayMs = retrySec * 1000L + jitter
+                        return@use
                     }
-                    parsed ?: error("Invalid PC translation response")
+                    if (!resp.isSuccessful) {
+                        error(extractError(parsed) ?: "$fallbackLabel failed: HTTP ${resp.code}")
+                    }
+                    return@runCatching parsed ?: error("Invalid $fallbackLabel response")
                 }
-            }.onFailure { err ->
-                if (err is IOException) invalidateResolvedHost(pc.pcId)
+                if (retryDelayMs > 0L) {
+                    delay(retryDelayMs)
+                    lastErr = IllegalStateException("$fallbackLabel queue busy (HTTP 429)")
+                }
             }
+            throw (lastErr ?: IllegalStateException("$fallbackLabel failed"))
+        }.onFailure { err ->
+            if (err is IOException) invalidateResolvedHost(pc.pcId)
         }
+    }
+
+    suspend fun remoteColorizePage(pc: PairedPcEntity, reqDto: PcColorizePageRequest): Result<PcColorizePageResponse> =
+        postRemoteAiWithBackoff(
+            pc = pc,
+            endpointPath = "/api/v1/ai/colorize/page",
+            reqDto = reqDto,
+            extractError = { it?.errorMessage },
+            fallbackLabel = "PC colorization"
+        )
+
+    suspend fun remoteTranslatePage(pc: PairedPcEntity, reqDto: PcTranslatePageRequest): Result<PcTranslatePageResponse> =
+        postRemoteAiWithBackoff(
+            pc = pc,
+            endpointPath = "/api/v1/translate/page",
+            reqDto = reqDto,
+            extractError = { it?.errorMessage },
+            fallbackLabel = "PC translation"
+        )
 
     suspend fun pushEncryptedBundleToPc(pc: PairedPcEntity, customSecret: String = ""): Result<Int> =
         withContext(Dispatchers.IO) {

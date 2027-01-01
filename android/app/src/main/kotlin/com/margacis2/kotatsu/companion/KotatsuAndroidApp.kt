@@ -48,7 +48,7 @@ class KotatsuAndroidApp : Application(), Configuration.Provider {
                     workerParameters: WorkerParameters
                 ): ListenableWorker? {
                     // Preserve upgrades cleanly when persisted WorkManager specs reference pre-migration class names
-                    val migratedName = if (workerClassName.startsWith("com.kishore.kotatsu.")) {
+                    val migratedName = if (workerClassName.startsWith("com.margacis2.kotatsu.")) {
                         "com.margacis2." + workerClassName.removePrefix("com.")
                     } else {
                         return null

@@ -1,7 +1,7 @@
 package com.margacis2.kotatsu.companion
 
-import com.kishore.kotatsu.companion.core.*
-import com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog
+import com.margacis2.kotatsu.companion.core.*
+import com.margacis2.kotatsu.companion.core.colorization.SharedColorizationCatalog
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull

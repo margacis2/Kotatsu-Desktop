@@ -42,13 +42,13 @@ import com.margacis2.kotatsu.android.core.design.*
 import com.margacis2.kotatsu.android.core.downloads.DownloadRepository
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import com.margacis2.kotatsu.android.core.sync.TransferManager
-import com.kishore.kotatsu.companion.core.CompanionReleaseLinks
-import com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto
-import com.kishore.kotatsu.companion.core.PcModelEntryDto
-import com.kishore.kotatsu.companion.core.ReleaseDownloadLinks
-import com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
+import com.margacis2.kotatsu.companion.core.CompanionReleaseLinks
+import com.margacis2.kotatsu.companion.core.PcAiCapabilitiesDto
+import com.margacis2.kotatsu.companion.core.PcModelEntryDto
+import com.margacis2.kotatsu.companion.core.ReleaseDownloadLinks
+import com.margacis2.kotatsu.companion.core.colorization.SharedColorizationCatalog
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -97,6 +97,7 @@ fun SettingsScreen(
     onOpenTranslationModels: () -> Unit = {},
     onCheckAppUpdates: (() -> Unit)? = null,
     latestUpdateTag: String? = null,
+    builtInFeedbackEndpoint: String = "",
     onOpenAbout: () -> Unit,
     onRequestNsfwAccess: ((() -> Unit) -> Unit)? = null
 ) {
@@ -813,7 +814,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog.targetLanguageCoverageSummary(activeTargetLang.code),
+                            com.margacis2.kotatsu.companion.core.translation.SharedTranslationCatalog.targetLanguageCoverageSummary(activeTargetLang.code),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1136,7 +1137,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     trackerAccounts.forEach { acct ->
-                        val label = com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(acct.trackerId)
+                        val label = com.margacis2.kotatsu.companion.core.SharedTrackersClient.trackerLabel(acct.trackerId)
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1204,7 +1205,7 @@ fun SettingsScreen(
                     )
                     val stateFile = remember(context) { File(db.appFilesDir, "parsers_state.json") }
                     val pState = remember(parserDiagStatus) {
-                        com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
+                        com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
                     }
                     Text(
                         "Bundled kotatsu-parsers-redo revision: ${pState.bundledRevision} (API v2)",
@@ -1228,11 +1229,11 @@ fun SettingsScreen(
                                         resp.body.bytes()
                                     }
                                 }
-                                val m = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.verifyAndParse(
+                                val m = com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.verifyAndParse(
                                     bodyBytes,
                                     androidSdkInt = Build.VERSION.SDK_INT
                                 ).getOrThrow()
-                                com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.saveState(
+                                com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.saveState(
                                     stateFile,
                                     pState.copy(lastKnownGoodManifestVersion = m.version, lastCheckedAtMs = System.currentTimeMillis(), lastError = "")
                                 )
@@ -1258,14 +1259,14 @@ fun SettingsScreen(
                 colorManager.buildExecutionPlan(settings)
             }
             val colorCompat = remember(settings.activeColorModelId, execPlan) {
-                com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.evaluateColorModelCompatibility(
-                    com.kishore.kotatsu.companion.core.colorization.SharedColorizationCatalog.getSpec(settings.activeColorModelId),
+                com.margacis2.kotatsu.companion.core.AdaptivePerformanceEngine.evaluateColorModelCompatibility(
+                    com.margacis2.kotatsu.companion.core.colorization.SharedColorizationCatalog.getSpec(settings.activeColorModelId),
                     hwCaps,
                     execPlan
                 )
             }
             val unsafeList = remember(diagRefreshTick) {
-                com.kishore.kotatsu.companion.core.BackendFailureTracker.listMarkedUnsafe()
+                com.margacis2.kotatsu.companion.core.BackendFailureTracker.listMarkedUnsafe()
             }
             EditorialCard {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1298,11 +1299,11 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text("Capability Profile Override", style = MaterialTheme.typography.labelLarge)
-                    val profOptions = listOf("AUTO") + com.kishore.kotatsu.companion.core.CapabilityProfile.entries.map { it.name }
+                    val profOptions = listOf("AUTO") + com.margacis2.kotatsu.companion.core.CapabilityProfile.entries.map { it.name }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(profOptions) { opt ->
                             val label = if (opt == "AUTO") "Auto (${execPlan.detectedProfile.label})"
-                            else com.kishore.kotatsu.companion.core.CapabilityProfile.valueOf(opt).label
+                            else com.margacis2.kotatsu.companion.core.CapabilityProfile.valueOf(opt).label
                             FilterChip(
                                 selected = settings.capabilityProfileOverride.equals(opt, ignoreCase = true),
                                 onClick = { db.updateSettings(settings.copy(capabilityProfileOverride = opt)) },
@@ -1333,8 +1334,8 @@ fun SettingsScreen(
                                 scope.launch {
                                     benchmarkRunning = true
                                     val report = withContext(Dispatchers.Default) {
-                                        val startHeap = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
-                                        val (_, pngEncodeMs) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                        val startHeap = com.margacis2.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
+                                        val (_, pngEncodeMs) = com.margacis2.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
                                             val bmp = android.graphics.Bitmap.createBitmap(1080, 1520, android.graphics.Bitmap.Config.ARGB_8888)
                                             bmp.eraseColor(android.graphics.Color.WHITE)
                                             val baos = java.io.ByteArrayOutputStream()
@@ -1342,17 +1343,17 @@ fun SettingsScreen(
                                             bmp.recycle()
                                             baos.toByteArray()
                                         }
-                                        val (rawBytes, _) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                        val (rawBytes, _) = com.margacis2.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
                                             val bmp = android.graphics.Bitmap.createBitmap(1080, 1520, android.graphics.Bitmap.Config.ARGB_8888)
                                             val baos = java.io.ByteArrayOutputStream()
                                             bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, baos)
                                             bmp.recycle()
                                             baos.toByteArray()
                                         }
-                                        val (_, jpegDecodeMs) = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
+                                        val (_, jpegDecodeMs) = com.margacis2.kotatsu.companion.core.PerformanceBenchmarkRunner.measureTimed {
                                             android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)?.recycle()
                                         }
-                                        val peakHeap = com.kishore.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
+                                        val peakHeap = com.margacis2.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
                                         "Measured (1080x1520) • Decode=${"%.1f".format(jpegDecodeMs)}ms • Encode=${"%.1f".format(pngEncodeMs)}ms • Heap=${startHeap}->${peakHeap}MB • Model=${colorCompat.modelName} (${colorCompat.recommendedBackend.label})"
                                     }
                                     benchmarkOutput = report
@@ -1365,7 +1366,7 @@ fun SettingsScreen(
                         }
                         if (unsafeList.isNotEmpty()) {
                             OutlinedButton(onClick = {
-                                com.kishore.kotatsu.companion.core.BackendFailureTracker.reset()
+                                com.margacis2.kotatsu.companion.core.BackendFailureTracker.reset()
                                 diagRefreshTick++
                                 statusBanner = "Reset backend circuit breakers."
                             }) { Text("Reset Backends") }
@@ -1423,8 +1424,8 @@ fun SettingsScreen(
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("App Updates & Feature Tips", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Text(
-                        latestUpdateTag?.takeIf { it.isNotBlank() }?.let { "Latest checked release: $it (Installed: v1.0.4)" }
-                            ?: "Startup release checks run every 12h against GitHub Releases (Installed: v1.0.4).",
+                        latestUpdateTag?.takeIf { it.isNotBlank() }?.let { "Latest checked release: $it (Installed: v1.0.5)" }
+                            ?: "Startup release checks run every 12h against GitHub Releases (Installed: v1.0.5).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1433,12 +1434,12 @@ fun SettingsScreen(
                             onClick = {
                                 if (onCheckAppUpdates != null) {
                                     onCheckAppUpdates()
-                                    statusBanner = "Checking GitHub Releases for v1.0.4 updates..."
+                                    statusBanner = "Checking GitHub Releases for v1.0.5 updates..."
                                 } else {
                                     scope.launch {
                                         val res = withContext(Dispatchers.IO) { CompanionReleaseLinks.fetchLatestGithubReleaseLinksSync() }
                                         res.onSuccess { rel ->
-                                            val newer = CompanionReleaseLinks.isRemoteReleaseNewer("1.0.4", rel.versionTag)
+                                            val newer = CompanionReleaseLinks.isRemoteReleaseNewer("1.0.5", rel.versionTag)
                                             db.updateSettings(
                                                 db.settings.value.copy(
                                                     lastCheckedAppVersionTag = rel.versionTag,
@@ -1448,7 +1449,7 @@ fun SettingsScreen(
                                             statusBanner = if (newer) {
                                                 "Update available: ${rel.versionTag}! Open About to download."
                                             } else {
-                                                "You are on the latest version (v1.0.4 • GitHub: ${rel.versionTag})."
+                                                "You are on the latest version (v1.0.5 • GitHub: ${rel.versionTag})."
                                             }
                                         }.onFailure { err ->
                                             statusBanner = "Update check failed: ${err.message}"
@@ -1476,6 +1477,131 @@ fun SettingsScreen(
         }
 
         item {
+            var showFeedbackDialog by remember { mutableStateOf(false) }
+            var feedbackInitialMode by remember { mutableStateOf(FeedbackMode.APP_REVIEW) }
+            var formUrlDraft by remember(settings.feedbackGoogleFormUrl) { mutableStateOf(settings.feedbackGoogleFormUrl) }
+
+            EditorialCard {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("App Review & Bug Report", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Send a quick review or report bugs with an optional screenshot. You can also connect your own Google Form URL below.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Ask for review on reopen", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                "Prompts once on your second reopen (turn off anytime).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = settings.feedbackPromptEnabled,
+                            onCheckedChange = { enabled ->
+                                db.updateSettings(
+                                    db.settings.value.copy(
+                                        feedbackPromptEnabled = enabled
+                                    )
+                                )
+                                statusBanner = if (enabled) {
+                                    "Reopen review prompt enabled."
+                                } else {
+                                    "Reopen review prompt turned off."
+                                }
+                            }
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                feedbackInitialMode = FeedbackMode.APP_REVIEW
+                                showFeedbackDialog = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Review App", maxLines = 1) }
+                        OutlinedButton(
+                            onClick = {
+                                feedbackInitialMode = FeedbackMode.BUG_REPORT
+                                showFeedbackDialog = true
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) { Text("Report a Bug", maxLines = 1) }
+                    }
+                    val hasBuiltIn = builtInFeedbackEndpoint.startsWith("https://", ignoreCase = true)
+                    if (hasBuiltIn) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "Feedback Service: Connected (submissions sent automatically & privately)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = formUrlDraft,
+                            onValueChange = { formUrlDraft = it },
+                            label = { Text("Google Form / Sheet Web App URL") },
+                            placeholder = { Text("https://script.google.com/macros/s/.../exec") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val cleaned = formUrlDraft.trim()
+                                    val valid = cleaned.isEmpty() || cleaned.startsWith("https://", ignoreCase = true)
+                                    if (!valid) {
+                                        statusBanner = "Google Form URL must start with https://"
+                                    } else {
+                                        db.updateSettings(db.settings.value.copy(feedbackGoogleFormUrl = cleaned))
+                                        statusBanner = if (cleaned.isEmpty()) "Google Form URL cleared." else "Google Form URL saved."
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Save Form URL", maxLines = 1) }
+                            OutlinedButton(
+                                enabled = settings.feedbackGoogleFormUrl.startsWith("https://", ignoreCase = true),
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(settings.feedbackGoogleFormUrl)).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }.onFailure { err ->
+                                        statusBanner = "Could not open Google Form: ${err.message}"
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("Open Form", maxLines = 1) }
+                        }
+                    }
+                }
+            }
+
+            if (showFeedbackDialog) {
+                FeedbackAndBugReportDialog(
+                    db = db,
+                    initialMode = feedbackInitialMode,
+                    defaultEndpoint = builtInFeedbackEndpoint,
+                    onDismiss = { showFeedbackDialog = false }
+                )
+            }
+        }
+
+        item {
             EditorialCard(onClick = onOpenAbout) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -1484,7 +1610,7 @@ fun SettingsScreen(
                 ) {
                     Column {
                         Text("About Kotatsu-Redo (Fork)", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text("Version 1.0.4 • Upstream Credits & Open Source Licenses", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Version 1.0.5 • Upstream Credits & Open Source Licenses", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Icon(AppIcons.ArrowForward, "Open About")
                 }
@@ -1514,7 +1640,7 @@ fun SettingsScreen(
     }
 
     trackerLoginDialogId?.let { tid ->
-        val label = com.kishore.kotatsu.companion.core.SharedTrackersClient.trackerLabel(tid)
+        val label = com.margacis2.kotatsu.companion.core.SharedTrackersClient.trackerLabel(tid)
         AlertDialog(
             onDismissRequest = { if (!trackerActionBusy) trackerLoginDialogId = null },
             title = { Text("Connect $label") },
@@ -1598,7 +1724,7 @@ fun AboutScreen(
                 EditorialCard {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Kotatsu-Redo (Fork)", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                        Text("Version 1.0.4 (Android Native Edition) • GNU GPL v3.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("Version 1.0.5 (Android Native Edition) • GNU GPL v3.0", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Text(
                             "An unofficial community-developed Android and Windows desktop fork of Kotatsu-Redo maintained by margacis2, bringing manga discovery, library management, offline reading, cross-device LAN sync, and on-device ONNX AI colorization.",
                             style = MaterialTheme.typography.bodyMedium
@@ -1677,11 +1803,11 @@ fun AboutScreen(
                                         CompanionReleaseLinks.fetchLatestGithubReleaseLinksSync()
                                             .onSuccess { rel ->
                                                 latestRelease = rel
-                                                val newer = CompanionReleaseLinks.isRemoteReleaseNewer("1.0.4", rel.versionTag)
+                                                val newer = CompanionReleaseLinks.isRemoteReleaseNewer("1.0.5", rel.versionTag)
                                                 releaseLookupStatus = if (newer) {
-                                                    "Update Available: ${rel.versionTag} (Current: v1.0.4)"
+                                                    "Update Available: ${rel.versionTag} (Current: v1.0.5)"
                                                 } else {
-                                                    "Up to date on v1.0.4 (GitHub: ${rel.versionTag})"
+                                                    "Up to date on v1.0.5 (GitHub: ${rel.versionTag})"
                                                 }
                                             }
                                             .onFailure {

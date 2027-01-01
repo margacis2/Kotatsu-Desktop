@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -36,8 +37,11 @@ fun SearchScreen(
     val scope = rememberCoroutineScope()
     val settings by db.settings.collectAsState()
 
-    var query by remember(initialQuery) { mutableStateOf(initialQuery) }
-    var contentFilter by remember { mutableStateOf<ContentType?>(null) }
+    var query by rememberSaveable(initialQuery) { mutableStateOf(initialQuery) }
+    var contentFilterName by rememberSaveable { mutableStateOf<String?>(null) }
+    val contentFilter: ContentType? = remember(contentFilterName) {
+        contentFilterName?.let { name -> ContentType.entries.firstOrNull { it.name == name } }
+    }
     var showNsfwUnlockDialog by remember { mutableStateOf(false) }
     var isSearching by remember { mutableStateOf(false) }
     var searchJob by remember { mutableStateOf<Job?>(null) }
@@ -164,7 +168,7 @@ fun SearchScreen(
                         if (ct == ContentType.HENTAI && settings.hideNsfw) {
                             showNsfwUnlockDialog = true
                         } else {
-                            contentFilter = ct
+                            contentFilterName = ct?.name
                         }
                     },
                     label = { Text(label) }
@@ -397,7 +401,7 @@ fun SearchScreen(
                     showNsfwUnlockDialog = false
                     val unlockAction = {
                         db.updateSettings(db.settings.value.copy(hideNsfw = false))
-                        contentFilter = ContentType.HENTAI
+                        contentFilterName = ContentType.HENTAI.name
                     }
                     if (onRequestNsfwAccess != null) onRequestNsfwAccess(unlockAction)
                     else unlockAction()

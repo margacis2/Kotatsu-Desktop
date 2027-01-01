@@ -1,6 +1,6 @@
 package com.margacis2.kotatsu.android.core.network
 
-import com.kishore.kotatsu.companion.core.RemoteUrlSecurityValidator
+import com.margacis2.kotatsu.companion.core.RemoteUrlSecurityValidator
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.InetAddress

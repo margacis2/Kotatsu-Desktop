@@ -7,13 +7,13 @@ import ai.onnxruntime.TensorInfo
 import com.margacis2.kotatsu.android.core.common.AndroidSettings
 import com.margacis2.kotatsu.android.core.common.AndroidTranslationMode
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
-import com.kishore.kotatsu.companion.core.translation.PcTranslateCapabilitiesDto
-import com.kishore.kotatsu.companion.core.translation.PcTranslateChapterRequest
-import com.kishore.kotatsu.companion.core.translation.PcTranslateJobStatusDto
-import com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest
-import com.kishore.kotatsu.companion.core.translation.PcTranslatePageResponse
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.PcTranslateCapabilitiesDto
+import com.margacis2.kotatsu.companion.core.translation.PcTranslateChapterRequest
+import com.margacis2.kotatsu.companion.core.translation.PcTranslateJobStatusDto
+import com.margacis2.kotatsu.companion.core.translation.PcTranslatePageRequest
+import com.margacis2.kotatsu.companion.core.translation.PcTranslatePageResponse
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationCatalog
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -57,6 +57,17 @@ class OpusMtOnnxTranslator(
     private var tokenizer: SentencePieceUnigramTokenizer? = null
     private var activeSpec: SharedTranslationModelSpec? = null
 
+    @Volatile
+    internal var lastStageProfile: OrtStageProfileSnapshot = OrtStageProfileSnapshot()
+        private set
+
+    private var trInitNs: Long = 0L
+    private var trPreNs: Long = 0L
+    private var trInferNs: Long = 0L
+    private var trPostNs: Long = 0L
+    private var trReqCount: Int = 0
+    private var trTokCount: Int = 0
+
     init {
         modelManager.registerUnloadHook { id ->
             if (loadedModelId == id) closeSessions()
@@ -93,6 +104,12 @@ class OpusMtOnnxTranslator(
 
             val outMap = LinkedHashMap<Int, String>(items.size)
             mutex.withLock {
+                trInitNs = 0L
+                trPreNs = 0L
+                trInferNs = 0L
+                trPostNs = 0L
+                trReqCount = 0
+                trTokCount = 0
                 ensureLoaded(spec, threads)
                 val tok = tokenizer!!
                 val enc = encSession!!
@@ -107,6 +124,7 @@ class OpusMtOnnxTranslator(
                         outMap[item.regionIndex] = clean
                         continue
                     }
+                    trReqCount++
 
                     // Translate main line; if ultra-short fragment (<= 3 CJK chars), condition with immediate prior utterance separated by line marker
                     val prevUtterance = if (pos > 0) items[pos - 1].sourceText.trim() else recentContext.lastOrNull().orEmpty()
@@ -118,8 +136,21 @@ class OpusMtOnnxTranslator(
                     } else {
                         runSingleMarianInference(enc, dec, tok, spec, clean)
                     }
+                    val postT0 = System.nanoTime()
                     outMap[item.regionIndex] = postProcessTranslation(clean, translated)
+                    trPostNs += (System.nanoTime() - postT0)
                 }
+                lastStageProfile = OrtStageProfileSnapshot(
+                    modelId = spec.id,
+                    modelVersion = spec.expectedSizeBytes.toString(),
+                    executionProvider = "CPUExecutionProvider",
+                    initMs = trInitNs / 1_000_000.0,
+                    preprocessMs = trPreNs / 1_000_000.0,
+                    inferMs = trInferNs / 1_000_000.0,
+                    postprocessMs = trPostNs / 1_000_000.0,
+                    count = trReqCount,
+                    tokensOrUnits = trTokCount
+                )
             }
             TranslationBatchOutput(providerId = spec.id, translatedByIndex = outMap)
         }
@@ -148,6 +179,7 @@ class OpusMtOnnxTranslator(
         if (loadedModelId == spec.id && encSession != null && decSession != null && tokenizer != null) {
             return
         }
+        val t0 = System.nanoTime()
         closeSessionsLocked()
         val encFile = modelManager.componentFile(spec, "encoder") ?: error("Missing ${spec.name} encoder")
         val decFile = modelManager.componentFile(spec, "decoder") ?: error("Missing ${spec.name} decoder")
@@ -175,6 +207,7 @@ class OpusMtOnnxTranslator(
         tokenizer = SentencePieceUnigramTokenizer.load(srcSpm, tgtSpm, vocabFile)
         activeSpec = spec
         loadedModelId = spec.id
+        trInitNs += (System.nanoTime() - t0)
     }
 
     private fun runSingleMarianInference(
@@ -185,15 +218,19 @@ class OpusMtOnnxTranslator(
         text: String
     ): String {
         val env = OrtEnvironment.getEnvironment()
+        val preT0 = System.nanoTime()
         val inputIds = tok.encode(text, maxTokens = 160)
         val encLen = inputIds.size
         val attnMask = LongArray(encLen) { 1L }
+        trPreNs += (System.nanoTime() - preT0)
 
         var encHidden: FloatArray
         var encHiddenShape: LongArray
         OnnxTensor.createTensor(env, OrtTranslationSupport.directLongBuffer(inputIds), longArrayOf(1L, encLen.toLong())).use { tIds ->
             OnnxTensor.createTensor(env, OrtTranslationSupport.directLongBuffer(attnMask), longArrayOf(1L, encLen.toLong())).use { tMask ->
+                val infT0 = System.nanoTime()
                 enc.run(mapOf("input_ids" to tIds, "attention_mask" to tMask)).use { res ->
+                    trInferNs += (System.nanoTime() - infT0)
                     val outT = (res.get("last_hidden_state").orElse(res.get(0))) as OnnxTensor
                     encHiddenShape = outT.info.shape
                     val fb = outT.floatBuffer
@@ -218,81 +255,160 @@ class OpusMtOnnxTranslator(
         var pastEncoderVals = Array(numLayers) { emptyPastFloat to longArrayOf(1L, numHeads, encLen.toLong(), headDim) }
 
         val maxOutTokens = min(128, (encLen * 2 + 24).coerceAtLeast(32))
+        val initEncShape = longArrayOf(1L, numHeads, encLen.toLong(), headDim)
+        val initEncZeros = OrtTranslationSupport.directFloatBuffer(FloatArray((numHeads * encLen * headDim).toInt()))
+        val tEncKeyInit = Array(numLayers) { OnnxTensor.createTensor(env, initEncZeros.duplicate(), initEncShape) }
+        val tEncValInit = Array(numLayers) { OnnxTensor.createTensor(env, initEncZeros.duplicate(), initEncShape) }
+        val cachedEncKeyTensors = arrayOfNulls<OnnxTensor>(numLayers)
+        val cachedEncValTensors = arrayOfNulls<OnnxTensor>(numLayers)
+        val decKeyBufs = arrayOfNulls<java.nio.FloatBuffer>(numLayers)
+        val decValBufs = arrayOfNulls<java.nio.FloatBuffer>(numLayers)
+        val decKeyLens = IntArray(numLayers)
+        val decValLens = IntArray(numLayers)
+        val curTokenBuf = ByteBuffer.allocateDirect(8).order(java.nio.ByteOrder.nativeOrder()).asLongBuffer()
+        val falseBuf = ByteBuffer.allocateDirect(1).apply { put(0.toByte()); rewind() }
+        val trueBuf = ByteBuffer.allocateDirect(1).apply { put(1.toByte()); rewind() }
+        val tUseCacheFalse = OnnxTensor.createTensor(env, falseBuf, longArrayOf(1L), ai.onnxruntime.OnnxJavaType.BOOL)
+        val tUseCacheTrue = OnnxTensor.createTensor(env, trueBuf, longArrayOf(1L), ai.onnxruntime.OnnxJavaType.BOOL)
 
-        OnnxTensor.createTensor(env, OrtTranslationSupport.directLongBuffer(attnMask), longArrayOf(1L, encLen.toLong())).use { tEncMask ->
-            OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(encHidden), encHiddenShape).use { tEncHidden ->
-                for (step in 0 until maxOutTokens) {
-                    val useCache = step > 0
-                    val stepResources = mutableListOf<OnnxTensor>()
-                    try {
-                        val feed = LinkedHashMap<String, OnnxTensor>()
-                        feed["encoder_attention_mask"] = tEncMask
-                        feed["encoder_hidden_states"] = tEncHidden
+        try {
+            OnnxTensor.createTensor(env, OrtTranslationSupport.directLongBuffer(attnMask), longArrayOf(1L, encLen.toLong())).use { tEncMask ->
+                OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(encHidden), encHiddenShape).use { tEncHidden ->
+                    for (step in 0 until maxOutTokens) {
+                        val useCache = step > 0
+                        val stepResources = mutableListOf<OnnxTensor>()
+                        try {
+                            val feed = LinkedHashMap<String, OnnxTensor>(numLayers * 4 + 4)
+                            feed["encoder_attention_mask"] = tEncMask
+                            feed["encoder_hidden_states"] = tEncHidden
 
-                        val curToken = longArrayOf(generated.last().toLong())
-                        val tDecIds = OnnxTensor.createTensor(env, OrtTranslationSupport.directLongBuffer(curToken), longArrayOf(1L, 1L))
-                            .also { stepResources.add(it) }
-                        feed["input_ids"] = tDecIds
-
-                        val boolBuf = ByteBuffer.allocateDirect(1).apply { put(if (useCache) 1.toByte() else 0.toByte()); rewind() }
-                        val tUseCache = OnnxTensor.createTensor(env, boolBuf, longArrayOf(1L), ai.onnxruntime.OnnxJavaType.BOOL)
-                            .also { stepResources.add(it) }
-                        feed["use_cache_branch"] = tUseCache
-
-                        for (layer in 0 until numLayers) {
-                            val (dkData, dkShape) = pastDecoderKeys[layer]
-                            val (dvData, dvShape) = pastDecoderVals[layer]
-                            val (ekData, ekShape) = if (useCache) pastEncoderKeys[layer]
-                            else FloatArray((numHeads * encLen * headDim).toInt()) to longArrayOf(1L, numHeads, encLen.toLong(), headDim)
-                            val (evData, evShape) = if (useCache) pastEncoderVals[layer]
-                            else FloatArray((numHeads * encLen * headDim).toInt()) to longArrayOf(1L, numHeads, encLen.toLong(), headDim)
-
-                            feed["past_key_values.$layer.decoder.key"] = OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(dkData), dkShape).also { stepResources.add(it) }
-                            feed["past_key_values.$layer.decoder.value"] = OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(dvData), dvShape).also { stepResources.add(it) }
-                            feed["past_key_values.$layer.encoder.key"] = OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(ekData), ekShape).also { stepResources.add(it) }
-                            feed["past_key_values.$layer.encoder.value"] = OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(evData), evShape).also { stepResources.add(it) }
-                        }
-
-                        var pickedToken = eosId
-                        dec.run(feed).use { res ->
-                            val logitsT = res.get("logits").orElse(res.get(0)) as OnnxTensor
-                            val lb = logitsT.floatBuffer
-                            val totalFloats = lb.remaining()
-                            val vocabLen = (logitsT.info as? TensorInfo)?.shape?.lastOrNull()?.toInt() ?: totalFloats
-                            val logits = FloatArray(vocabLen)
-                            val offset = (totalFloats - vocabLen).coerceAtLeast(0)
-                            for (k in 0 until vocabLen) logits[k] = lb.get(offset + k)
-
-                            val banned = OnnxOcrEngine.forbiddenTrigramNextTokens(generated)
-                            pickedToken = argmaxToken(logits, padId, startId, banned)
+                            curTokenBuf.clear()
+                            curTokenBuf.put(0, generated.last().toLong())
+                            curTokenBuf.limit(1)
+                            val tDecIds = OnnxTensor.createTensor(env, curTokenBuf, longArrayOf(1L, 1L))
+                                .also { stepResources.add(it) }
+                            feed["input_ids"] = tDecIds
+                            feed["use_cache_branch"] = if (useCache) tUseCacheTrue else tUseCacheFalse
 
                             for (layer in 0 until numLayers) {
-                                val pk = res.get("present.$layer.decoder.key").orElse(null) as? OnnxTensor
-                                val pv = res.get("present.$layer.decoder.value").orElse(null) as? OnnxTensor
-                                if (pk != null && pv != null) {
-                                    pastDecoderKeys[layer] = tensorToArray(pk)
-                                    pastDecoderVals[layer] = tensorToArray(pv)
+                                val (dkDataShape, dkBuf) = if (decKeyLens[layer] == 0) {
+                                    longArrayOf(1L, numHeads, 0L, headDim) to OrtTranslationSupport.obtainReusableFloatBuffer(decKeyBufs[layer], 0)
+                                } else {
+                                    pastDecoderKeys[layer].second to OrtTranslationSupport.obtainReusableFloatBuffer(decKeyBufs[layer], decKeyLens[layer]).also { it.rewind() }
                                 }
-                                if (!useCache) {
-                                    val pek = res.get("present.$layer.encoder.key").orElse(null) as? OnnxTensor
-                                    val pev = res.get("present.$layer.encoder.value").orElse(null) as? OnnxTensor
-                                    if (pek != null && pev != null) {
-                                        pastEncoderKeys[layer] = tensorToArray(pek)
-                                        pastEncoderVals[layer] = tensorToArray(pev)
+                                decKeyBufs[layer] = dkBuf
+                                val (dvDataShape, dvBuf) = if (decValLens[layer] == 0) {
+                                    longArrayOf(1L, numHeads, 0L, headDim) to OrtTranslationSupport.obtainReusableFloatBuffer(decValBufs[layer], 0)
+                                } else {
+                                    pastDecoderVals[layer].second to OrtTranslationSupport.obtainReusableFloatBuffer(decValBufs[layer], decValLens[layer]).also { it.rewind() }
+                                }
+                                decValBufs[layer] = dvBuf
+
+                                feed["past_key_values.$layer.decoder.key"] = OnnxTensor.createTensor(env, dkBuf, dkDataShape).also { stepResources.add(it) }
+                                feed["past_key_values.$layer.decoder.value"] = OnnxTensor.createTensor(env, dvBuf, dvDataShape).also { stepResources.add(it) }
+                                feed["past_key_values.$layer.encoder.key"] = if (useCache) (cachedEncKeyTensors[layer] ?: tEncKeyInit[layer]) else tEncKeyInit[layer]
+                                feed["past_key_values.$layer.encoder.value"] = if (useCache) (cachedEncValTensors[layer] ?: tEncValInit[layer]) else tEncValInit[layer]
+                            }
+
+                            var pickedToken = eosId
+                            val decInfT0 = System.nanoTime()
+                            dec.run(feed).use { res ->
+                                trInferNs += (System.nanoTime() - decInfT0)
+                                val postT0 = System.nanoTime()
+                                val logitsT = res.get("logits").orElse(res.get(0)) as OnnxTensor
+                                val lb = logitsT.floatBuffer
+                                val totalFloats = lb.remaining()
+                                val vocabLen = (logitsT.info as? TensorInfo)?.shape?.lastOrNull()?.toInt() ?: totalFloats
+                                val offset = (totalFloats - vocabLen).coerceAtLeast(0)
+
+                                val banned = OnnxOcrEngine.forbiddenTrigramNextTokens(generated)
+                                pickedToken = argmaxTokenBuffer(lb, offset, vocabLen, padId, startId, banned)
+
+                                for (layer in 0 until numLayers) {
+                                    val pk = res.get("present.$layer.decoder.key").orElse(null) as? OnnxTensor
+                                    val pv = res.get("present.$layer.decoder.value").orElse(null) as? OnnxTensor
+                                    if (pk != null && pv != null) {
+                                        val pkFb = pk.floatBuffer
+                                        val pkCnt = pkFb.remaining()
+                                        decKeyBufs[layer] = OrtTranslationSupport.obtainReusableFloatBuffer(decKeyBufs[layer], pkCnt).also {
+                                            it.put(pkFb)
+                                            it.rewind()
+                                        }
+                                        decKeyLens[layer] = pkCnt
+                                        pastDecoderKeys[layer] = emptyPastFloat to pk.info.shape
+
+                                        val pvFb = pv.floatBuffer
+                                        val pvCnt = pvFb.remaining()
+                                        decValBufs[layer] = OrtTranslationSupport.obtainReusableFloatBuffer(decValBufs[layer], pvCnt).also {
+                                            it.put(pvFb)
+                                            it.rewind()
+                                        }
+                                        decValLens[layer] = pvCnt
+                                        pastDecoderVals[layer] = emptyPastFloat to pv.info.shape
+                                    }
+                                    if (!useCache) {
+                                        val pek = res.get("present.$layer.encoder.key").orElse(null) as? OnnxTensor
+                                        val pev = res.get("present.$layer.encoder.value").orElse(null) as? OnnxTensor
+                                        if (pek != null && pev != null) {
+                                            val ekFb = pek.floatBuffer
+                                            val ekBuf = ByteBuffer.allocateDirect(ekFb.remaining() * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+                                            ekBuf.put(ekFb); ekBuf.rewind()
+                                            cachedEncKeyTensors[layer] = OnnxTensor.createTensor(env, ekBuf, pek.info.shape)
+
+                                            val evFb = pev.floatBuffer
+                                            val evBuf = ByteBuffer.allocateDirect(evFb.remaining() * 4).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+                                            evBuf.put(evFb); evBuf.rewind()
+                                            cachedEncValTensors[layer] = OnnxTensor.createTensor(env, evBuf, pev.info.shape)
+                                        }
                                     }
                                 }
+                                trPostNs += (System.nanoTime() - postT0)
                             }
-                        }
 
-                        if (pickedToken == eosId || pickedToken == padId) break
-                        generated.add(pickedToken)
-                    } finally {
-                        stepResources.forEach { runCatching { it.close() } }
+                            if (pickedToken == eosId || pickedToken == padId) break
+                            generated.add(pickedToken)
+                        } finally {
+                            stepResources.forEach { runCatching { it.close() } }
+                        }
                     }
                 }
             }
+        } finally {
+            tEncKeyInit.forEach { runCatching { it.close() } }
+            tEncValInit.forEach { runCatching { it.close() } }
+            cachedEncKeyTensors.forEach { runCatching { it?.close() } }
+            cachedEncValTensors.forEach { runCatching { it?.close() } }
+            runCatching { tUseCacheFalse.close() }
+            runCatching { tUseCacheTrue.close() }
         }
-        return tok.decode(generated, padId, startId)
+        trTokCount += (generated.size - 1).coerceAtLeast(0)
+        val decPostT0 = System.nanoTime()
+        val decoded = tok.decode(generated, padId, startId)
+        trPostNs += (System.nanoTime() - decPostT0)
+        return decoded
+    }
+
+    private fun argmaxTokenBuffer(
+        lb: java.nio.FloatBuffer,
+        offset: Int,
+        vocabLen: Int,
+        padId: Int,
+        startId: Int,
+        banned: Set<Int>
+    ): Int {
+        var bestIdx = 0
+        var bestVal = Float.NEGATIVE_INFINITY
+        val hasBanned = banned.isNotEmpty()
+        for (i in 0 until vocabLen) {
+            if (i == padId || i == startId || i == 1) continue
+            if (hasBanned && i in banned) continue
+            val v = lb.get(offset + i)
+            if (v > bestVal) {
+                bestVal = v
+                bestIdx = i
+            }
+        }
+        return bestIdx
     }
 
     private fun detectLayerCount(dec: OrtSession): Int {
@@ -835,7 +951,7 @@ class HybridTranslatorRouter(
             AndroidTranslationMode.ONLINE -> {
                 if (settings.freeOnlineTranslateEnabled && !onlineTranslator.isConfigured(settings)) {
                     val freeRes = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
+                        com.margacis2.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
                             items = items.map { it.regionIndex to it.sourceText },
                             sourceLanguage = normLang,
                             targetLanguage = targetLanguage,
@@ -853,7 +969,7 @@ class HybridTranslatorRouter(
                 if (onlineRes.isSuccess) onlineRes
                 else if (settings.freeOnlineTranslateEnabled) {
                     val freeRes = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
+                        com.margacis2.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
                             items = items.map { it.regionIndex to it.sourceText },
                             sourceLanguage = normLang,
                             targetLanguage = targetLanguage,
@@ -884,7 +1000,7 @@ class HybridTranslatorRouter(
                 // 1. Optional Free Online Translator when explicitly enabled for OCR text
                 if (settings.freeOnlineTranslateEnabled) {
                     val freeRes = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        com.kishore.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
+                        com.margacis2.kotatsu.companion.core.translation.FreeOnlineTranslator.translateBatch(
                             items = items.map { it.regionIndex to it.sourceText },
                             sourceLanguage = normLang,
                             targetLanguage = targetLanguage,

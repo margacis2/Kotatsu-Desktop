@@ -4,8 +4,8 @@ import android.content.Context
 import com.margacis2.kotatsu.android.core.database.AndroidTrackerLinkEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
-import com.kishore.kotatsu.companion.core.SharedTrackerSearchHit
-import com.kishore.kotatsu.companion.core.SharedTrackersClient
+import com.margacis2.kotatsu.companion.core.SharedTrackerSearchHit
+import com.margacis2.kotatsu.companion.core.SharedTrackersClient
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json

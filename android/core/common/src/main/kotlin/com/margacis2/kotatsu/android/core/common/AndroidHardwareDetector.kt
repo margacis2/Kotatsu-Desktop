@@ -13,7 +13,7 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.util.DisplayMetrics
 import android.view.WindowManager
-import com.kishore.kotatsu.companion.core.*
+import com.margacis2.kotatsu.companion.core.*
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -59,6 +59,7 @@ object AndroidHardwareDetector {
     private val glWarmupStarted = AtomicBoolean(false)
     private val cachedStatic = AtomicReference<StaticCapabilitiesCache?>(null)
     private val cachedInspect = AtomicReference<CachedSnapshotSample?>(null)
+    private val cachedBigCoreCount = AtomicInteger(-1)
     private val trimMemoryCount = AtomicInteger(0)
     @Volatile
     private var lastTrimGeneration: Int = 0
@@ -407,6 +408,55 @@ object AndroidHardwareDetector {
             appHeapUsedMb = usedHeap,
             appHeapMaxMb = maxHeap
         )
+    }
+
+    /**
+     * Detects the count of high-frequency (big/prime) CPU cores via Linux cpufreq sysfs.
+     * On asymmetric 2+6 big.LITTLE SoCs, running ONNX thread pools on big cores avoids
+     * cross-cluster barrier stalls on little efficiency cores.
+     */
+    fun detectBigCoreCount(): Int {
+        val existing = cachedBigCoreCount.get()
+        if (existing > 0) return existing
+        val total = Runtime.getRuntime().availableProcessors().coerceIn(1, 32)
+        val freqs = LongArray(total) { i ->
+            readLongSysFile("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq")
+                ?: readLongSysFile("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_max_freq")
+                ?: 0L
+        }
+        val positive = freqs.filter { it > 0L }
+        val maxKhz = positive.maxOrNull() ?: 0L
+        val computed = if (maxKhz > 0L && positive.size >= 2) {
+            // Keep performance-capable clusters within 82% of peak clock (on e.g. Helio G99
+            // 2x 2.20GHz + 6x 2.00GHz, 4 threads across 2+2 vastly outperforms 2 threads; on
+            // ultra-asymmetric SoCs with slow 1.4GHz LITTLE cores, 82% isolates the big cluster).
+            val threshold = (maxKhz * 82L) / 100L
+            freqs.count { it >= threshold }.coerceIn(2.coerceAtMost(total), total)
+        } else {
+            total
+        }
+        cachedBigCoreCount.compareAndSet(-1, computed)
+        return cachedBigCoreCount.get().takeIf { it > 0 } ?: computed
+    }
+
+    fun effectiveInferenceThreads(requestedThreads: Int): Int {
+        val bigCores = detectBigCoreCount()
+        val req = requestedThreads.coerceIn(1, 8)
+        return if (bigCores in 2..3 && Runtime.getRuntime().availableProcessors() >= 6) {
+            minOf(req, bigCores)
+        } else {
+            req
+        }
+    }
+
+    fun liveAvailableRamMb(context: Context): Long {
+        val appCtx = context.applicationContext ?: context
+        val am = appCtx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return 1024L
+        val mi = ActivityManager.MemoryInfo()
+        return runCatching {
+            am.getMemoryInfo(mi)
+            (mi.availMem / (1024L * 1024L)).coerceAtLeast(64L)
+        }.getOrDefault(1024L)
     }
 
     private fun readLongSysFile(path: String): Long? = runCatching {

@@ -6,9 +6,9 @@ import ai.onnxruntime.OrtSession
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import com.margacis2.kotatsu.android.core.common.AndroidSettings
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationAdapterType
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationAdapterType
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationCatalog
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -42,11 +42,31 @@ class OnnxOcrEngine(
     private var activePaddleSession: OrtSession? = null
     private var activePaddleDict: List<String> = emptyList()
 
+    @Volatile
+    internal var lastStageProfile: OrtStageProfileSnapshot = OrtStageProfileSnapshot()
+        private set
+
+    private var ocrInitNs: Long = 0L
+    private var ocrExtractNs: Long = 0L
+    private var ocrPreNs: Long = 0L
+    private var ocrInferNs: Long = 0L
+    private var ocrPostNs: Long = 0L
+    private var ocrTokenTotal: Int = 0
+
     private var mangaOcrLoadedKey: String = ""
     private var mangaEncSession: OrtSession? = null
     private var mangaCrossKvSession: OrtSession? = null
     private var mangaDecStepSession: OrtSession? = null
     private var mangaVocab: List<String> = emptyList()
+    private var ocrCropBmp: Bitmap? = null
+    private var ocrCropPixels: IntArray? = null
+    private var ocrPixFloats: FloatArray? = null
+    private var ocrPixBuf: java.nio.FloatBuffer? = null
+    private var ocrEncOutBuf: java.nio.FloatBuffer? = null
+    private var ocrCrossKvBuf: java.nio.FloatBuffer? = null
+    private var ocrSelfKvBuf: java.nio.FloatBuffer? = null
+    private var ocrCurIdBuf: java.nio.LongBuffer? = null
+    private val ocrScalePaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
 
     init {
         modelManager.registerUnloadHook { modelId ->
@@ -70,9 +90,18 @@ class OnnxOcrEngine(
 
             val results = mutableListOf<RecognizedTextRegion>()
             mutex.withLock {
+                ocrInitNs = 0L
+                ocrExtractNs = 0L
+                ocrPreNs = 0L
+                ocrInferNs = 0L
+                ocrPostNs = 0L
+                ocrTokenTotal = 0
                 for (region in regions) {
                     currentCoroutineContext().ensureActive()
-                    val crop = cropRegionBitmap(bitmap, region) ?: continue
+                    val cropT0 = System.nanoTime()
+                    val crop = cropRegionBitmap(bitmap, region)
+                    ocrExtractNs += (System.nanoTime() - cropT0)
+                    if (crop == null) continue
                     try {
                         val (rawText, conf) = when (spec.adapterType) {
                             SharedTranslationAdapterType.MANGA_OCR_VIT_KV ->
@@ -81,6 +110,7 @@ class OnnxOcrEngine(
                                 runPaddleRecRegion(crop, region.isVerticalHint, spec, threads)
                             else -> error("Unsupported OCR adapter: ${spec.adapterType}")
                         }
+                        val postT0 = System.nanoTime()
                         val cleaned = LanguageScriptDetector.cleanOcrText(rawText)
                         if (cleaned.isNotBlank()) {
                             val lang = LanguageScriptDetector.detectLanguageFromText(cleaned, preferredLanguageHint)
@@ -96,10 +126,23 @@ class OnnxOcrEngine(
                                 )
                             )
                         }
+                        ocrPostNs += (System.nanoTime() - postT0)
                     } finally {
                         crop.recycle()
                     }
                 }
+                lastStageProfile = OrtStageProfileSnapshot(
+                    modelId = spec.id,
+                    modelVersion = spec.expectedSizeBytes.toString(),
+                    executionProvider = "CPUExecutionProvider",
+                    initMs = ocrInitNs / 1_000_000.0,
+                    extractMs = ocrExtractNs / 1_000_000.0,
+                    preprocessMs = ocrPreNs / 1_000_000.0,
+                    inferMs = ocrInferNs / 1_000_000.0,
+                    postprocessMs = ocrPostNs / 1_000_000.0,
+                    count = results.size,
+                    tokensOrUnits = ocrTokenTotal
+                )
             }
             results
         }
@@ -148,6 +191,15 @@ class OnnxOcrEngine(
         mangaDecStepSession = null
         mangaOcrLoadedKey = ""
         mangaVocab = emptyList()
+        runCatching { ocrCropBmp?.let { if (!it.isRecycled) it.recycle() } }
+        ocrCropBmp = null
+        ocrCropPixels = null
+        ocrPixFloats = null
+        ocrPixBuf = null
+        ocrEncOutBuf = null
+        ocrCrossKvBuf = null
+        ocrSelfKvBuf = null
+        ocrCurIdBuf = null
     }
 
     // ==================== 1. MANGA-OCR KV-CACHE (JAPANESE) ====================
@@ -157,6 +209,7 @@ class OnnxOcrEngine(
         if (mangaOcrLoadedKey == key && mangaEncSession != null && mangaCrossKvSession != null && mangaDecStepSession != null) {
             return
         }
+        val t0 = System.nanoTime()
         closeSessionsLocked()
         val encFile = modelManager.componentFile(spec, "encoder") ?: error("Missing Manga-OCR encoder")
         val kvFile = modelManager.componentFile(spec, "cross_kv") ?: error("Missing Manga-OCR cross_kv")
@@ -173,6 +226,7 @@ class OnnxOcrEngine(
             mangaOcrLoadedKey = key
         } finally {
             runCatching { opts.close() }
+            ocrInitNs += (System.nanoTime() - t0)
         }
     }
 
@@ -187,91 +241,131 @@ class OnnxOcrEngine(
         val kvSess = mangaCrossKvSession!!
         val decSess = mangaDecStepSession!!
 
+        val preT0 = System.nanoTime()
         val size = 224
-        val resized = Bitmap.createScaledBitmap(crop, size, size, true)
-        val pixels = IntArray(size * size)
-        resized.getPixels(pixels, 0, size, 0, 0, size, size)
-        if (resized !== crop) resized.recycle()
-
         val plane = size * size
-        val pixBuf = ByteBuffer.allocateDirect(3 * plane * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        if (ocrCropBmp == null || ocrCropBmp?.isRecycled == true) {
+            ocrCropBmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            ocrCropPixels = IntArray(plane)
+            ocrPixFloats = FloatArray(3 * plane)
+        }
+        val dstBmp = ocrCropBmp!!
+        android.graphics.Canvas(dstBmp).drawBitmap(
+            crop,
+            android.graphics.Rect(0, 0, crop.width, crop.height),
+            android.graphics.Rect(0, 0, size, size),
+            ocrScalePaint
+        )
+        val pixels = ocrCropPixels!!
+        dstBmp.getPixels(pixels, 0, size, 0, 0, size, size)
+
+        val floats = ocrPixFloats!!
+        val plane2 = plane shl 1
+        val scale = 2f / 255f
         for (i in 0 until plane) {
             val px = pixels[i]
-            val r = (((px ushr 16) and 0xFF) / 255f - 0.5f) / 0.5f
-            val g = (((px ushr 8) and 0xFF) / 255f - 0.5f) / 0.5f
-            val b = ((px and 0xFF) / 255f - 0.5f) / 0.5f
-            pixBuf.put(i, r)
-            pixBuf.put(plane + i, g)
-            pixBuf.put(2 * plane + i, b)
+            floats[i] = ((px ushr 16) and 0xFF) * scale - 1f
+            floats[plane + i] = ((px ushr 8) and 0xFF) * scale - 1f
+            floats[plane2 + i] = (px and 0xFF) * scale - 1f
         }
-        pixBuf.rewind()
+        val pixBuf = OrtTranslationSupport.obtainReusableFloatBuffer(ocrPixBuf, 3 * plane).also {
+            ocrPixBuf = it
+            it.put(floats, 0, 3 * plane)
+            it.rewind()
+        }
+        ocrPreNs += (System.nanoTime() - preT0)
 
         val encInName = encSess.inputNames.first()
-        var encHidden: FloatArray
         var encShape: LongArray
+        val encBuf: java.nio.FloatBuffer
         OnnxTensor.createTensor(env, pixBuf, longArrayOf(1L, 3L, 224L, 224L)).use { tPix ->
+            val infT0 = System.nanoTime()
             encSess.run(mapOf(encInName to tPix)).use { res ->
+                ocrInferNs += (System.nanoTime() - infT0)
                 val outT = res[0] as OnnxTensor
                 encShape = outT.info.shape
                 val fb = outT.floatBuffer
-                encHidden = FloatArray(fb.remaining()).also { fb.get(it) }
+                encBuf = OrtTranslationSupport.obtainReusableFloatBuffer(ocrEncOutBuf, fb.remaining()).also {
+                    ocrEncOutBuf = it
+                    it.put(fb)
+                    it.rewind()
+                }
             }
         }
 
         val kvInName = kvSess.inputNames.first()
-        var crossKv: FloatArray
         var crossKvShape: LongArray
-        OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(encHidden), encShape).use { tEnc ->
+        val crossBuf: java.nio.FloatBuffer
+        OnnxTensor.createTensor(env, encBuf, encShape).use { tEnc ->
+            val infT0 = System.nanoTime()
             kvSess.run(mapOf(kvInName to tEnc)).use { res ->
+                ocrInferNs += (System.nanoTime() - infT0)
                 val outT = res[0] as OnnxTensor
                 crossKvShape = outT.info.shape
                 val fb = outT.floatBuffer
-                crossKv = FloatArray(fb.remaining()).also { fb.get(it) }
+                crossBuf = OrtTranslationSupport.obtainReusableFloatBuffer(ocrCrossKvBuf, fb.remaining()).also {
+                    ocrCrossKvBuf = it
+                    it.put(fb)
+                    it.rewind()
+                }
             }
         }
 
         val generatedIds = mutableListOf(spec.decoderStartTokenId.toInt())
         val tokenProbs = mutableListOf<Float>()
-        var selfKv = FloatArray(0)
+        var selfLen = 0
         var selfKvShape = longArrayOf(1L, 2L, 2L, 12L, 0L, 64L)
         val eosId = spec.eosTokenId.toInt()
         val maxSteps = 96
+        val curIdBuf = OrtTranslationSupport.obtainReusableLongBuffer(ocrCurIdBuf, 1).also { ocrCurIdBuf = it }
 
-        OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(crossKv), crossKvShape).use { tCross ->
+        OnnxTensor.createTensor(env, crossBuf, crossKvShape).use { tCross ->
             for (step in 0 until maxSteps) {
-                val curId = longArrayOf(generatedIds.last().toLong())
+                val curId = generatedIds.last().toLong()
                 val banned = forbiddenTrigramNextTokens(generatedIds)
                 var nextId = eosId
                 var nextProb = 0f
-                var nextSelfKv = FloatArray(0)
-                var nextSelfShape = selfKvShape
 
-                OnnxTensor.createTensor(env, OrtTranslationSupport.directLongBuffer(curId), longArrayOf(1L, 1L)).use { tIds ->
-                    OnnxTensor.createTensor(env, OrtTranslationSupport.directFloatBuffer(selfKv), selfKvShape).use { tSelf ->
+                curIdBuf.clear()
+                curIdBuf.put(0, curId)
+                curIdBuf.limit(1)
+                val selfBuf = OrtTranslationSupport.obtainReusableFloatBuffer(ocrSelfKvBuf, selfLen).also {
+                    ocrSelfKvBuf = it
+                    it.rewind()
+                }
+
+                OnnxTensor.createTensor(env, curIdBuf, longArrayOf(1L, 1L)).use { tIds ->
+                    OnnxTensor.createTensor(env, selfBuf, selfKvShape).use { tSelf ->
+                        val infT0 = System.nanoTime()
                         decSess.run(
                             mapOf("input_ids" to tIds, "self_kv" to tSelf, "cross_kv" to tCross)
                         ).use { res ->
+                            ocrInferNs += (System.nanoTime() - infT0)
+                            val postT0 = System.nanoTime()
                             val logitsT = res.get("logits").orElse(res.get(0)) as OnnxTensor
                             val kvOutT = res.get("present_self_kv").orElse(res.get(1)) as OnnxTensor
-                            val lb = logitsT.floatBuffer
-                            val logits = FloatArray(lb.remaining()).also { lb.get(it) }
-                            val (picked, prob) = argmaxWithBan(logits, banned, skipSpecialZero = true)
+                            val (picked, prob) = argmaxWithBanBuffer(logitsT.floatBuffer, banned, skipSpecialZero = true)
                             nextId = picked
                             nextProb = prob
                             val kb = kvOutT.floatBuffer
-                            nextSelfKv = FloatArray(kb.remaining()).also { kb.get(it) }
-                            nextSelfShape = kvOutT.info.shape
+                            val nextBuf = OrtTranslationSupport.obtainReusableFloatBuffer(ocrSelfKvBuf, kb.remaining()).also {
+                                ocrSelfKvBuf = it
+                                it.put(kb)
+                                it.rewind()
+                            }
+                            selfLen = nextBuf.remaining()
+                            selfKvShape = kvOutT.info.shape
+                            ocrPostNs += (System.nanoTime() - postT0)
                         }
                     }
                 }
 
-                selfKv = nextSelfKv
-                selfKvShape = nextSelfShape
                 if (nextId == eosId || nextId == spec.padTokenId.toInt()) break
                 generatedIds.add(nextId)
                 tokenProbs.add(nextProb)
             }
         }
+        ocrTokenTotal += (generatedIds.size - 1).coerceAtLeast(0)
 
         val sb = StringBuilder()
         for (i in 1 until generatedIds.size) {
@@ -439,6 +533,36 @@ class OnnxOcrEngine(
                 }
             }
             return banned
+        }
+
+        private fun argmaxWithBanBuffer(
+            lb: java.nio.FloatBuffer,
+            banned: Set<Int>,
+            skipSpecialZero: Boolean
+        ): Pair<Int, Float> {
+            val total = lb.remaining()
+            var bestIdx = 0
+            var bestVal = Float.NEGATIVE_INFINITY
+            val hasBanned = banned.isNotEmpty()
+            for (i in 0 until total) {
+                if (skipSpecialZero && i == 0) continue
+                if (hasBanned && i in banned) continue
+                val v = lb.get(i)
+                if (v > bestVal) {
+                    bestVal = v
+                    bestIdx = i
+                }
+            }
+            var sumExp = 0.0
+            val cutoff = bestVal - 12.0f
+            for (i in 0 until total) {
+                val v = lb.get(i)
+                if (v >= cutoff) {
+                    sumExp += exp((v - bestVal).toDouble())
+                }
+            }
+            val prob = (1.0 / sumExp.coerceAtLeast(1.0)).toFloat()
+            return bestIdx to prob
         }
 
         private fun argmaxWithBan(

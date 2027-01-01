@@ -1,8 +1,8 @@
 package com.margacis2.kotatsu.android.core.common
 
-import com.kishore.kotatsu.companion.core.CompanionProgressRecord
-import com.kishore.kotatsu.companion.core.CompanionThemeDto
-import com.kishore.kotatsu.companion.core.SyncConflictRecord
+import com.margacis2.kotatsu.companion.core.CompanionProgressRecord
+import com.margacis2.kotatsu.companion.core.CompanionThemeDto
+import com.margacis2.kotatsu.companion.core.SyncConflictRecord
 import kotlinx.serialization.Serializable
 
 enum class AndroidThemeMode(val label: String) {
@@ -311,7 +311,13 @@ data class AndroidSettings(
     val recoveryA3HashEncrypted: String = "",
     // NSFW thumbnail blur & default catalog sort preference
     val blurNsfwThumbnails: Boolean = true,
-    val defaultCatalogSortName: String = "NEWEST"
+    val defaultCatalogSortName: String = "NEWEST",
+    // App Review & Bug Report feedback prompt
+    val feedbackPromptEnabled: Boolean = true,
+    val appLaunchCount: Int = 0,
+    val feedbackPromptShown: Boolean = false,
+    val feedbackSubmitted: Boolean = false,
+    val feedbackGoogleFormUrl: String = ""
 ) {
     val pcAiOffloadMode: AndroidPcAiOffloadMode
         get() = runCatching { AndroidPcAiOffloadMode.valueOf(pcAiOffloadModeName) }

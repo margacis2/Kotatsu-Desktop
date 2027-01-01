@@ -11,10 +11,10 @@ import androidx.work.workDataOf
 import com.margacis2.kotatsu.android.core.common.FormatUtils
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationComponentFile
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationCatalog
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationComponentFile
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

@@ -6,7 +6,7 @@ import com.margacis2.kotatsu.android.core.common.AndroidMangaEntity
 import com.margacis2.kotatsu.android.core.common.UpdateFeedItemEntity
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
-import com.kishore.kotatsu.companion.core.CompanionSyncMerger
+import com.margacis2.kotatsu.companion.core.CompanionSyncMerger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -492,11 +492,11 @@ class AndroidMangaRepository(
         }
     }
 
-    suspend fun checkSignedParserManifest(): Result<com.kishore.kotatsu.companion.core.ParserUpdateStateRecord> =
+    suspend fun checkSignedParserManifest(): Result<com.margacis2.kotatsu.companion.core.ParserUpdateStateRecord> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val stateFile = java.io.File(db.appFilesDir, "parsers_state.json")
-                val prev = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
+                val prev = com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
                 val url = "https://github.com/Kotatsu-Redo/kotatsu-parsers-redo/releases/download/parsers-bundle/parsers-v2.json"
                 val req = Request.Builder()
                     .url(url)
@@ -507,25 +507,25 @@ class AndroidMangaRepository(
                     if (!resp.isSuccessful) error("Parser manifest HTTP ${resp.code}")
                     resp.body.bytes()
                 }
-                val manifest = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.verifyAndParse(
+                val manifest = com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.verifyAndParse(
                     envelopeBytes = bodyBytes,
                     androidSdkInt = android.os.Build.VERSION.SDK_INT
                 ).getOrThrow()
                 val next = prev.copy(
-                    bundledRevision = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.BUNDLED_PARSER_REVISION,
+                    bundledRevision = com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.BUNDLED_PARSER_REVISION,
                     previousGoodRevision = prev.activeRevision,
                     lastKnownGoodManifestVersion = manifest.version,
                     lastCheckedAtMs = System.currentTimeMillis(),
                     lastError = ""
                 )
-                com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.saveState(stateFile, next)
+                com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.saveState(stateFile, next)
                 next
             }
         }
 
     fun getParserDiagnosticsSummary(): String {
         val stateFile = java.io.File(db.appFilesDir, "parsers_state.json")
-        val st = com.kishore.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
+        val st = com.margacis2.kotatsu.companion.core.SignedParserManifestVerifier.loadState(stateFile)
         val total = MangaParserSource.entries.distinctBy { it.name }.size
         val unhealthy = _healthRecords.value.values.count { it.consecutiveFailures > 0 }
         return "Bundled rev: ${st.bundledRevision} • Sources: $total ($unhealthy unhealthy)"
@@ -900,7 +900,7 @@ class AndroidMangaRepository(
             isEmpty = isEmpty,
             isCloudflare = isCf
         )
-        val score = com.kishore.kotatsu.companion.core.SourceRank.compositeScore(rankStats, now)
+        val score = com.margacis2.kotatsu.companion.core.SourceRank.compositeScore(rankStats, now)
         val prev = _healthRecords.value[sourceName] ?: SourceHealthRecord(sourceName)
         val updated = if (success) {
             prev.copy(

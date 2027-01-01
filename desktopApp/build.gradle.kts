@@ -53,7 +53,7 @@ tasks.withType<Jar> {
 
 compose.desktop {
     application {
-        mainClass = "com.kishore.kotatsu.MainKt"
+        mainClass = "com.margacis2.kotatsu.MainKt"
         jvmArgs(
             "-Dfile.encoding=UTF-8",
             "-splash:\$APPDIR/resources/splash.png"
@@ -75,7 +75,7 @@ compose.desktop {
                 TargetFormat.Rpm
             )
             packageName = "KotatsuDesktop"
-            packageVersion = "1.0.4"
+            packageVersion = "1.0.5"
             vendor = "margacis2 (Kotatsu-Redo Fork)"
             description = "Kotatsu-Redo (Fork) - Unofficial Desktop Manga & Manhwa Reader"
 
@@ -152,6 +152,13 @@ tasks.matching { it.name == "createDistributable" || it.name == "createReleaseDi
         }
         if (!relText.contains("jdk.accessibility")) {
             throw GradleException("Windows runtime verification failed! jdk.accessibility module is missing from runtime/release (causes AccessBridge AWTError / 'Failed to launch JVM' on laptops with .accessibility.properties).")
+        }
+        val cfgText = File(appDir, "app/KotatsuDesktop.cfg").readText()
+        if (!cfgText.contains("app.mainclass=com.margacis2.kotatsu.MainKt")) {
+            throw GradleException("Windows launcher verification failed! KotatsuDesktop.cfg does not point to com.margacis2.kotatsu.MainKt.")
+        }
+        if (!cfgText.contains("jpackage.app-version=1.0.5")) {
+            throw GradleException("Windows launcher verification failed! KotatsuDesktop.cfg app-version is not 1.0.5.")
         }
         // Verify PE x64 (0x8664) architecture for native launcher, JVM, and Skiko
         listOf("KotatsuDesktop.exe", "runtime/bin/server/jvm.dll", "app/skiko-windows-x64.dll").forEach { rel ->
@@ -307,7 +314,7 @@ tasks.register<Jar>("packageUniversalJar") {
     description = "Builds a cross-platform Java 21+ uber JAR bundling Skiko natives for Windows, Linux, and macOS (x64 & ARM64)."
     dependsOn("packageUberJarForCurrentOS")
 
-    val pkgVersion = "1.0.4"
+    val pkgVersion = "1.0.5"
     val jarsDir = project.layout.buildDirectory.dir("compose/jars")
     archiveFileName.set("KotatsuDesktop-Universal-Java21-$pkgVersion.jar")
     destinationDirectory.set(jarsDir)
@@ -316,7 +323,7 @@ tasks.register<Jar>("packageUniversalJar") {
 
     manifest {
         attributes(
-            "Main-Class" to "com.kishore.kotatsu.MainKt",
+            "Main-Class" to "com.margacis2.kotatsu.MainKt",
             "Implementation-Title" to "Kotatsu-Redo (Fork)",
             "Implementation-Version" to pkgVersion
         )
@@ -353,7 +360,7 @@ tasks.register<Jar>("packageUniversalJar") {
             "libskiko-linux-arm64.so",
             "libskiko-macos-x64.dylib",
             "libskiko-macos-arm64.dylib",
-            "com/kishore/kotatsu/MainKt.class"
+            "com/margacis2/kotatsu/MainKt.class"
         )
         val missing = required.filter { it !in entries }
         if (missing.isNotEmpty()) {

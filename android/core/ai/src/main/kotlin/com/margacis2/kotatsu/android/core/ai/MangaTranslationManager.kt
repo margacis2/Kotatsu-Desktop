@@ -20,7 +20,7 @@ import com.margacis2.kotatsu.android.core.common.AndroidTranslationStage
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.network.AndroidNetworkStack
 import com.margacis2.kotatsu.android.core.sync.CompanionApiClient
-import com.kishore.kotatsu.companion.core.translation.PcTranslatePageRequest
+import com.margacis2.kotatsu.companion.core.translation.PcTranslatePageRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -109,8 +109,8 @@ class MangaTranslationManager(
     private val _completionEpoch = MutableStateFlow(0L)
     val completionEpoch: StateFlow<Long> = _completionEpoch.asStateFlow()
 
-    private val _pcCapabilities = MutableStateFlow<com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto?>(null)
-    val pcCapabilities: StateFlow<com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto?> = _pcCapabilities.asStateFlow()
+    private val _pcCapabilities = MutableStateFlow<com.margacis2.kotatsu.companion.core.PcAiCapabilitiesDto?>(null)
+    val pcCapabilities: StateFlow<com.margacis2.kotatsu.companion.core.PcAiCapabilitiesDto?> = _pcCapabilities.asStateFlow()
 
     private val _pcConnected = MutableStateFlow(false)
     val pcConnected: StateFlow<Boolean> = _pcConnected.asStateFlow()
@@ -118,13 +118,13 @@ class MangaTranslationManager(
     private val _pcStatusError = MutableStateFlow<String?>(null)
     val pcStatusError: StateFlow<String?> = _pcStatusError.asStateFlow()
 
-    private val _activePcJobStatus = MutableStateFlow<com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto?>(null)
-    val activePcJobStatus: StateFlow<com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto?> = _activePcJobStatus.asStateFlow()
+    private val _activePcJobStatus = MutableStateFlow<com.margacis2.kotatsu.companion.core.PcRemoteAiJobStatusDto?>(null)
+    val activePcJobStatus: StateFlow<com.margacis2.kotatsu.companion.core.PcRemoteAiJobStatusDto?> = _activePcJobStatus.asStateFlow()
 
     @Volatile
     private var lastPcCapCheckedAtMs: Long = 0L
 
-    suspend fun refreshPcCapabilities(force: Boolean = false): com.kishore.kotatsu.companion.core.PcAiCapabilitiesDto? {
+    suspend fun refreshPcCapabilities(force: Boolean = false): com.margacis2.kotatsu.companion.core.PcAiCapabilitiesDto? {
         val activePc = db.pairedPcs.value.firstOrNull { it.isActive }
         if (activePc == null) {
             _pcConnected.value = false
@@ -533,24 +533,31 @@ class MangaTranslationManager(
     ): Result<PageTranslationUiState> = pipelineMutex.withLock {
         val startedMs = System.currentTimeMillis()
         val hwCaps = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.inspect(context)
-        val plan = com.kishore.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(
+        val plan = com.margacis2.kotatsu.companion.core.AdaptivePerformanceEngine.buildExecutionPlan(
             caps = hwCaps,
             profileOverride = settings.capabilityProfileOverride.takeUnless { it.equals("AUTO", true) }
                 ?: settings.translationProfileName,
             preferGpuAcceleration = true
         )
         val profile = when (plan.effectiveProfile) {
-            com.kishore.kotatsu.companion.core.CapabilityProfile.LOW_RESOURCE,
-            com.kishore.kotatsu.companion.core.CapabilityProfile.ENTRY_LEVEL -> AndroidAiPerformanceProfile.BATTERY_SAVER
-            com.kishore.kotatsu.companion.core.CapabilityProfile.HIGH_PERFORMANCE,
-            com.kishore.kotatsu.companion.core.CapabilityProfile.WORKSTATION_CLASS -> AndroidAiPerformanceProfile.PERFORMANCE
-            com.kishore.kotatsu.companion.core.CapabilityProfile.BALANCED -> AndroidAiPerformanceProfile.BALANCED
+            com.margacis2.kotatsu.companion.core.CapabilityProfile.LOW_RESOURCE,
+            com.margacis2.kotatsu.companion.core.CapabilityProfile.ENTRY_LEVEL -> AndroidAiPerformanceProfile.BATTERY_SAVER
+            com.margacis2.kotatsu.companion.core.CapabilityProfile.HIGH_PERFORMANCE,
+            com.margacis2.kotatsu.companion.core.CapabilityProfile.WORKSTATION_CLASS -> AndroidAiPerformanceProfile.PERFORMANCE
+            com.margacis2.kotatsu.companion.core.CapabilityProfile.BALANCED -> AndroidAiPerformanceProfile.BALANCED
         }
         val maxDecodeDim = minOf(plan.maxImageDecodeLongSidePx, 2048).coerceAtLeast(1024)
         val threads = plan.aiThreads.coerceIn(1, 4)
 
+        val totalT0Ns = System.nanoTime()
+        val decodeT0Ns = System.nanoTime()
         val pageBitmap = decodeBoundedBitmap(imageBytes, maxDecodeDim)
             ?: return@withLock failPage(pageKey, AndroidTranslationStage.DETECTING_TEXT, "Unable to decode manga page image.")
+        val decodeMs = (System.nanoTime() - decodeT0Ns) / 1_000_000.0
+        var cleanSegMs = 0.0
+        var cacheOpsMs = 0.0
+        var encodeMs = 0.0
+        var typesetMs = 0.0
 
         val finalDir = pageCacheDir(identity).apply { mkdirs() }
         val inpaintStageFile = File(stageInpaintDir(identity).apply { mkdirs() }, "inpainted.png")
@@ -582,7 +589,7 @@ class MangaTranslationManager(
                     pcFallbackNote = reason
                 } else {
                     val remoteJobId = "tr_${chapter.chapterId}_${pageIndex}_${System.currentTimeMillis()}"
-                    _activePcJobStatus.value = com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto(
+                    _activePcJobStatus.value = com.margacis2.kotatsu.companion.core.PcRemoteAiJobStatusDto(
                         jobId = remoteJobId,
                         kind = "TRANSLATE",
                         state = "RUNNING",
@@ -650,7 +657,7 @@ class MangaTranslationManager(
                     if (pcRes.isSuccess) {
                         val resp = pcRes.getOrThrow()
                         val backendTag = resp.executionProvider.takeIf { it.isNotBlank() }?.let { " • $it" } ?: ""
-                        _activePcJobStatus.value = com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto(
+                        _activePcJobStatus.value = com.margacis2.kotatsu.companion.core.PcRemoteAiJobStatusDto(
                             jobId = remoteJobId,
                             kind = "TRANSLATE",
                             state = "COMPLETED",
@@ -717,7 +724,7 @@ class MangaTranslationManager(
                         return@withLock Result.success(doneState)
                     } else {
                         val pcErr = pcRes.exceptionOrNull()?.message ?: "Paired PC translation failed or PC not reachable on Wi-Fi/Hotspot."
-                        _activePcJobStatus.value = com.kishore.kotatsu.companion.core.PcRemoteAiJobStatusDto(
+                        _activePcJobStatus.value = com.margacis2.kotatsu.companion.core.PcRemoteAiJobStatusDto(
                             jobId = remoteJobId,
                             kind = "TRANSLATE",
                             state = "FAILED",
@@ -806,8 +813,9 @@ class MangaTranslationManager(
                     return@withLock Result.success(doneEmpty)
                 }
 
-                // Free detector weights before OCR in Battery Saver or Balanced so Peak RAM stays low
-                if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hwCaps.availableRamMb in 1..1400) {
+                // Free detector weights only under real memory pressure (avoid 3-6s/page session thrashing)
+                val liveAvailAfterDet = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.liveAvailableRamMb(context)
+                if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || liveAvailAfterDet < 1100L) {
                     textDetector.closeSessions()
                 }
 
@@ -827,7 +835,9 @@ class MangaTranslationManager(
                 }
                 Log.i("KotatsuTranslate", "page=$pageIndex stage=OCR_DONE nonBlank=${recognized.size}")
                 if (recognized.isNotEmpty()) {
+                    val cacheT0Ns = System.nanoTime()
                     ocrStageFile.writeText(json.encodeToString(recognized))
+                    cacheOpsMs += (System.nanoTime() - cacheT0Ns) / 1_000_000.0
                 }
             }
 
@@ -835,13 +845,16 @@ class MangaTranslationManager(
                 return@withLock failPage(pageKey, AndroidTranslationStage.RECOGNIZING_TEXT, "Detected regions contained no legible text.")
             }
 
+            val cleanSegT0Ns = System.nanoTime()
             val pageLang = LanguageScriptDetector.detectLanguageFromText(
                 recognized.joinToString(" ") { it.cleanedText },
                 sourceLangHint
             )
+            cleanSegMs += (System.nanoTime() - cleanSegT0Ns) / 1_000_000.0
 
-            // Unload OCR sessions before OPUS-MT in Battery Saver / Balanced so peak native heap stays bounded
-            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hwCaps.availableRamMb in 1..1400) {
+            // Keep OCR sessions warm when RAM allows; only evict on Battery Saver or low free RAM
+            val liveAvailAfterOcr = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.liveAvailableRamMb(context)
+            if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || liveAvailAfterOcr < 1100L) {
                 ocrEngine.closeSessions()
             }
 
@@ -905,7 +918,17 @@ class MangaTranslationManager(
                 )
             }
 
-            if (profile != AndroidAiPerformanceProfile.PERFORMANCE || hwCaps.availableRamMb in 1..1400) {
+            val liveAvailAfterMt = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.liveAvailableRamMb(context)
+            val willRunHeavyInpaint = settings.activeInpaintModelId.contains("fp16", ignoreCase = true) &&
+                (forceReprocess || !inpaintStageFile.exists() || inpaintStageFile.length() <= 128L)
+            if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || liveAvailAfterMt < 1400L) {
+                translatorRouter.closeSessions()
+            }
+            if (willRunHeavyInpaint && liveAvailAfterMt < 2600L) {
+                // Release detector/OCR/MT before loading 108 MB FP16 LaMa so all 4 ONNX workspaces
+                // do not overlap at peak PSS under Android LMK.
+                textDetector.closeSessions()
+                ocrEngine.closeSessions()
                 translatorRouter.closeSessions()
             }
 
@@ -919,7 +942,9 @@ class MangaTranslationManager(
             var usedInpaintModelId = settings.activeInpaintModelId
 
             if (!forceReprocess && inpaintStageFile.exists() && inpaintStageFile.length() > 128L) {
+                val decT0Ns = System.nanoTime()
                 inpaintedBmp = BitmapFactory.decodeFile(inpaintStageFile.absolutePath)
+                cacheOpsMs += (System.nanoTime() - decT0Ns) / 1_000_000.0
                 if (inpaintedBmp != null) inpaintApplied = true
             }
             if (inpaintedBmp == null) {
@@ -935,11 +960,16 @@ class MangaTranslationManager(
                 usedInpaintModelId = out.modelIdUsed
                 Log.i("KotatsuTranslate", "page=$pageIndex stage=INPAINT_DONE applied=$inpaintApplied model=$usedInpaintModelId")
                 if (inpaintApplied && inpaintedBmp != null) {
+                    val encT0Ns = System.nanoTime()
                     savePngAtomically(inpaintedBmp, inpaintStageFile)
+                    encodeMs += (System.nanoTime() - encT0Ns) / 1_000_000.0
                 }
             }
 
-            if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || hwCaps.availableRamMb in 1..900) {
+            // Evict heavy (>80 MB) inpainter workspace after page completion when free RAM < 3.2 GB so LMK never kills multi-page runs
+            val liveAvailAfterInp = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.liveAvailableRamMb(context)
+            val isHeavyInpainter = usedInpaintModelId.contains("fp16", ignoreCase = true)
+            if (profile == AndroidAiPerformanceProfile.BATTERY_SAVER || liveAvailAfterInp < 1400L || (isHeavyInpainter && liveAvailAfterInp < 2800L)) {
                 inpainter.closeSessions()
             }
 
@@ -949,6 +979,7 @@ class MangaTranslationManager(
             var renderedFile: File? = null
             if (inpaintApplied && inpaintedBmp != null) {
                 updatePageState(pageKey, PageTranslationUiState(pageKey, AndroidTranslationStage.RENDERING, true, "Rendering English dialogue..."))
+                val tsT0Ns = System.nanoTime()
                 val finalBmp = typesetter.renderTranslatedPage(
                     baseBitmap = inpaintedBmp,
                     regions = translatedRegions,
@@ -958,8 +989,11 @@ class MangaTranslationManager(
                 ).getOrElse { err ->
                     return@withLock failPage(pageKey, AndroidTranslationStage.RENDERING, err.message ?: "Typesetting failed", translatedRegions)
                 }
+                typesetMs += (System.nanoTime() - tsT0Ns) / 1_000_000.0
                 try {
+                    val encT0Ns = System.nanoTime()
                     savePngAtomically(finalBmp, outFile)
+                    encodeMs += (System.nanoTime() - encT0Ns) / 1_000_000.0
                     renderedFile = outFile
                 } finally {
                     if (!finalBmp.isRecycled) finalBmp.recycle()
@@ -967,6 +1001,7 @@ class MangaTranslationManager(
             }
             if (inpaintedBmp != null && !inpaintedBmp.isRecycled) inpaintedBmp.recycle()
 
+            val cacheWriteT0Ns = System.nanoTime()
             val meta = PageTranslationMetadata(
                 mangaId = mangaId,
                 chapterId = chapter.chapterId,
@@ -988,6 +1023,55 @@ class MangaTranslationManager(
             val metaFile = File(finalDir, "page.json")
             metaFile.writeText(json.encodeToString(meta))
             persistDbRecord(pageKey, meta, renderedFile, inpaintStageFile.takeIf { inpaintApplied && it.exists() }, metaFile)
+            cacheOpsMs += (System.nanoTime() - cacheWriteT0Ns) / 1_000_000.0
+
+            val detSnap = (textDetector as? OnnxTextDetector)?.lastStageProfile ?: OrtStageProfileSnapshot()
+            val ocrSnap = (ocrEngine as? OnnxOcrEngine)?.lastStageProfile ?: OrtStageProfileSnapshot()
+            val offlineTr = (translatorRouter as? HybridTranslatorRouter)?.offlineTranslator
+            val trSnap = if (offlineTr != null && trOut.providerId == offlineTr.lastStageProfile.modelId) {
+                offlineTr.lastStageProfile
+            } else {
+                OrtStageProfileSnapshot(modelId = trOut.providerId, count = inputs.size)
+            }
+            val inpSnap = (inpainter as? MangaInpainter)?.lastStageProfile ?: OrtStageProfileSnapshot(modelId = usedInpaintModelId)
+            val totalElapsedMs = (System.nanoTime() - totalT0Ns) / 1_000_000.0
+            val nativeHeapMb = android.os.Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)
+            val heapMb = com.margacis2.kotatsu.companion.core.PerformanceBenchmarkRunner.currentUsedHeapMb()
+            val stageProfile = com.margacis2.kotatsu.companion.core.AiPipelineStageProfile(
+                kind = "TRANSLATE",
+                platform = "ANDROID",
+                modelId = "${settings.activeTextDetectorModelId}+${recognized.first().ocrModelId}+${trOut.providerId}+$usedInpaintModelId",
+                modelVersion = "${detSnap.modelVersion}|${ocrSnap.modelVersion}|${trSnap.modelVersion}",
+                executionProvider = listOf(detSnap.executionProvider, ocrSnap.executionProvider, trSnap.executionProvider, inpSnap.executionProvider)
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .joinToString("+"),
+                inputDimensions = "${pageBitmap.width}x${pageBitmap.height}",
+                detectedBubbles = recognized.size,
+                ocrTokens = ocrSnap.tokensOrUnits,
+                translationRequests = trSnap.count.takeIf { it > 0 } ?: inputs.size,
+                batchSize = 1,
+                cpuThreads = threads,
+                modelInitMs = detSnap.initMs + ocrSnap.initMs + trSnap.initMs + inpSnap.initMs,
+                decodeMs = decodeMs,
+                preprocessMs = detSnap.preprocessMs + ocrSnap.preprocessMs + trSnap.preprocessMs + inpSnap.preprocessMs,
+                detectMs = detSnap.inferMs + detSnap.postprocessMs,
+                regionExtractMs = ocrSnap.extractMs,
+                ocrInferMs = ocrSnap.inferMs,
+                ocrPostMs = ocrSnap.postprocessMs,
+                textCleanSegMs = cleanSegMs,
+                translationInferMs = trSnap.inferMs,
+                inpaintMs = inpSnap.inferMs + inpSnap.postprocessMs,
+                typesettingMs = typesetMs,
+                encodingMs = encodeMs,
+                cacheOpsMs = cacheOpsMs,
+                inferenceTotalMs = detSnap.inferMs + ocrSnap.inferMs + trSnap.inferMs + inpSnap.inferMs,
+                totalMs = totalElapsedMs,
+                heapUsedMb = heapMb,
+                nativeHeapMb = nativeHeapMb
+            )
+            lastTranslationProfile.value = stageProfile
+            Log.i("KotatsuAiProfile", stageProfile.formatStructuredLog())
 
             val doneState = PageTranslationUiState(
                 pageKey = pageKey,
@@ -1328,10 +1412,10 @@ class MangaTranslationManager(
 
     // ==================== HELPERS ====================
 
-    fun listLocalTranslatedArtifacts(chapterIdFilter: Long? = null): List<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto> {
+    fun listLocalTranslatedArtifacts(chapterIdFilter: Long? = null): List<com.margacis2.kotatsu.companion.core.ProcessedArtifactDescriptorDto> {
         val devId = db.settings.value.deviceId.ifBlank { "android" }
         val mangaById = db.mangaList.value.associateBy { it.mangaId }
-        val out = mutableListOf<com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto>()
+        val out = mutableListOf<com.margacis2.kotatsu.companion.core.ProcessedArtifactDescriptorDto>()
         for ((pageKey, rec) in db.translatedPages.value) {
             if (chapterIdFilter != null && rec.chapterId != chapterIdFilter) continue
             val f = File(rec.translatedPath)
@@ -1344,13 +1428,13 @@ class MangaTranslationManager(
                 runCatching { File(path).takeIf { it.exists() }?.readText() }.getOrNull()
             }
             out.add(
-                com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto(
-                    artifactId = com.kishore.kotatsu.companion.core.ProcessedArtifactSyncPlanner.buildStableArtifactId(
+                com.margacis2.kotatsu.companion.core.ProcessedArtifactDescriptorDto(
+                    artifactId = com.margacis2.kotatsu.companion.core.ProcessedArtifactSyncPlanner.buildStableArtifactId(
                         seriesKey = seriesKey,
                         chapterId = rec.chapterId,
                         pageIndex = rec.pageIndex,
                         pageContentSha256 = rec.contentSha256,
-                        variant = com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
+                        variant = com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
                         targetLanguage = rec.targetLanguage
                     ),
                     seriesKey = seriesKey,
@@ -1358,7 +1442,7 @@ class MangaTranslationManager(
                     chapterId = rec.chapterId,
                     pageIndex = rec.pageIndex,
                     pageContentSha256 = rec.contentSha256,
-                    variant = com.kishore.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
+                    variant = com.margacis2.kotatsu.companion.core.ProcessedArtifactVariant.TRANSLATED,
                     targetLanguage = rec.targetLanguage,
                     modelId = rec.translationProviderId,
                     artifactSha256 = sha,
@@ -1373,13 +1457,13 @@ class MangaTranslationManager(
     }
 
     fun installSyncedTranslatedArtifact(
-        desc: com.kishore.kotatsu.companion.core.ProcessedArtifactDescriptorDto,
+        desc: com.margacis2.kotatsu.companion.core.ProcessedArtifactDescriptorDto,
         imageBytes: ByteArray,
         pageKey: String
     ): Result<File> = runCatching {
-        com.kishore.kotatsu.companion.core.ImageSecurityValidator.validateImageBytes(imageBytes)
+        com.margacis2.kotatsu.companion.core.ImageSecurityValidator.validateImageBytes(imageBytes)
         val actualSha = MessageDigest.getInstance("SHA-256").digest(imageBytes).joinToString("") { "%02x".format(it) }
-        require(com.kishore.kotatsu.companion.core.CompanionCrypto.constantTimeEquals(actualSha.lowercase(), desc.artifactSha256.lowercase())) {
+        require(com.margacis2.kotatsu.companion.core.CompanionCrypto.constantTimeEquals(actualSha.lowercase(), desc.artifactSha256.lowercase())) {
             "Synced translated artifact failed SHA-256 verification"
         }
         val existing = db.translatedPages.value[pageKey]
@@ -1439,7 +1523,7 @@ class MangaTranslationManager(
         message: String,
         partialRegions: List<TranslatedTextRegion> = emptyList()
     ): Result<PageTranslationUiState> {
-        val classified = com.kishore.kotatsu.companion.core.AiErrorClassifier.classify(rawMessage = message, contextHint = stage.label)
+        val classified = com.margacis2.kotatsu.companion.core.AiErrorClassifier.classify(rawMessage = message, contextHint = stage.label)
         val friendly = "${classified.category.title}: ${classified.userMessage}"
         val failure = TranslationStageFailure(stage, friendly, partialRegions)
         val st = PageTranslationUiState(
@@ -1591,6 +1675,8 @@ class MangaTranslationManager(
 
     private fun sha256Short(text: String): String =
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }.take(24)
+
+    val lastTranslationProfile = MutableStateFlow<com.margacis2.kotatsu.companion.core.AiPipelineStageProfile?>(null)
 
     companion object {
         @Volatile

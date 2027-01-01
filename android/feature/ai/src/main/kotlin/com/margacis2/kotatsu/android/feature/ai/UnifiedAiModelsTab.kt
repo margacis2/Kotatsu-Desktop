@@ -14,8 +14,8 @@ import com.margacis2.kotatsu.android.core.ai.*
 import com.margacis2.kotatsu.android.core.common.*
 import com.margacis2.kotatsu.android.core.database.KotatsuAndroidDatabase
 import com.margacis2.kotatsu.android.core.design.*
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationModelSpec
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationModelSpec
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.launch
 
 internal enum class ModelUsageFilter(val label: String) {

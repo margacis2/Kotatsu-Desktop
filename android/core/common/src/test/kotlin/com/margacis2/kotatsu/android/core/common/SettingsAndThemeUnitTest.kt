@@ -1,6 +1,6 @@
 package com.margacis2.kotatsu.android.core.common
 
-import com.kishore.kotatsu.companion.core.CompanionThemeDto
+import com.margacis2.kotatsu.companion.core.CompanionThemeDto
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.test.Test

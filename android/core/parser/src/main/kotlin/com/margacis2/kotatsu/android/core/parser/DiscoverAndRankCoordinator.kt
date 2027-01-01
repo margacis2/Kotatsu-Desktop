@@ -1,7 +1,7 @@
 package com.margacis2.kotatsu.android.core.parser
 
-import com.kishore.kotatsu.companion.core.SourceRank
-import com.kishore.kotatsu.companion.core.SourceRankStats
+import com.margacis2.kotatsu.companion.core.SourceRank
+import com.margacis2.kotatsu.companion.core.SourceRankStats
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext

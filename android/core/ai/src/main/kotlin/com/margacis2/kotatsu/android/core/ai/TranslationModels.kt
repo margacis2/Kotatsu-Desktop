@@ -8,8 +8,8 @@ import com.margacis2.kotatsu.android.core.common.AndroidReadingDirection
 import com.margacis2.kotatsu.android.core.common.AndroidSettings
 import com.margacis2.kotatsu.android.core.common.AndroidTranslationMode
 import com.margacis2.kotatsu.android.core.common.AndroidTranslationStage
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationCatalog
-import com.kishore.kotatsu.companion.core.translation.SharedTranslationPurpose
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationCatalog
+import com.margacis2.kotatsu.companion.core.translation.SharedTranslationPurpose
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.Serializable
 import java.nio.ByteBuffer
@@ -300,15 +300,22 @@ internal object OrtTranslationSupport {
             )
     }
 
-    fun createCpuSessionOptions(threads: Int, preferXnnpack: Boolean = true): OrtSession.SessionOptions {
-        val eff = threads.coerceIn(1, 4)
+    fun createCpuSessionOptions(
+        threads: Int,
+        preferXnnpack: Boolean = true,
+        useArena: Boolean = true
+    ): OrtSession.SessionOptions {
+        val hardwareThreads = com.margacis2.kotatsu.android.core.common.AndroidHardwareDetector.effectiveInferenceThreads(threads)
+        val eff = hardwareThreads.coerceIn(1, 4)
         return OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(eff)
             setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
-            runCatching { setCPUArenaAllocator(false) }
-            runCatching { setMemoryPatternOptimization(false) }
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            runCatching { setCPUArenaAllocator(useArena) }
+            runCatching { setMemoryPatternOptimization(useArena) }
             if (preferXnnpack) {
+                // Disable ORT intra-op spin-waiting so ORT and XNNPACK pthread pools do not contend.
+                runCatching { addConfigEntry("session.intra_op.allow_spinning", "0") }
                 runCatching { addXnnpack(mapOf("intra_op_num_threads" to eff.toString())) }
             }
         }
@@ -318,38 +325,66 @@ internal object OrtTranslationSupport {
         modelId: String,
         allowXnnpack: Boolean = shouldAllowXnnpack(modelId)
     ): Boolean =
-        allowXnnpack && !com.kishore.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
+        allowXnnpack && !com.margacis2.kotatsu.companion.core.BackendFailureTracker.isMarkedUnsafe(
             modelId,
-            com.kishore.kotatsu.companion.core.AiBackendType.XNNPACK
+            com.margacis2.kotatsu.companion.core.AiBackendType.XNNPACK
         )
+
+    fun createSessionWithProvider(
+        env: OrtEnvironment,
+        modelPath: String,
+        modelId: String,
+        threads: Int,
+        allowXnnpack: Boolean = shouldAllowXnnpack(modelId),
+        useArena: Boolean = true
+    ): Pair<OrtSession, String> {
+        val useXnn = shouldAttemptXnnpack(modelId, allowXnnpack)
+        if (useXnn) {
+            val opts = createCpuSessionOptions(threads, preferXnnpack = true, useArena = useArena)
+            try {
+                return env.createSession(modelPath, opts) to "XNNPACK"
+            } catch (_: Throwable) {
+                com.margacis2.kotatsu.companion.core.BackendFailureTracker.recordFailure(
+                    modelId,
+                    com.margacis2.kotatsu.companion.core.AiBackendType.XNNPACK
+                )
+            } finally {
+                runCatching { opts.close() }
+            }
+        }
+        val cpuOpts = createCpuSessionOptions(threads, preferXnnpack = false, useArena = useArena)
+        return try {
+            env.createSession(modelPath, cpuOpts) to "CPUExecutionProvider"
+        } finally {
+            runCatching { cpuOpts.close() }
+        }
+    }
 
     fun createSessionWithFallback(
         env: OrtEnvironment,
         modelPath: String,
         modelId: String,
         threads: Int,
-        allowXnnpack: Boolean = shouldAllowXnnpack(modelId)
-    ): OrtSession {
-        val useXnn = shouldAttemptXnnpack(modelId, allowXnnpack)
-        if (useXnn) {
-            val opts = createCpuSessionOptions(threads, preferXnnpack = true)
-            try {
-                return env.createSession(modelPath, opts)
-            } catch (_: Throwable) {
-                com.kishore.kotatsu.companion.core.BackendFailureTracker.recordFailure(
-                    modelId,
-                    com.kishore.kotatsu.companion.core.AiBackendType.XNNPACK
-                )
-            } finally {
-                runCatching { opts.close() }
-            }
+        allowXnnpack: Boolean = shouldAllowXnnpack(modelId),
+        useArena: Boolean = true
+    ): OrtSession = createSessionWithProvider(env, modelPath, modelId, threads, allowXnnpack, useArena).first
+
+    fun obtainReusableFloatBuffer(existing: FloatBuffer?, requiredFloats: Int): FloatBuffer {
+        if (existing != null && existing.capacity() >= requiredFloats) {
+            existing.clear()
+            existing.limit(requiredFloats)
+            return existing
         }
-        val cpuOpts = createCpuSessionOptions(threads, preferXnnpack = false)
-        return try {
-            env.createSession(modelPath, cpuOpts)
-        } finally {
-            runCatching { cpuOpts.close() }
+        return ByteBuffer.allocateDirect(requiredFloats * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    }
+
+    fun obtainReusableLongBuffer(existing: LongBuffer?, requiredLongs: Int): LongBuffer {
+        if (existing != null && existing.capacity() >= requiredLongs) {
+            existing.clear()
+            existing.limit(requiredLongs)
+            return existing
         }
+        return ByteBuffer.allocateDirect(requiredLongs * 8).order(ByteOrder.nativeOrder()).asLongBuffer()
     }
 
     fun directFloatBuffer(data: FloatArray): FloatBuffer {
@@ -370,6 +405,20 @@ internal object OrtTranslationSupport {
         return buf
     }
 }
+
+internal data class OrtStageProfileSnapshot(
+    val modelId: String = "",
+    val modelVersion: String = "1",
+    val executionProvider: String = "CPUExecutionProvider",
+    val inputDimensions: String = "",
+    val initMs: Double = 0.0,
+    val extractMs: Double = 0.0,
+    val preprocessMs: Double = 0.0,
+    val inferMs: Double = 0.0,
+    val postprocessMs: Double = 0.0,
+    val count: Int = 0,
+    val tokensOrUnits: Int = 0
+)
 
 internal class InFlightDeduplicator<K : Any, V> {
     private val map = ConcurrentHashMap<K, CompletableDeferred<V>>()

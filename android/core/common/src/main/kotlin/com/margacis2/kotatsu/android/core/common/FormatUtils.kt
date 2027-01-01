@@ -1,6 +1,6 @@
 package com.margacis2.kotatsu.android.core.common
 
-import com.kishore.kotatsu.companion.core.colorization.SharedContentPreset
+import com.margacis2.kotatsu.companion.core.colorization.SharedContentPreset
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
